@@ -255,6 +255,7 @@ function emptyDashboardStats(): DashboardStatusStats {
     };
 }
 
+/** retry_after 用 COALESCE 而非 `IS NULL OR`：OR 会让 SQLite 走 MULTI-INDEX OR 后整批排序，无法沿 tasks_dispatch_order_idx 早停。 */
 function buildNextCandidateSql(hasCwdScope: boolean): string {
     const cwdClause = hasCwdScope ? 'AND t.cwd = ?' : '';
     return `
@@ -284,7 +285,7 @@ function buildNextCandidateSql(hasCwdScope: boolean): string {
                 SELECT t.id, t.urgency, t.importance, t.created_at
                 FROM tasks AS t
                 WHERE t.status = 'pending'
-                  AND (t.retry_after IS NULL OR t.retry_after <= ?)
+                  AND COALESCE(t.retry_after, 0) <= ?
                   ${cwdClause}
                   AND (
                       t.depends_on IS NULL
@@ -316,7 +317,7 @@ function buildNextCandidateSql(hasCwdScope: boolean): string {
                 FROM tasks AS t
                 WHERE t.status = 'failed'
                   AND t.retry_count <= t.max_retries
-                  AND (t.retry_after IS NULL OR t.retry_after <= ?)
+                  AND COALESCE(t.retry_after, 0) <= ?
                   ${cwdClause}
                   AND (
                       t.depends_on IS NULL
