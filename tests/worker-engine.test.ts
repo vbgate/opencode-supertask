@@ -16,6 +16,7 @@ import { TaskService } from '../src/core/services/task.service';
 import { TaskRunService } from '../src/core/services/task-run.service';
 import { WorkerEngine, assertWorkerProcessIsolationSupported } from '../src/worker';
 import { getGatewayHealth, initializeGatewayHealth, resetGatewayHealth } from '../src/gateway/health';
+import { gatewayEvents, type RunLogEvent, type RunFinishedEvent } from '../src/gateway/events';
 import { waitForProcessGroupDrain } from '../src/worker/launcher';
 import type { GatewayConfig } from '../src/gateway/config';
 import type { TaskStatus } from '../src/core/db/schema';
@@ -1067,5 +1068,68 @@ process.kill(process.pid, 'SIGTERM');
         expect((await TaskService.getById(pending.id))!.status).toBe('pending');
         expect(worker.getRunningCount()).toBe(0);
         expect(existsSync(fake.argsFile)).toBe(false);
+    });
+
+    test('gatewayEvents.requestWake() 在长轮询周期下立即唤醒派发并流式推送日志', async () => {
+        const fake = createFakeOpencode({ exitCode: 0 });
+        const cfg = createConfig();
+        cfg.worker.pollIntervalMs = 30_000;
+        const worker = new WorkerEngine(cfg, { opencodeBin: fake.executable });
+        workers.push(worker);
+        worker.start();
+        await Bun.sleep(40);
+
+        const startedIds: number[] = [];
+        const streamEvents: Array<RunLogEvent | RunFinishedEvent> = [];
+        const unsubRuns: Array<() => void> = [];
+        const unsubGlobal = gatewayEvents.subscribe((event) => {
+            if (event.type === 'run:started') {
+                startedIds.push(event.runId);
+                const sub = gatewayEvents.subscribeRunLog(event.runId, (item) => streamEvents.push(item));
+                streamEvents.push(...sub.snapshot);
+                unsubRuns.push(sub.unsubscribe);
+            }
+        });
+
+        try {
+            const startedAt = Date.now();
+            const task = await TaskService.add({
+                name: '事件唤醒任务',
+                agent: 'test-agent',
+                prompt: '立即执行',
+            });
+            gatewayEvents.requestWake('test-enqueue');
+
+            const done = await waitForStatus(task.id, ['done'], 5_000);
+            expect(done.status).toBe('done');
+            expect(Date.now() - startedAt).toBeLessThan(3_000);
+            expect(startedIds.length).toBe(1);
+            expect(streamEvents.some((e) => e.type === 'run:log' && e.line.includes('ses_worker_test'))).toBe(true);
+            expect(streamEvents.some((e) => e.type === 'run:finished' && e.status === 'done')).toBe(true);
+        } finally {
+            for (const unsub of unsubRuns) unsub();
+            unsubGlobal();
+        }
+    });
+
+    test('同批次前序任务结算后立即唤醒续跑后续任务，无需等待 pollIntervalMs', async () => {
+        const fake = createFakeOpencode({ exitCode: 0 });
+        const cfg = createConfig();
+        cfg.worker.pollIntervalMs = 30_000;
+        cfg.worker.maxConcurrency = 2;
+        const worker = new WorkerEngine(cfg, { opencodeBin: fake.executable });
+        workers.push(worker);
+        worker.start();
+        await Bun.sleep(40);
+
+        const t1 = await TaskService.add({ name: '批次1', agent: 'test-agent', prompt: 'p1', batchId: 'wake-b' });
+        const t2 = await TaskService.add({ name: '批次2', agent: 'test-agent', prompt: 'p2', batchId: 'wake-b' });
+        const startedAt = Date.now();
+        gatewayEvents.requestWake('batch-enqueue');
+
+        const done2 = await waitForStatus(t2.id, ['done'], 5_000);
+        expect(done2.status).toBe('done');
+        expect((await TaskService.getById(t1.id))?.status).toBe('done');
+        expect(Date.now() - startedAt).toBeLessThan(4_000);
     });
 });

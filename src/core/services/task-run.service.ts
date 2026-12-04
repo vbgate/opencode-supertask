@@ -1,6 +1,6 @@
-import { db, schema } from '@core/db';
-import { eq, desc, and, inArray } from 'drizzle-orm';
-import type { TaskRun, NewTaskRun } from '@core/db/schema';
+import { db, getSqlite, schema } from '@core/db';
+import { eq, desc, and, inArray, sql, type SQL } from 'drizzle-orm';
+import type { TaskRun, NewTaskRun, TaskRunStatus } from '@core/db/schema';
 import { isProcessAlive } from '@core/process-control';
 
 const { tasks, taskRuns } = schema;
@@ -34,6 +34,52 @@ export interface AbandonedLegacyRun {
     taskId: number;
     runStatus: 'failed';
     taskStatus: 'cancelled';
+}
+
+export interface TaskRunMeta {
+    id: number;
+    taskId: number;
+    sessionId: string | null;
+    model: string | null;
+    variant: string | null;
+    status: string | null;
+    startedAt: Date | null;
+    finishedAt: Date | null;
+    lockedAt: number | null;
+    lockedBy: string | null;
+    heartbeatAt: number | null;
+    workerPid: number | null;
+    childPid: number | null;
+    launchProtocol: string | null;
+    hasLog: boolean;
+    logLength: number;
+    logPreview: string | null;
+}
+
+export interface TaskRunListMetaOptions {
+    limit?: number;
+    offset?: number;
+    taskId?: number;
+    status?: TaskRunStatus;
+    cwd?: string;
+    includePreview?: boolean;
+}
+
+export interface TaskRunLogOptions {
+    tailLines?: number;
+    tailChars?: number;
+    offset?: number;
+    limit?: number;
+}
+
+export interface TaskRunLogSlice {
+    id: number;
+    taskId: number;
+    status: string | null;
+    sessionId: string | null;
+    log: string;
+    totalLength: number;
+    truncated: boolean;
 }
 
 export class LegacyRunAbandonConflictError extends Error {
@@ -151,6 +197,249 @@ export class TaskRunService {
             }
         }
         return result;
+    }
+
+    static async getLatestMetaByTaskIds(
+        taskIds: number[],
+        options: { includePreview?: boolean } = {},
+    ): Promise<Map<number, TaskRunMeta>> {
+        const uniqueIds = [...new Set(taskIds.filter((id) => Number.isInteger(id) && id > 0))];
+        if (uniqueIds.length === 0) return new Map();
+
+        const includePreview = options.includePreview ?? true;
+        const previewExpr = includePreview
+            ? 'CASE WHEN r.log IS NULL THEN NULL ELSE substr(r.log, 1, 512) END'
+            : 'NULL';
+        const sqlite = getSqlite();
+        const rows = sqlite.query(`
+            WITH ranked AS (
+                SELECT
+                    r.id,
+                    r.task_id,
+                    r.session_id,
+                    r.model,
+                    r.variant,
+                    r.status,
+                    r.started_at,
+                    r.finished_at,
+                    r.locked_at,
+                    r.locked_by,
+                    r.heartbeat_at,
+                    r.worker_pid,
+                    r.child_pid,
+                    r.launch_protocol,
+                    CASE WHEN r.log IS NOT NULL AND length(r.log) > 0 THEN 1 ELSE 0 END AS has_log,
+                    COALESCE(length(r.log), 0) AS log_length,
+                    ${previewExpr} AS log_preview,
+                    ROW_NUMBER() OVER (PARTITION BY r.task_id ORDER BY r.started_at DESC, r.id DESC) AS rn
+                FROM task_runs AS r
+                WHERE r.task_id IN (SELECT value FROM json_each(?))
+            )
+            SELECT
+                id, task_id, session_id, model, variant, status,
+                started_at, finished_at, locked_at, locked_by,
+                heartbeat_at, worker_pid, child_pid, launch_protocol,
+                has_log, log_length, log_preview
+            FROM ranked
+            WHERE rn = 1
+        `).all(JSON.stringify(uniqueIds)) as Array<{
+            id: number;
+            task_id: number;
+            session_id: string | null;
+            model: string | null;
+            variant: string | null;
+            status: string | null;
+            started_at: number | null;
+            finished_at: number | null;
+            locked_at: number | null;
+            locked_by: string | null;
+            heartbeat_at: number | null;
+            worker_pid: number | null;
+            child_pid: number | null;
+            launch_protocol: string | null;
+            has_log: number;
+            log_length: number;
+            log_preview: string | null;
+        }>;
+
+        const result = new Map<number, TaskRunMeta>();
+        for (const row of rows) {
+            result.set(row.task_id, {
+                id: Number(row.id),
+                taskId: Number(row.task_id),
+                sessionId: row.session_id,
+                model: row.model,
+                variant: row.variant,
+                status: row.status,
+                startedAt: row.started_at == null ? null : new Date(Number(row.started_at) * 1000),
+                finishedAt: row.finished_at == null ? null : new Date(Number(row.finished_at) * 1000),
+                lockedAt: row.locked_at,
+                lockedBy: row.locked_by,
+                heartbeatAt: row.heartbeat_at,
+                workerPid: row.worker_pid,
+                childPid: row.child_pid,
+                launchProtocol: row.launch_protocol,
+                hasLog: Number(row.has_log) === 1,
+                logLength: Number(row.log_length ?? 0),
+                logPreview: row.log_preview,
+            });
+        }
+        return result;
+    }
+
+    static async listMeta(options: TaskRunListMetaOptions = {}): Promise<TaskRunMeta[]> {
+        const limit = options.limit ?? 50;
+        const offset = options.offset ?? 0;
+        const includePreview = options.includePreview ?? true;
+        const conditions: SQL[] = [];
+
+        if (options.taskId !== undefined) {
+            conditions.push(eq(taskRuns.taskId, options.taskId));
+        }
+        if (options.status !== undefined) {
+            conditions.push(eq(taskRuns.status, options.status));
+        }
+        if (options.cwd !== undefined) {
+            conditions.push(eq(tasks.cwd, options.cwd));
+        }
+
+        const selection = {
+            id: taskRuns.id,
+            taskId: taskRuns.taskId,
+            sessionId: taskRuns.sessionId,
+            model: taskRuns.model,
+            variant: taskRuns.variant,
+            status: taskRuns.status,
+            startedAt: taskRuns.startedAt,
+            finishedAt: taskRuns.finishedAt,
+            lockedAt: taskRuns.lockedAt,
+            lockedBy: taskRuns.lockedBy,
+            heartbeatAt: taskRuns.heartbeatAt,
+            workerPid: taskRuns.workerPid,
+            childPid: taskRuns.childPid,
+            launchProtocol: taskRuns.launchProtocol,
+            hasLog: sql<number>`CASE WHEN ${taskRuns.log} IS NOT NULL AND length(${taskRuns.log}) > 0 THEN 1 ELSE 0 END`,
+            logLength: sql<number>`COALESCE(length(${taskRuns.log}), 0)`,
+            logPreview: includePreview
+                ? sql<string | null>`CASE WHEN ${taskRuns.log} IS NULL THEN NULL ELSE substr(${taskRuns.log}, 1, 512) END`
+                : sql<string | null>`NULL`,
+        };
+
+        const baseQuery = options.cwd !== undefined
+            ? db.select(selection).from(taskRuns).innerJoin(tasks, eq(taskRuns.taskId, tasks.id)).$dynamic()
+            : db.select(selection).from(taskRuns).$dynamic();
+
+        const filteredQuery = conditions.length > 0 ? baseQuery.where(and(...conditions)) : baseQuery;
+        const rows = await filteredQuery
+            .orderBy(desc(taskRuns.startedAt), desc(taskRuns.id))
+            .limit(limit)
+            .offset(offset);
+
+        return rows.map((row) => ({
+            id: row.id,
+            taskId: row.taskId,
+            sessionId: row.sessionId,
+            model: row.model,
+            variant: row.variant,
+            status: row.status,
+            startedAt: row.startedAt,
+            finishedAt: row.finishedAt,
+            lockedAt: row.lockedAt,
+            lockedBy: row.lockedBy,
+            heartbeatAt: row.heartbeatAt,
+            workerPid: row.workerPid,
+            childPid: row.childPid,
+            launchProtocol: row.launchProtocol,
+            hasLog: Number(row.hasLog) === 1,
+            logLength: Number(row.logLength ?? 0),
+            logPreview: row.logPreview,
+        }));
+    }
+
+    static async getLogById(
+        id: number,
+        options: TaskRunLogOptions = {},
+    ): Promise<TaskRunLogSlice | null> {
+        const row = await db
+            .select({
+                id: taskRuns.id,
+                taskId: taskRuns.taskId,
+                status: taskRuns.status,
+                sessionId: taskRuns.sessionId,
+                log: taskRuns.log,
+            })
+            .from(taskRuns)
+            .where(eq(taskRuns.id, id))
+            .get();
+        if (!row) return null;
+
+        const fullLog = row.log ?? '';
+        const totalLength = fullLog.length;
+
+        if (options.tailLines !== undefined && options.tailLines >= 0) {
+            if (fullLog.length === 0) {
+                return {
+                    id: row.id,
+                    taskId: row.taskId,
+                    status: row.status,
+                    sessionId: row.sessionId,
+                    log: '',
+                    totalLength: 0,
+                    truncated: false,
+                };
+            }
+            const lines = fullLog.split('\n');
+            const truncated = lines.length > options.tailLines;
+            const sliced = options.tailLines === 0 ? '' : lines.slice(-options.tailLines).join('\n');
+            return {
+                id: row.id,
+                taskId: row.taskId,
+                status: row.status,
+                sessionId: row.sessionId,
+                log: sliced,
+                totalLength,
+                truncated,
+            };
+        }
+
+        if (options.tailChars !== undefined && options.tailChars >= 0) {
+            const truncated = totalLength > options.tailChars;
+            const sliced = options.tailChars === 0 ? '' : fullLog.slice(-options.tailChars);
+            return {
+                id: row.id,
+                taskId: row.taskId,
+                status: row.status,
+                sessionId: row.sessionId,
+                log: sliced,
+                totalLength,
+                truncated,
+            };
+        }
+
+        if (options.offset !== undefined || options.limit !== undefined) {
+            const start = Math.max(0, options.offset ?? 0);
+            const end = options.limit !== undefined ? start + Math.max(0, options.limit) : totalLength;
+            const sliced = fullLog.slice(start, end);
+            return {
+                id: row.id,
+                taskId: row.taskId,
+                status: row.status,
+                sessionId: row.sessionId,
+                log: sliced,
+                totalLength,
+                truncated: start > 0 || end < totalLength,
+            };
+        }
+
+        return {
+            id: row.id,
+            taskId: row.taskId,
+            status: row.status,
+            sessionId: row.sessionId,
+            log: fullLog,
+            totalLength,
+            truncated: false,
+        };
     }
 
     static async getStaleRuns(heartbeatTimeoutMs: number): Promise<StaleRunInfo[]> {

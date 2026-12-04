@@ -8,6 +8,7 @@ import {
     markGatewayFailure,
     markGatewaySuccess,
 } from '@gateway/health';
+import { gatewayEvents } from '@gateway/events';
 import {
     inspectSpawnedProcessTreePresence,
     signalRecordedProcessTreeWithResult,
@@ -94,6 +95,9 @@ export class WorkerEngine {
     private activeBatchIds = new Set<string>();
     private runningTasks = new Map<number, RunningTask>();
     private stopped = false;
+    private wakePending = false;
+    private consecutiveIdlePolls = 0;
+    private unsubscribeWake: (() => void) | null = null;
     private pollTimer: ReturnType<typeof setTimeout> | null = null;
     private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
     private pollCyclePromise: Promise<void> | null = null;
@@ -116,7 +120,11 @@ export class WorkerEngine {
     start() {
         assertWorkerProcessIsolationSupported();
         this.stopped = false;
+        this.wakePending = false;
+        this.consecutiveIdlePolls = 0;
         this.shutdownDeadlineMs = null;
+        this.unsubscribeWake?.();
+        this.unsubscribeWake = gatewayEvents.registerWakeHandler((reason) => this.wake(reason));
         markGatewayActivity('worker');
         this.poll();
         this.heartbeatTimer = setInterval(() => {
@@ -124,8 +132,28 @@ export class WorkerEngine {
         }, this.cfg.heartbeatIntervalMs);
     }
 
+    wake(_reason?: string) {
+        if (this.stopped) return;
+        this.consecutiveIdlePolls = 0;
+        if (this.pollCyclePromise) {
+            this.wakePending = true;
+            return;
+        }
+        if (this.pollTimer) {
+            clearTimeout(this.pollTimer);
+            this.pollTimer = null;
+        }
+        this.pollTimer = setTimeout(() => {
+            this.pollTimer = null;
+            this.poll();
+        }, 0);
+    }
+
     async stop(gracePeriodMs = 0): Promise<InterruptedTaskRun[]> {
         this.stopped = true;
+        this.wakePending = false;
+        this.unsubscribeWake?.();
+        this.unsubscribeWake = null;
         this.shutdownDeadlineMs = Date.now() + Math.max(0, gracePeriodMs);
         for (const wake of [...this.settlementRetryWakeups]) wake();
         if (this.pollTimer) {
@@ -179,29 +207,60 @@ export class WorkerEngine {
         return this.runningTasks.get(taskId)?.runId === runId;
     }
 
+    private nextPollDelayMs(): number {
+        const base = this.cfg.pollIntervalMs;
+        if (base < 500 || this.consecutiveIdlePolls <= 1 || this.runningTasks.size > 0) {
+            return base;
+        }
+        const maxIdleMs = Math.min(base * 2, 2_500);
+        const step = Math.min(this.consecutiveIdlePolls - 1, 3);
+        return Math.min(maxIdleMs, Math.round(base * (1 + step * 0.5)));
+    }
+
     private poll() {
         if (this.stopped) return;
+        if (this.pollTimer) {
+            clearTimeout(this.pollTimer);
+            this.pollTimer = null;
+        }
+        this.wakePending = false;
         markGatewayActivity('worker');
 
         this.pollCyclePromise = this.tryDispatch()
-            .then((healthy) => {
+            .then(({ healthy, dispatched }) => {
+                if (dispatched > 0) this.consecutiveIdlePolls = 0;
+                else this.consecutiveIdlePolls += 1;
                 if (healthy) markGatewaySuccess('worker');
             })
             .catch((err) => {
+                this.consecutiveIdlePolls = 0;
                 markGatewayFailure('worker', err);
                 this.logError('worker poll failed', err);
             })
             .finally(() => {
                 this.pollCyclePromise = null;
                 if (this.stopped) return;
-                this.pollTimer = setTimeout(() => this.poll(), this.cfg.pollIntervalMs);
+                if (this.wakePending) {
+                    this.wakePending = false;
+                    this.pollTimer = setTimeout(() => {
+                        this.pollTimer = null;
+                        this.poll();
+                    }, 0);
+                    return;
+                }
+                this.pollTimer = setTimeout(() => {
+                    this.pollTimer = null;
+                    this.poll();
+                }, this.nextPollDelayMs());
             });
     }
 
-    private async tryDispatch(): Promise<boolean> {
+    private async tryDispatch(): Promise<{ healthy: boolean; dispatched: number }> {
         await TaskService.resetOrphanRunningToPending();
         await this.reconcileCancelledTasks();
         await this.reconcileQuarantinedTasks();
+
+        let dispatched = 0;
 
         // 隔离中的 run 继续占用并发名额、批次和数据库 running 状态，只阻止同批次重入；
         // 其他批次照常调度，Worker 仍在返回值中报告不健康，避免单个遗留进程组冻结整个队列。
@@ -226,8 +285,15 @@ export class WorkerEngine {
                 break;
             }
 
+            dispatched += 1;
             const batchId = normalizeTaskBatchId(task.batchId);
             if (batchId) this.activeBatchIds.add(batchId);
+            gatewayEvents.emitTaskChanged({
+                taskId: task.id,
+                cwd: task.cwd,
+                status: 'running',
+                reason: 'task-claimed',
+            });
 
             let runId: number | null = null;
             try {
@@ -301,7 +367,10 @@ export class WorkerEngine {
                 this.logError('task dispatch failed', err, task.id);
             }
         }
-        return ![...this.runningTasks.values()].some((entry) => entry.quarantined);
+        return {
+            healthy: ![...this.runningTasks.values()].some((entry) => entry.quarantined),
+            dispatched,
+        };
     }
 
     private launcherEntry(): string {
@@ -341,11 +410,17 @@ export class WorkerEngine {
             launchIdentity,
             child,
             commandContext: runCommandContext(this.opencodeBin, args, cwd),
-            output: new RunOutput(this.maxOutputChars, (sessionId) => {
-                TaskRunService.updateSessionId(runId, sessionId).catch((err) => {
-                    this.logError('sessionId update failed', err, task.id);
-                });
-            }),
+            output: new RunOutput(
+                this.maxOutputChars,
+                (sessionId) => {
+                    TaskRunService.updateSessionId(runId, sessionId).catch((err) => {
+                        this.logError('sessionId update failed', err, task.id);
+                    });
+                },
+                (stream, line) => {
+                    gatewayEvents.emitRunLog(runId, task.id, stream, line);
+                },
+            ),
             timeoutTimer: null,
             termination: null,
             terminationPromise: null,
@@ -429,10 +504,26 @@ export class WorkerEngine {
             return;
         }
 
+        if (this.stopped) {
+            entry.termination = { kind: 'shutdown', message: 'Gateway shutdown' };
+            try {
+                child.stdin?.end();
+            } catch {
+            }
+            return;
+        }
+
         if (!child.stdin) {
             await this.terminateForFailure(entry, '放行 OpenCode 失败：launcher stdin 不可用');
             return;
         }
+        gatewayEvents.emitRunStarted({
+            runId,
+            taskId: task.id,
+            cwd: task.cwd,
+            model: this.resolveModel(task.model),
+            variant: this.resolveVariant(task.variant),
+        });
         try {
             await new Promise<void>((resolve, reject) => {
                 child.stdin!.end('START\n', (error?: Error | null) => {
@@ -448,6 +539,8 @@ export class WorkerEngine {
             return;
         }
 
+        if (entry.settled || entry.termination) return;
+
         const timeoutMs = task.timeoutMs ?? this.cfg.taskTimeoutMs;
         if (timeoutMs > 0) {
             entry.timeoutTimer = setTimeout(() => {
@@ -457,6 +550,7 @@ export class WorkerEngine {
                     entry.task.id,
                 );
             }, timeoutMs);
+            entry.timeoutTimer.unref?.();
         }
     }
 
@@ -523,6 +617,7 @@ export class WorkerEngine {
             .finally(() => {
                 this.runningTasks.delete(entry.task.id);
                 this.releaseBatch(entry.task);
+                if (!this.stopped) this.wake('task-settled');
             });
         entry.settlementPromise = settlement;
         return settlement;
@@ -581,6 +676,19 @@ export class WorkerEngine {
             const output = this.outputWithCommand(entry);
             const log = `${termination.message}${output ? `\n${output}` : ''}`;
             await TaskRunService.fail(entry.runId, log);
+            gatewayEvents.emitRunFinished({
+                runId: entry.runId,
+                taskId: entry.task.id,
+                status: 'failed',
+                taskStatus: 'cancelled',
+                cwd: entry.task.cwd,
+            });
+            gatewayEvents.emitTaskChanged({
+                taskId: entry.task.id,
+                cwd: entry.task.cwd,
+                status: 'cancelled',
+                reason: 'run-cancelled',
+            });
             console.log(JSON.stringify({
                 ts: new Date().toISOString(),
                 level: 'info',
@@ -601,6 +709,19 @@ export class WorkerEngine {
         if (code === 0 && !failure) {
             const completed = await TaskService.completeRun(entry.task.id, entry.runId, log);
             if (completed) {
+                gatewayEvents.emitRunFinished({
+                    runId: entry.runId,
+                    taskId: entry.task.id,
+                    status: 'done',
+                    taskStatus: 'done',
+                    cwd: entry.task.cwd,
+                });
+                gatewayEvents.emitTaskChanged({
+                    taskId: entry.task.id,
+                    cwd: entry.task.cwd,
+                    status: 'done',
+                    reason: 'run-done',
+                });
                 console.log(JSON.stringify({
                     ts: new Date().toISOString(),
                     level: 'info',
@@ -611,6 +732,12 @@ export class WorkerEngine {
             }
 
             await TaskRunService.fail(entry.runId, '任务或执行记录状态已被其他操作改变');
+            gatewayEvents.emitRunFinished({
+                runId: entry.runId,
+                taskId: entry.task.id,
+                status: 'failed',
+                cwd: entry.task.cwd,
+            });
             return;
         }
 
@@ -622,6 +749,19 @@ export class WorkerEngine {
             );
             this.logError('task failure state transition rejected', failure ?? 'unknown failure', entry.task.id);
         }
+        gatewayEvents.emitRunFinished({
+            runId: entry.runId,
+            taskId: entry.task.id,
+            status: 'failed',
+            taskStatus: failed?.status ?? 'failed',
+            cwd: entry.task.cwd,
+        });
+        gatewayEvents.emitTaskChanged({
+            taskId: entry.task.id,
+            cwd: entry.task.cwd,
+            status: failed?.status ?? 'failed',
+            reason: 'run-failed',
+        });
         console.error(JSON.stringify({
             ts: new Date().toISOString(),
             level: 'error',

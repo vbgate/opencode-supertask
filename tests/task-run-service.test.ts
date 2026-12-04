@@ -464,4 +464,66 @@ describe('TaskRunService', () => {
             expect(updatedRun!.status).toBe('failed');
         });
     });
+
+    describe('元数据查询与按需日志接口', () => {
+        test('getLatestMetaByTaskIds() 仅返回每个任务最新 run 元数据与截断预览', async () => {
+            const t1 = await createTask({ name: '任务一' });
+            const t2 = await createTask({ name: '任务二' });
+            const r1 = await TaskRunService.create({ taskId: t1.id, status: 'running', model: 'm1' });
+            await TaskRunService.fail(r1.id, 'old error');
+            const r2 = await TaskRunService.create({ taskId: t1.id, status: 'running', model: 'm2' });
+            const hugeLog = 'Z'.repeat(2000);
+            await TaskRunService.done(r2.id, hugeLog);
+            const r3 = await TaskRunService.create({ taskId: t2.id, status: 'running', model: 'm3' });
+            await TaskRunService.done(r3.id, '');
+
+            const metaMap = await TaskRunService.getLatestMetaByTaskIds([t1.id, t2.id]);
+            expect(metaMap.size).toBe(2);
+            expect(metaMap.get(t1.id)?.id).toBe(r2.id);
+            expect(metaMap.get(t1.id)?.hasLog).toBe(true);
+            expect(metaMap.get(t1.id)?.logLength).toBe(2000);
+            expect(metaMap.get(t1.id)?.logPreview?.length).toBe(512);
+            expect(metaMap.get(t2.id)?.id).toBe(r3.id);
+            expect(metaMap.get(t2.id)?.hasLog).toBe(false);
+            expect(metaMap.get(t2.id)?.logLength).toBe(0);
+        });
+
+        test('listMeta() 支持按 taskId/status/cwd 筛选与分页', async () => {
+            const t1 = await createTask({ name: '项目A任务', cwd: process.cwd() });
+            const r1 = await TaskRunService.create({ taskId: t1.id, status: 'running' });
+            await TaskRunService.done(r1.id, 'line-1\nline-2');
+            const r2 = await TaskRunService.create({ taskId: t1.id, status: 'running' });
+            await TaskRunService.fail(r2.id, 'boom');
+
+            const all = await TaskRunService.listMeta({ taskId: t1.id, limit: 10 });
+            expect(all.map((r) => r.id)).toEqual([r2.id, r1.id]);
+
+            const onlyFailed = await TaskRunService.listMeta({ status: 'failed', cwd: process.cwd() });
+            expect(onlyFailed.map((r) => r.id)).toEqual([r2.id]);
+        });
+
+        test('getLogById() 支持完整读取、尾部按行/字符截断与分页切片', async () => {
+            const task = await createTask({ name: '日志切片' });
+            const run = await TaskRunService.create({ taskId: task.id, status: 'running' });
+            await TaskRunService.done(run.id, 'line1\nline2\nline3\nline4');
+
+            const full = await TaskRunService.getLogById(run.id);
+            expect(full?.log).toBe('line1\nline2\nline3\nline4');
+            expect(full?.truncated).toBe(false);
+
+            const tailLines = await TaskRunService.getLogById(run.id, { tailLines: 2 });
+            expect(tailLines?.log).toBe('line3\nline4');
+            expect(tailLines?.truncated).toBe(true);
+
+            const tailChars = await TaskRunService.getLogById(run.id, { tailChars: 5 });
+            expect(tailChars?.log).toBe('line4');
+            expect(tailChars?.truncated).toBe(true);
+
+            const sliced = await TaskRunService.getLogById(run.id, { offset: 6, limit: 5 });
+            expect(sliced?.log).toBe('line2');
+            expect(sliced?.truncated).toBe(true);
+
+            expect(await TaskRunService.getLogById(999_999)).toBeNull();
+        });
+    });
 });

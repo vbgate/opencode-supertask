@@ -1,6 +1,7 @@
 // 任务表 Schema
 // 用于存储 AI Agent 的通用任务队列
 
+import { sql } from 'drizzle-orm';
 import { index, sqliteTable, text, integer } from 'drizzle-orm/sqlite-core';
 
 export const tasks = sqliteTable('tasks', {
@@ -49,6 +50,24 @@ export const tasks = sqliteTable('tasks', {
     index('tasks_template_status_idx').on(table.templateId, table.status),
     index('tasks_depends_on_status_idx').on(table.dependsOn, table.status),
     index('tasks_cleanup_idx').on(table.finishedAt, table.id, table.status),
+    index('tasks_dispatch_order_idx').on(
+        table.status,
+        sql`${table.urgency} DESC`,
+        sql`${table.importance} DESC`,
+        table.createdAt,
+        table.id,
+    ),
+    index('tasks_created_id_idx').on(table.createdAt, table.id),
+    index('tasks_cwd_created_id_idx').on(table.cwd, table.createdAt, table.id),
+    index('tasks_cwd_status_created_idx').on(
+        table.cwd,
+        table.status,
+        table.createdAt,
+        table.finishedAt,
+        table.startedAt,
+        table.id,
+    ),
+    index('tasks_status_batch_idx').on(table.status, table.batchId),
 ]);
 
 export type Task = typeof tasks.$inferSelect;
@@ -88,6 +107,8 @@ export const taskRuns = sqliteTable('task_runs', {
 }, (table) => [
     index('task_runs_task_started_idx').on(table.taskId, table.startedAt, table.id),
     index('task_runs_status_heartbeat_idx').on(table.status, table.heartbeatAt),
+    index('task_runs_started_id_idx').on(table.startedAt, table.id),
+    index('task_runs_status_task_idx').on(table.status, table.taskId),
 ]);
 
 export type TaskRun = typeof taskRuns.$inferSelect;

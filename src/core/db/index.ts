@@ -48,14 +48,29 @@ function ensureGatewayLock(sqliteDb: Database): void {
     }
 }
 
+function getAppliedMigrationCount(sqliteDb: Database): number | null {
+    const table = sqliteDb.query(
+        "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = '__drizzle_migrations'",
+    ).get() as { ok: number } | null;
+    if (!table) return null;
+    const row = sqliteDb.query(
+        'SELECT count(*) AS count FROM __drizzle_migrations',
+    ).get() as { count: number } | null;
+    return row ? Number(row.count) : 0;
+}
+
 export function migrateSqliteDatabase(sqliteDb: Database): ReturnType<typeof drizzle> {
     ensureGatewayLock(sqliteDb);
+    const beforeCount = getAppliedMigrationCount(sqliteDb);
     const drizzleDb = drizzle(sqliteDb, { schema });
     migrate(drizzleDb, { migrationsFolder: getMigrationsFolder() });
     sqliteDb.exec('PRAGMA foreign_keys = ON;');
-    const violations = sqliteDb.query('PRAGMA foreign_key_check;').all();
-    if (violations.length > 0) {
-        throw new Error(`检测到 ${violations.length} 条孤立关联记录，请先修复数据再启动`);
+    const afterCount = getAppliedMigrationCount(sqliteDb);
+    if (beforeCount === null || afterCount !== beforeCount) {
+        const violations = sqliteDb.query('PRAGMA foreign_key_check;').all();
+        if (violations.length > 0) {
+            throw new Error(`检测到 ${violations.length} 条孤立关联记录，请先修复数据再启动`);
+        }
     }
     return drizzleDb;
 }
@@ -97,6 +112,10 @@ function initDb() {
     _sqlite = new Database(DB_FILE_PATH);
     _sqlite.exec('PRAGMA busy_timeout = 5000;');
     enableWal(_sqlite);
+    _sqlite.exec('PRAGMA synchronous = NORMAL;');
+    _sqlite.exec('PRAGMA temp_store = MEMORY;');
+    _sqlite.exec('PRAGMA cache_size = -32000;');
+    _sqlite.exec('PRAGMA foreign_keys = ON;');
     if (!_migrationRan) {
         try {
             _db = migrateWithConcurrentOpenRetry(_sqlite);
