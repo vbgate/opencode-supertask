@@ -138,9 +138,10 @@ export function buildOpenCodeRunArgs(major: OpenCodeMajor, input: OpenCodeRunTar
     }
     const args = ['run', '--standalone', '--agent', target.agent, '--format', 'json'];
     if (target.model) args.push('-m', target.variant ? `${target.model}#${target.variant}` : target.model);
+    // 2.x 参数解析器会把以 `-` 开头的独立值当作选项：标题用 `--title=` 绑定，提示词放在 `--` 之后。
     const title = target.title?.replace(/\s+/g, ' ').trim();
-    if (title) args.push('--title', title);
+    if (title) args.push(`--title=${title}`);
     if (target.archived === true) args.push('--archived');
-    args.push(target.prompt);
+    args.push('--', target.prompt);
     return args;
 }

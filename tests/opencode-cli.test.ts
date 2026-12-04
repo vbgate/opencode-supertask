@@ -17,10 +17,10 @@ describe('OpenCode CLI 版本适配', () => {
             'run', '--agent', 'build', '--format', 'json', '-m', 'openai/gpt-5', '--variant', 'high', 'hi',
         ]);
         expect(buildOpenCodeRunArgs(2, target)).toEqual([
-            'run', '--standalone', '--agent', 'build', '--format', 'json', '-m', 'openai/gpt-5#high', 'hi',
+            'run', '--standalone', '--agent', 'build', '--format', 'json', '-m', 'openai/gpt-5#high', '--', 'hi',
         ]);
         expect(buildOpenCodeRunArgs(2, { ...target, model: null, variant: null })).toEqual([
-            'run', '--standalone', '--agent', 'build', '--format', 'json', 'hi',
+            'run', '--standalone', '--agent', 'build', '--format', 'json', '--', 'hi',
         ]);
     });
 
@@ -48,7 +48,7 @@ describe('OpenCode CLI 版本适配', () => {
         });
         expect(v2).toEqual([
             'run', '--standalone', '--agent', 'build', '--format', 'json',
-            '-m', 'openai/gpt-5#high', '--title', '构建 发布包', '--archived', 'hi',
+            '-m', 'openai/gpt-5#high', '--title=构建 发布包', '--archived', '--', 'hi',
         ]);
         expect(v2).not.toContain('--auto');
 
@@ -58,7 +58,7 @@ describe('OpenCode CLI 版本适配', () => {
             archived: false,
         })).toEqual([
             'run', '--standalone', '--agent', 'build', '--format', 'json',
-            '-m', 'openai/gpt-5#high', 'hi',
+            '-m', 'openai/gpt-5#high', '--', 'hi',
         ]);
 
         expect(buildOpenCodeRunArgs(1, {
@@ -69,5 +69,15 @@ describe('OpenCode CLI 版本适配', () => {
             'run', '--agent', 'build', '--format', 'json',
             '-m', 'openai/gpt-5', '--variant', 'high', 'hi',
         ]);
+    });
+
+    test('2.x 以 - 开头的标题和提示词不会被解析成选项', () => {
+        const args = buildOpenCodeRunArgs(2, {
+            ...target,
+            title: '-修复 登录',
+            prompt: '- 列表项：修复登录',
+        });
+        expect(args.slice(-3)).toEqual(['--title=-修复 登录', '--', '- 列表项：修复登录']);
+        expect(args).not.toContain('-修复 登录');
     });
 });
