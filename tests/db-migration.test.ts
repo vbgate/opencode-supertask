@@ -29,6 +29,7 @@ describe('数据库迁移入口', () => {
         const templateColumns = sqlite.query('PRAGMA table_info(task_templates)').all() as Array<{ name: string }>;
         const runColumns = sqlite.query('PRAGMA table_info(task_runs)').all() as Array<{ name: string }>;
         const taskIndexes = sqlite.query('PRAGMA index_list(tasks)').all() as Array<{ name: string }>;
+        const runIndexes = sqlite.query('PRAGMA index_list(task_runs)').all() as Array<{ name: string }>;
         const runForeignKeys = sqlite.query('PRAGMA foreign_key_list(task_runs)').all() as Array<{ on_delete: string }>;
 
         expect(taskColumns.some((column) => column.name === 'retry_backoff_ms')).toBe(true);
@@ -38,7 +39,32 @@ describe('数据库迁移入口', () => {
         expect(templateColumns.some((column) => column.name === 'variant')).toBe(true);
         expect(runColumns.some((column) => column.name === 'variant')).toBe(true);
         expect(taskIndexes.some((item) => item.name === 'tasks_queue_idx')).toBe(true);
+        for (const indexName of [
+            'tasks_dispatch_order_idx',
+            'tasks_created_id_idx',
+            'tasks_cwd_created_id_idx',
+            'tasks_cwd_status_created_idx',
+            'tasks_status_batch_idx',
+        ]) {
+            expect(taskIndexes.some((item) => item.name === indexName)).toBe(true);
+        }
+        for (const indexName of [
+            'task_runs_started_id_idx',
+            'task_runs_status_task_idx',
+        ]) {
+            expect(runIndexes.some((item) => item.name === indexName)).toBe(true);
+        }
         expect(runForeignKeys.some((item) => item.on_delete.toLowerCase() === 'cascade')).toBe(true);
+
+        const dispatchPlan = sqlite.query(`
+            EXPLAIN QUERY PLAN
+            SELECT id FROM tasks
+            WHERE status = 'pending'
+            ORDER BY urgency DESC, importance DESC, created_at ASC, id ASC
+            LIMIT 1
+        `).all() as Array<{ detail: string }>;
+        expect(dispatchPlan.some((row) => row.detail.includes('tasks_dispatch_order_idx'))).toBe(true);
+        expect(dispatchPlan.some((row) => row.detail.includes('USE TEMP B-TREE'))).toBe(false);
         sqlite.close();
     });
 });

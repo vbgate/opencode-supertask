@@ -25,6 +25,54 @@ export interface TaskProjectSummary {
     lastCreatedAt: number | null;
 }
 
+export interface DashboardStatusStats {
+    total: number;
+    pending: number;
+    running: number;
+    activeExecution: number;
+    done: number;
+    failed: number;
+    dead_letter: number;
+    cancelled: number;
+}
+
+export interface DashboardProjectSummary extends TaskProjectSummary {
+    deadLetter: number;
+    cancelled: number;
+    done7d: number;
+    failed7d: number;
+    avgDurationMs7d: number | null;
+}
+
+export interface DashboardOverview {
+    global: DashboardStatusStats;
+    scoped: DashboardStatusStats;
+    projects: DashboardProjectSummary[];
+    hasLegacyCwd: boolean;
+    legacyTaskCount: number;
+}
+
+export interface TaskCompactRow extends Omit<Task, 'resultLog'> {
+    resultLog: string | null;
+    hasResultLog: boolean;
+    resultLogPreview: string | null;
+}
+
+export interface TaskListOptions {
+    status?: TaskStatus;
+    activeExecution?: boolean;
+    batchId?: string;
+    category?: string;
+    agent?: string;
+    templateId?: number;
+    search?: string;
+    cwd?: string;
+    legacyCwd?: boolean;
+    excludeResultLog?: boolean;
+    limit?: number;
+    offset?: number;
+}
+
 export interface EditableTaskUpdate {
     name?: string;
     agent?: string;
@@ -40,6 +88,29 @@ export interface EditableTaskUpdate {
     timeoutMs?: number | null;
 }
 
+export interface TaskCloneOverrides extends EditableTaskUpdate {
+    cwd?: string | null;
+    dependsOn?: number | null;
+}
+
+export interface BatchCancelResult {
+    cancelledIds: number[];
+    skippedIds: number[];
+    cancelledCount: number;
+}
+
+export interface BatchDeleteConflict {
+    id: number;
+    reason: string;
+}
+
+export interface BatchDeleteResult {
+    deletedIds: number[];
+    notFoundIds: number[];
+    conflicts: BatchDeleteConflict[];
+    deletedCount: number;
+}
+
 interface TaskQueueScope {
     cwd?: string;
     excludedBatchIds?: string[];
@@ -50,6 +121,44 @@ export class TaskDeletionConflictError extends Error {
         super(message);
         this.name = 'TaskDeletionConflictError';
     }
+}
+
+export function validateIntegerField(
+    name: string,
+    value: number | null | undefined,
+    min: number,
+    max: number,
+): void {
+    if (value === undefined || value === null) return;
+    if (!Number.isInteger(value) || value < min || value > max) {
+        throw new Error(`${name} 必须是 ${min} 到 ${max} 之间的整数`);
+    }
+}
+
+export function validateCommonTaskFields(data: {
+    name: string;
+    agent: string;
+    prompt: string;
+    cwd?: string | null;
+    importance?: number | null;
+    urgency?: number | null;
+    maxRetries?: number | null;
+    retryBackoffMs?: number | null;
+    timeoutMs?: number | null;
+}): void {
+    if (!data.name.trim()) throw new Error('name 不能为空');
+    if (!data.agent.trim()) throw new Error('agent 不能为空');
+    if (!data.prompt.trim()) throw new Error('prompt 不能为空');
+    validateTaskWorkingDirectory(data.cwd);
+    validateIntegerField('importance', data.importance, 1, 5);
+    validateIntegerField('urgency', data.urgency, 1, 5);
+    validateIntegerField('maxRetries', data.maxRetries, 0, 1000);
+    validateIntegerField('retryBackoffMs', data.retryBackoffMs, 0, 86_400_000);
+    validateIntegerField('timeoutMs', data.timeoutMs, 1000, 604_800_000);
+}
+
+function escapeLikePattern(value: string): string {
+    return value.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_');
 }
 
 function hasNoExecutableDependents() {
@@ -105,11 +214,298 @@ function legacyCwdCondition(): SQL {
     return sql`(${tasks.cwd} IS NULL OR trim(${tasks.cwd}) = '')`;
 }
 
+/**
+ * 兼顾索引性能与历史未规范空白 batch_id 兼容：
+ * 等值分支直接命中 tasks_batch_status_idx(batch_id, status)，
+ * 遗留带空白分支仅扫描该覆盖索引的非空子集，不触碰大表堆页。
+ */
+function batchIdMatchCondition(normalizedBatchId: string): SQL {
+    return sql`${tasks.id} IN (
+        SELECT batch_exact.id FROM tasks AS batch_exact
+        WHERE batch_exact.batch_id = ${normalizedBatchId}
+        UNION ALL
+        SELECT batch_legacy.id FROM tasks AS batch_legacy
+        WHERE batch_legacy.batch_id IS NOT NULL
+          AND batch_legacy.batch_id <> ${normalizedBatchId}
+          AND length(batch_legacy.batch_id) > length(${normalizedBatchId})
+          AND trim(batch_legacy.batch_id, ${TASK_BATCH_TRIM_CHARACTERS}) = ${normalizedBatchId}
+    )`;
+}
+
+function activeExecutionCondition(): SQL {
+    return sql`${tasks.id} IN (
+        SELECT active_task.id FROM tasks AS active_task
+        WHERE active_task.status = 'running'
+        UNION
+        SELECT active_run.task_id FROM task_runs AS active_run
+        WHERE active_run.status = 'running'
+    )`;
+}
+
+function emptyDashboardStats(): DashboardStatusStats {
+    return {
+        total: 0,
+        pending: 0,
+        running: 0,
+        activeExecution: 0,
+        done: 0,
+        failed: 0,
+        dead_letter: 0,
+        cancelled: 0,
+    };
+}
+
+function buildNextCandidateSql(hasCwdScope: boolean): string {
+    const cwdClause = hasCwdScope ? 'AND t.cwd = ?' : '';
+    return `
+        WITH
+        active_run_tasks(task_id) AS MATERIALIZED (
+            SELECT DISTINCT task_id
+            FROM task_runs
+            WHERE status = 'running'
+        ),
+        active_batches(batch_id) AS MATERIALIZED (
+            SELECT trim(batch_id, ?) AS batch_id
+            FROM tasks
+            WHERE status = 'running'
+              AND batch_id IS NOT NULL
+              AND trim(batch_id, ?) <> ''
+            UNION
+            SELECT trim(t.batch_id, ?) AS batch_id
+            FROM tasks AS t
+            INNER JOIN active_run_tasks AS art ON t.id = art.task_id
+            WHERE t.batch_id IS NOT NULL
+              AND trim(t.batch_id, ?) <> ''
+            UNION
+            SELECT value AS batch_id FROM json_each(?)
+        )
+        SELECT id FROM (
+            SELECT id, urgency, importance, created_at FROM (
+                SELECT t.id, t.urgency, t.importance, t.created_at
+                FROM tasks AS t
+                WHERE t.status = 'pending'
+                  AND (t.retry_after IS NULL OR t.retry_after <= ?)
+                  ${cwdClause}
+                  AND (
+                      t.depends_on IS NULL
+                      OR EXISTS (
+                          SELECT 1 FROM tasks AS dep
+                          WHERE dep.id = t.depends_on
+                            AND dep.status = 'done'
+                            AND dep.cwd IS t.cwd
+                      )
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM active_run_tasks AS art
+                      WHERE art.task_id = t.id
+                  )
+                  AND (
+                      t.batch_id IS NULL
+                      OR trim(t.batch_id, ?) = ''
+                      OR NOT EXISTS (
+                          SELECT 1 FROM active_batches AS ab
+                          WHERE ab.batch_id = trim(t.batch_id, ?)
+                      )
+                  )
+                ORDER BY t.urgency DESC, t.importance DESC, t.created_at ASC, t.id ASC
+                LIMIT 1
+            )
+            UNION ALL
+            SELECT id, urgency, importance, created_at FROM (
+                SELECT t.id, t.urgency, t.importance, t.created_at
+                FROM tasks AS t
+                WHERE t.status = 'failed'
+                  AND t.retry_count <= t.max_retries
+                  AND (t.retry_after IS NULL OR t.retry_after <= ?)
+                  ${cwdClause}
+                  AND (
+                      t.depends_on IS NULL
+                      OR EXISTS (
+                          SELECT 1 FROM tasks AS dep
+                          WHERE dep.id = t.depends_on
+                            AND dep.status = 'done'
+                            AND dep.cwd IS t.cwd
+                      )
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM active_run_tasks AS art
+                      WHERE art.task_id = t.id
+                  )
+                  AND (
+                      t.batch_id IS NULL
+                      OR trim(t.batch_id, ?) = ''
+                      OR NOT EXISTS (
+                          SELECT 1 FROM active_batches AS ab
+                          WHERE ab.batch_id = trim(t.batch_id, ?)
+                      )
+                  )
+                ORDER BY t.urgency DESC, t.importance DESC, t.created_at ASC, t.id ASC
+                LIMIT 1
+            )
+        )
+        ORDER BY urgency DESC, importance DESC, created_at ASC, id ASC
+        LIMIT 1
+    `;
+}
+
+const COUNT_RUNNING_UNSCOPED_SQL = `
+    SELECT
+        (SELECT count(*) FROM tasks WHERE status = 'running')
+        + (
+            SELECT count(DISTINCT r.task_id)
+            FROM task_runs AS r
+            INNER JOIN tasks AS t ON t.id = r.task_id
+            WHERE r.status = 'running' AND t.status <> 'running'
+        ) AS count
+`;
+
+const DASHBOARD_OVERVIEW_SQL = `
+    WITH active_run_tasks(task_id) AS MATERIALIZED (
+        SELECT DISTINCT task_id
+        FROM task_runs
+        WHERE status = 'running'
+    )
+    SELECT
+        t.cwd AS project_cwd,
+        COUNT(*) AS total,
+        SUM(CASE WHEN t.status = 'pending' THEN 1 ELSE 0 END) AS pending,
+        SUM(CASE WHEN t.status = 'running' THEN 1 ELSE 0 END) AS running_status,
+        SUM(CASE WHEN t.status = 'running' OR EXISTS (
+            SELECT 1 FROM active_run_tasks AS art WHERE art.task_id = t.id
+        ) THEN 1 ELSE 0 END) AS active_execution,
+        SUM(CASE WHEN t.status = 'done' THEN 1 ELSE 0 END) AS done,
+        SUM(CASE WHEN t.status = 'failed' THEN 1 ELSE 0 END) AS failed,
+        SUM(CASE WHEN t.status = 'dead_letter' THEN 1 ELSE 0 END) AS dead_letter,
+        SUM(CASE WHEN t.status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled,
+        MAX(t.created_at) AS last_created_at,
+        MAX(t.id) AS last_task_id,
+        SUM(CASE WHEN t.status = 'done' AND t.finished_at IS NOT NULL AND t.finished_at >= ? THEN 1 ELSE 0 END) AS done_7d,
+        SUM(CASE WHEN t.status IN ('failed', 'dead_letter') AND t.finished_at IS NOT NULL AND t.finished_at >= ? THEN 1 ELSE 0 END) AS failed_7d,
+        SUM(CASE WHEN t.status = 'done' AND t.started_at IS NOT NULL AND t.finished_at IS NOT NULL AND t.finished_at >= ? AND t.finished_at >= t.started_at THEN (t.finished_at - t.started_at) * 1000.0 ELSE 0 END) AS duration_sum_ms_7d,
+        SUM(CASE WHEN t.status = 'done' AND t.started_at IS NOT NULL AND t.finished_at IS NOT NULL AND t.finished_at >= ? AND t.finished_at >= t.started_at THEN 1 ELSE 0 END) AS duration_count_7d
+    FROM tasks AS t
+    GROUP BY t.cwd
+`;
+
+const NEXT_CANDIDATE_GLOBAL_SQL = buildNextCandidateSql(false);
+const NEXT_CANDIDATE_SCOPED_SQL = buildNextCandidateSql(true);
+
+type DrizzleTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
 export class TaskService {
     private static buildScopeWhere(scope?: { cwd?: string }) {
         const conditions: Array<ReturnType<typeof eq>> = [];
         if (scope?.cwd !== undefined) {
             conditions.push(eq(tasks.cwd, scope.cwd));
+        }
+        return conditions;
+    }
+
+    private static cascadeDeadLetterDependents(
+        tx: DrizzleTx,
+        prerequisiteId: number,
+        finishedAt: Date,
+    ): void {
+        tx.update(tasks)
+            .set({
+                status: 'dead_letter',
+                finishedAt,
+                retryAfter: null,
+                resultLog: `依赖任务 #${prerequisiteId} 已进入不可恢复终态`,
+            })
+            .where(blockedDependentsOf(prerequisiteId))
+            .run();
+    }
+
+    private static findNextCandidateId(scope: TaskQueueScope): number | null {
+        const sqlite = getSqlite();
+        const nowMs = Date.now();
+        const excludedBatchIds = [...new Set((scope.excludedBatchIds ?? [])
+            .map((batchId) => normalizeTaskBatchId(batchId))
+            .filter((batchId): batchId is string => Boolean(batchId)))];
+        const excludedJson = JSON.stringify(excludedBatchIds);
+        const trimChars = TASK_BATCH_TRIM_CHARACTERS;
+
+        const row = scope.cwd !== undefined
+            ? sqlite.query(NEXT_CANDIDATE_SCOPED_SQL).get(
+                trimChars,
+                trimChars,
+                trimChars,
+                trimChars,
+                excludedJson,
+                nowMs,
+                scope.cwd,
+                trimChars,
+                trimChars,
+                nowMs,
+                scope.cwd,
+                trimChars,
+                trimChars,
+            ) as { id: number } | null
+            : sqlite.query(NEXT_CANDIDATE_GLOBAL_SQL).get(
+                trimChars,
+                trimChars,
+                trimChars,
+                trimChars,
+                excludedJson,
+                nowMs,
+                trimChars,
+                trimChars,
+                nowMs,
+                trimChars,
+                trimChars,
+            ) as { id: number } | null;
+
+        return row ? Number(row.id) : null;
+    }
+
+    private static buildListConditions(options: TaskListOptions): SQL[] {
+        const conditions: SQL[] = [];
+        if (options.activeExecution) {
+            conditions.push(activeExecutionCondition());
+        } else if (options.status) {
+            conditions.push(eq(tasks.status, options.status));
+        }
+        if (options.batchId !== undefined) {
+            const batchId = normalizeTaskBatchId(options.batchId);
+            conditions.push(batchId ? batchIdMatchCondition(batchId) : sql`0`);
+        }
+        if (options.category) {
+            conditions.push(eq(tasks.category, options.category));
+        }
+        if (options.agent) {
+            conditions.push(eq(tasks.agent, options.agent));
+        }
+        if (options.templateId !== undefined) {
+            conditions.push(eq(tasks.templateId, options.templateId));
+        }
+        if (options.legacyCwd) {
+            conditions.push(legacyCwdCondition());
+        } else if (options.cwd !== undefined) {
+            conditions.push(eq(tasks.cwd, options.cwd));
+        }
+        if (options.search !== undefined) {
+            const trimmed = options.search.trim();
+            if (trimmed.length > 0) {
+                const escaped = `%${escapeLikePattern(trimmed)}%`;
+                const idMatch = /^#?(\d+)$/.exec(trimmed);
+                if (idMatch) {
+                    const numericId = Number(idMatch[1]);
+                    conditions.push(sql`(
+                        ${tasks.id} = ${numericId}
+                        OR ${tasks.name} LIKE ${escaped} ESCAPE '\\'
+                        OR ${tasks.prompt} LIKE ${escaped} ESCAPE '\\'
+                        OR ${tasks.batchId} LIKE ${escaped} ESCAPE '\\'
+                    )`);
+                } else {
+                    conditions.push(sql`(
+                        ${tasks.name} LIKE ${escaped} ESCAPE '\\'
+                        OR ${tasks.prompt} LIKE ${escaped} ESCAPE '\\'
+                        OR ${tasks.batchId} LIKE ${escaped} ESCAPE '\\'
+                        OR CAST(${tasks.id} AS TEXT) LIKE ${escaped} ESCAPE '\\'
+                    )`);
+                }
+            }
         }
         return conditions;
     }
@@ -155,6 +551,32 @@ export class TaskService {
         }, { behavior: 'immediate' });
     }
 
+    static async clone(
+        id: number,
+        overrides: TaskCloneOverrides = {},
+        scope: { cwd?: string } = {},
+    ): Promise<Task | null> {
+        const original = await this.getById(id, scope);
+        if (!original) return null;
+
+        return this.add({
+            name: overrides.name ?? original.name,
+            agent: overrides.agent ?? original.agent,
+            model: overrides.model ?? original.model ?? 'default',
+            variant: overrides.variant === undefined ? original.variant : overrides.variant,
+            prompt: overrides.prompt ?? original.prompt,
+            cwd: overrides.cwd === undefined ? original.cwd : overrides.cwd,
+            category: overrides.category ?? original.category ?? 'general',
+            importance: overrides.importance ?? original.importance ?? 3,
+            urgency: overrides.urgency ?? original.urgency ?? 3,
+            batchId: overrides.batchId === undefined ? original.batchId : overrides.batchId,
+            dependsOn: overrides.dependsOn === undefined ? null : overrides.dependsOn,
+            maxRetries: overrides.maxRetries ?? original.maxRetries ?? 3,
+            retryBackoffMs: overrides.retryBackoffMs ?? original.retryBackoffMs ?? 30000,
+            timeoutMs: overrides.timeoutMs === undefined ? original.timeoutMs : overrides.timeoutMs,
+        });
+    }
+
     static async update(
         id: number,
         data: EditableTaskUpdate,
@@ -198,163 +620,37 @@ export class TaskService {
             // Watchdog/停机恢复会把已失败过的任务放回 pending 且保留 retryCount；降低预算后同样视为耗尽。
             const exhausted = (task.status === 'failed' || task.status === 'pending')
                 && (task.retryCount ?? 0) > maxRetries;
+            const finishedAt = exhausted ? new Date() : undefined;
             const updated = tx.update(tasks).set({
                 ...normalizedData,
                 ...(exhausted ? {
                     status: 'dead_letter',
+                    finishedAt,
                     retryAfter: null,
                 } : {}),
             }).where(eq(tasks.id, id)).returning().get() ?? null;
-            if (exhausted && updated) {
-                const finishedAt = new Date();
-                tx.update(tasks)
-                    .set({
-                        status: 'dead_letter',
-                        finishedAt,
-                        retryAfter: null,
-                        resultLog: `依赖任务 #${id} 已进入不可恢复终态`,
-                    })
-                    .where(blockedDependentsOf(id))
-                    .run();
+            if (exhausted && updated && finishedAt) {
+                this.cascadeDeadLetterDependents(tx, id, finishedAt);
             }
             return updated;
         }, { behavior: 'immediate' });
     }
 
     private static validateNewTask(data: NewTask): void {
-        if (!data.name.trim()) throw new Error('name 不能为空');
-        if (!data.agent.trim()) throw new Error('agent 不能为空');
-        if (!data.prompt.trim()) throw new Error('prompt 不能为空');
-        validateTaskWorkingDirectory(data.cwd);
-        this.validateInteger('importance', data.importance, 1, 5);
-        this.validateInteger('urgency', data.urgency, 1, 5);
-        this.validateInteger('maxRetries', data.maxRetries, 0, 1000);
-        this.validateInteger('retryBackoffMs', data.retryBackoffMs, 0, 86_400_000);
-        this.validateInteger('timeoutMs', data.timeoutMs, 1000, 604_800_000);
-        this.validateInteger('dependsOn', data.dependsOn, 1, Number.MAX_SAFE_INTEGER);
-    }
-
-    private static validateInteger(
-        name: string,
-        value: number | null | undefined,
-        min: number,
-        max: number,
-    ): void {
-        if (value === undefined || value === null) return;
-        if (!Number.isInteger(value) || value < min || value > max) {
-            throw new Error(`${name} 必须是 ${min} 到 ${max} 之间的整数`);
-        }
-    }
-
-    private static buildRunnableTaskWhere(scope: TaskQueueScope) {
-        const baseConditions = [...this.buildScopeWhere(scope)];
-        const nowMs = Date.now();
-        const retryAfterFilter = or(
-            isNull(tasks.retryAfter),
-            sql`${tasks.retryAfter} <= ${nowMs}`,
-        );
-
-        const excludedBatchIds = [...new Set((scope.excludedBatchIds ?? [])
-            .map((batchId) => normalizeTaskBatchId(batchId))
-            .filter((batchId): batchId is string => Boolean(batchId)))];
-        const hasExcludedBatches = excludedBatchIds.length > 0;
-        let batchFilter: ReturnType<typeof sql> | undefined;
-        if (hasExcludedBatches) {
-            batchFilter = or(
-                isNull(tasks.batchId),
-                sql`trim(${tasks.batchId}, ${TASK_BATCH_TRIM_CHARACTERS}) = ''`,
-                sql`trim(${tasks.batchId}, ${TASK_BATCH_TRIM_CHARACTERS}) NOT IN ${excludedBatchIds}`,
-            );
-        }
-
-        const statusConditions = or(
-            and(
-                eq(tasks.status, 'pending'),
-                retryAfterFilter,
-            ),
-            and(
-                eq(tasks.status, 'failed'),
-                sql`${tasks.retryCount} <= ${tasks.maxRetries}`,
-                retryAfterFilter,
-            ),
-        );
-
-        const conditions = [
-            statusConditions,
-            ...baseConditions,
-        ];
-        if (batchFilter) {
-            conditions.push(batchFilter);
-        }
-
-        return and(
-            ...conditions,
-            or(
-                isNull(tasks.dependsOn),
-                sql`EXISTS (
-                    SELECT 1 FROM tasks AS dependency_task
-                    WHERE dependency_task.id = ${tasks.dependsOn}
-                      AND dependency_task.status = 'done'
-                      AND dependency_task.cwd IS ${tasks.cwd}
-                )`,
-            ),
-            or(
-                isNull(tasks.batchId),
-                sql`trim(${tasks.batchId}, ${TASK_BATCH_TRIM_CHARACTERS}) = ''`,
-                sql`NOT EXISTS (
-                    SELECT 1 FROM tasks AS running_batch_task
-                    WHERE trim(running_batch_task.batch_id, ${TASK_BATCH_TRIM_CHARACTERS})
-                        = trim(${tasks.batchId}, ${TASK_BATCH_TRIM_CHARACTERS})
-                      AND (
-                          running_batch_task.status = 'running'
-                          OR EXISTS (
-                              SELECT 1 FROM task_runs AS running_batch_run
-                              WHERE running_batch_run.task_id = running_batch_task.id
-                                AND running_batch_run.status = 'running'
-                          )
-                      )
-                    )`,
-            ),
-            sql`NOT EXISTS (
-                SELECT 1 FROM task_runs AS candidate_active_run
-                WHERE candidate_active_run.task_id = ${tasks.id}
-                  AND candidate_active_run.status = 'running'
-            )`,
-        );
+        validateCommonTaskFields(data);
+        validateIntegerField('dependsOn', data.dependsOn, 1, Number.MAX_SAFE_INTEGER);
     }
 
     static async next(scope: TaskQueueScope = {}): Promise<Task | null> {
-
-        const result = await db
-            .select()
-            .from(tasks)
-            .where(this.buildRunnableTaskWhere(scope))
-            .orderBy(
-                desc(tasks.urgency),
-                desc(tasks.importance),
-                asc(tasks.createdAt),
-                asc(tasks.id),
-            )
-            .limit(1);
-
-        return result[0] ?? null;
+        const candidateId = this.findNextCandidateId(scope);
+        if (candidateId === null) return null;
+        return db.select().from(tasks).where(eq(tasks.id, candidateId)).get() ?? null;
     }
 
     static async claimNext(scope: TaskQueueScope = {}): Promise<Task | null> {
         return db.transaction((tx) => {
-            const candidate = tx
-                .select()
-                .from(tasks)
-                .where(this.buildRunnableTaskWhere(scope))
-                .orderBy(
-                    desc(tasks.urgency),
-                    desc(tasks.importance),
-                    asc(tasks.createdAt),
-                    asc(tasks.id),
-                )
-                .limit(1)
-                .get();
-            if (!candidate) return null;
+            const candidateId = this.findNextCandidateId(scope);
+            if (candidateId === null) return null;
 
             return tx
                 .update(tasks)
@@ -363,7 +659,7 @@ export class TaskService {
                     startedAt: new Date(),
                     finishedAt: null,
                 })
-                .where(eq(tasks.id, candidate.id))
+                .where(eq(tasks.id, candidateId))
                 .returning()
                 .get() ?? null;
         }, { behavior: 'immediate' });
@@ -372,14 +668,16 @@ export class TaskService {
     static async countRunning(
         scope: { cwd?: string; legacyCwd?: boolean; batchId?: string } = {},
     ): Promise<number> {
-        const scopeConditions = scope.legacyCwd
+        if (!scope.legacyCwd && scope.cwd === undefined && scope.batchId === undefined) {
+            const row = getSqlite().query(COUNT_RUNNING_UNSCOPED_SQL).get() as { count: number } | null;
+            return Number(row?.count ?? 0);
+        }
+        const scopeConditions: SQL[] = scope.legacyCwd
             ? [legacyCwdCondition()]
             : this.buildScopeWhere(scope);
         if (scope.batchId !== undefined) {
             const batchId = normalizeTaskBatchId(scope.batchId);
-            scopeConditions.push(batchId
-                ? sql`trim(${tasks.batchId}, ${TASK_BATCH_TRIM_CHARACTERS}) = ${batchId}`
-                : sql`0`);
+            scopeConditions.push(batchId ? batchIdMatchCondition(batchId) : sql`0`);
         }
         return db.transaction((tx) => {
             const runningTasks = tx
@@ -407,7 +705,7 @@ export class TaskService {
             or(
                 eq(tasks.status, 'pending'),
                 and(
-                eq(tasks.status, 'failed'),
+                    eq(tasks.status, 'failed'),
                     sql`${tasks.retryCount} <= ${tasks.maxRetries}`,
                 ),
             ),
@@ -469,11 +767,12 @@ export class TaskService {
             const newRetryCount = (current.retryCount ?? 0) + 1;
             const maxRetries = current.maxRetries ?? 3;
             const isDeadLetter = options?.setDeadLetter ?? newRetryCount > maxRetries;
+            const finishedAt = new Date();
             const failed = tx
                 .update(tasks)
                 .set({
                     status: isDeadLetter ? 'dead_letter' : 'failed',
-                    finishedAt: new Date(),
+                    finishedAt,
                     resultLog: log,
                     retryCount: newRetryCount,
                     retryAfter: isDeadLetter
@@ -487,15 +786,7 @@ export class TaskService {
                 .returning()
                 .get();
             if (failed?.status === 'dead_letter') {
-                tx.update(tasks)
-                    .set({
-                        status: 'dead_letter',
-                        finishedAt: new Date(),
-                        retryAfter: null,
-                        resultLog: `依赖任务 #${id} 已进入不可恢复终态`,
-                    })
-                    .where(blockedDependentsOf(id))
-                    .run();
+                this.cascadeDeadLetterDependents(tx, id, finishedAt);
             }
             return failed ?? null;
         }, { behavior: 'immediate' });
@@ -575,7 +866,7 @@ export class TaskService {
                     currentTask.retryBackoffMs ?? 30000,
                 ));
 
-            const failed = tx
+            const failedTask = tx
                 .update(tasks)
                 .set({
                     status: isDeadLetter ? 'dead_letter' : 'failed',
@@ -587,24 +878,16 @@ export class TaskService {
                 .where(and(eq(tasks.id, taskId), eq(tasks.status, 'running')))
                 .returning()
                 .get();
-            if (!failed) return null;
+            if (!failedTask) return null;
 
             tx.update(taskRuns)
                 .set({ status: 'failed', finishedAt, log })
                 .where(and(eq(taskRuns.id, runId), eq(taskRuns.status, 'running')))
                 .run();
-            if (failed.status === 'dead_letter') {
-                tx.update(tasks)
-                    .set({
-                        status: 'dead_letter',
-                        finishedAt,
-                        retryAfter: null,
-                        resultLog: `依赖任务 #${taskId} 已进入不可恢复终态`,
-                    })
-                    .where(blockedDependentsOf(taskId))
-                    .run();
+            if (failedTask.status === 'dead_letter') {
+                this.cascadeDeadLetterDependents(tx, taskId, finishedAt);
             }
-            return failed;
+            return failedTask;
         }, { behavior: 'immediate' });
         return failed;
     }
@@ -661,15 +944,7 @@ export class TaskService {
                 .where(and(eq(tasks.id, taskId), eq(tasks.status, 'running')))
                 .run();
             if (recoveryStatus === 'dead_letter') {
-                tx.update(tasks)
-                    .set({
-                        status: 'dead_letter',
-                        finishedAt,
-                        retryAfter: null,
-                        resultLog: `依赖任务 #${taskId} 已进入不可恢复终态`,
-                    })
-                    .where(blockedDependentsOf(taskId))
-                    .run();
+                this.cascadeDeadLetterDependents(tx, taskId, finishedAt);
             }
             return {
                 status: recoveryStatus,
@@ -756,20 +1031,6 @@ export class TaskService {
         return result.length;
     }
 
-    static async rejectBlockedDependents(prerequisiteId: number): Promise<number> {
-        const result = await db
-            .update(tasks)
-            .set({
-                status: 'dead_letter',
-                finishedAt: new Date(),
-                retryAfter: null,
-                resultLog: `依赖任务 #${prerequisiteId} 已进入不可恢复终态`,
-            })
-            .where(blockedDependentsOf(prerequisiteId))
-            .returning({ id: tasks.id });
-        return result.length;
-    }
-
     static async markPendingForRetry(
         id: number,
         retryAfterMs: number,
@@ -799,15 +1060,7 @@ export class TaskService {
                 .returning()
                 .get();
             if (!task) return null;
-            tx.update(tasks)
-                .set({
-                    status: 'dead_letter',
-                    finishedAt,
-                    retryAfter: null,
-                    resultLog: `依赖任务 #${id} 已进入不可恢复终态`,
-                })
-                .where(blockedDependentsOf(id))
-                .run();
+            this.cascadeDeadLetterDependents(tx, id, finishedAt);
             return task;
         }, { behavior: 'immediate' });
     }
@@ -876,16 +1129,54 @@ export class TaskService {
                 .returning()
                 .get();
             if (!task) return null;
-            tx.update(tasks)
-                .set({
-                    status: 'dead_letter',
-                    finishedAt,
-                    retryAfter: null,
-                    resultLog: `依赖任务 #${id} 已进入不可恢复终态`,
-                })
-                .where(blockedDependentsOf(id))
-                .run();
+            this.cascadeDeadLetterDependents(tx, id, finishedAt);
             return task;
+        }, { behavior: 'immediate' });
+    }
+
+    static async cancelBatch(
+        ids: number[],
+        scope: { cwd?: string } = {},
+    ): Promise<BatchCancelResult> {
+        const uniqueIds = [...new Set(ids.filter((id) => Number.isInteger(id) && id > 0))];
+        if (uniqueIds.length === 0) {
+            return { cancelledIds: [], skippedIds: [], cancelledCount: 0 };
+        }
+        return db.transaction((tx) => {
+            const finishedAt = new Date();
+            const cancelledIds: number[] = [];
+            const skippedIds: number[] = [];
+            for (const id of uniqueIds) {
+                const task = tx
+                    .update(tasks)
+                    .set({
+                        status: 'cancelled',
+                        finishedAt,
+                        retryAfter: null,
+                    })
+                    .where(and(
+                        eq(tasks.id, id),
+                        or(
+                            eq(tasks.status, 'pending'),
+                            eq(tasks.status, 'running'),
+                            eq(tasks.status, 'failed'),
+                        ),
+                        ...this.buildScopeWhere(scope),
+                    ))
+                    .returning({ id: tasks.id })
+                    .get();
+                if (task) {
+                    cancelledIds.push(task.id);
+                    this.cascadeDeadLetterDependents(tx, task.id, finishedAt);
+                } else {
+                    skippedIds.push(id);
+                }
+            }
+            return {
+                cancelledIds,
+                skippedIds,
+                cancelledCount: cancelledIds.length,
+            };
         }, { behavior: 'immediate' });
     }
 
@@ -915,16 +1206,38 @@ export class TaskService {
         const sqlite = getSqlite();
         const scopeFilter = scope.cwd === undefined ? '' : 'AND candidate.cwd = ?';
         const parameters = scope.cwd === undefined
-            ? [TASK_BATCH_TRIM_CHARACTERS, normalizedBatchId]
-            : [TASK_BATCH_TRIM_CHARACTERS, normalizedBatchId, scope.cwd];
+            ? [
+                normalizedBatchId,
+                normalizedBatchId,
+                normalizedBatchId,
+                TASK_BATCH_TRIM_CHARACTERS,
+                normalizedBatchId,
+            ]
+            : [
+                normalizedBatchId,
+                normalizedBatchId,
+                normalizedBatchId,
+                TASK_BATCH_TRIM_CHARACTERS,
+                normalizedBatchId,
+                scope.cwd,
+            ];
 
         return db.transaction(() => sqlite.query(`
             WITH RECURSIVE
+            matched_batch_ids(id) AS MATERIALIZED (
+                SELECT id FROM tasks WHERE batch_id = ?
+                UNION ALL
+                SELECT id FROM tasks
+                WHERE batch_id IS NOT NULL
+                  AND batch_id <> ?
+                  AND length(batch_id) > length(?)
+                  AND trim(batch_id, ?) = ?
+            ),
             candidate(id, cwd, depends_on) AS MATERIALIZED (
                 SELECT candidate.id, candidate.cwd, candidate.depends_on
                 FROM tasks AS candidate
-                WHERE trim(candidate.batch_id, ?) = ?
-                  AND candidate.status IN ('failed', 'dead_letter')
+                INNER JOIN matched_batch_ids AS mb ON mb.id = candidate.id
+                WHERE candidate.status IN ('failed', 'dead_letter')
                   ${scopeFilter}
             ),
             retryable(id, cwd, depends_on) AS (
@@ -976,45 +1289,37 @@ export class TaskService {
         return result[0] || null;
     }
 
-    static async list(options: {
-        status?: TaskStatus;
-        activeExecution?: boolean;
-        batchId?: string;
-        category?: string;
-        cwd?: string;
-        legacyCwd?: boolean;
-        limit?: number;
-        offset?: number;
-    } = {}): Promise<Task[]> {
-        let query = db.select().from(tasks).$dynamic();
-
-        const conditions = [];
-        if (options.activeExecution) {
-            conditions.push(or(
-                eq(tasks.status, 'running'),
-                sql`EXISTS (
-                    SELECT 1 FROM task_runs AS active_list_run
-                    WHERE active_list_run.task_id = ${tasks.id}
-                      AND active_list_run.status = 'running'
-                )`,
-            ));
-        } else if (options.status) {
-            conditions.push(eq(tasks.status, options.status));
-        }
-        if (options.batchId !== undefined) {
-            const batchId = normalizeTaskBatchId(options.batchId);
-            conditions.push(batchId
-                ? sql`trim(${tasks.batchId}, ${TASK_BATCH_TRIM_CHARACTERS}) = ${batchId}`
-                : sql`0`);
-        }
-        if (options.category) {
-            conditions.push(eq(tasks.category, options.category));
-        }
-        if (options.legacyCwd) {
-            conditions.push(legacyCwdCondition());
-        } else if (options.cwd !== undefined) {
-            conditions.push(eq(tasks.cwd, options.cwd));
-        }
+    static async list(options: TaskListOptions = {}): Promise<Task[]> {
+        const conditions = this.buildListConditions(options);
+        let query = (options.excludeResultLog
+            ? db.select({
+                id: tasks.id,
+                name: tasks.name,
+                agent: tasks.agent,
+                model: tasks.model,
+                variant: tasks.variant,
+                prompt: tasks.prompt,
+                cwd: tasks.cwd,
+                category: tasks.category,
+                importance: tasks.importance,
+                urgency: tasks.urgency,
+                batchId: tasks.batchId,
+                dependsOn: tasks.dependsOn,
+                status: tasks.status,
+                createdAt: tasks.createdAt,
+                startedAt: tasks.startedAt,
+                finishedAt: tasks.finishedAt,
+                resultLog: sql<string | null>`NULL`,
+                retryCount: tasks.retryCount,
+                maxRetries: tasks.maxRetries,
+                retryBackoffMs: tasks.retryBackoffMs,
+                retryAfter: tasks.retryAfter,
+                timeoutMs: tasks.timeoutMs,
+                templateId: tasks.templateId,
+                scheduledAt: tasks.scheduledAt,
+            }).from(tasks)
+            : db.select().from(tasks)
+        ).$dynamic();
 
         if (conditions.length > 0) {
             query = query.where(and(...conditions));
@@ -1032,17 +1337,64 @@ export class TaskService {
         return await query;
     }
 
+    static async listCompact(options: TaskListOptions = {}): Promise<TaskCompactRow[]> {
+        const conditions = this.buildListConditions(options);
+        let query = db
+            .select({
+                id: tasks.id,
+                name: tasks.name,
+                agent: tasks.agent,
+                model: tasks.model,
+                variant: tasks.variant,
+                prompt: tasks.prompt,
+                cwd: tasks.cwd,
+                category: tasks.category,
+                importance: tasks.importance,
+                urgency: tasks.urgency,
+                batchId: tasks.batchId,
+                dependsOn: tasks.dependsOn,
+                status: tasks.status,
+                createdAt: tasks.createdAt,
+                startedAt: tasks.startedAt,
+                finishedAt: tasks.finishedAt,
+                retryCount: tasks.retryCount,
+                maxRetries: tasks.maxRetries,
+                retryBackoffMs: tasks.retryBackoffMs,
+                retryAfter: tasks.retryAfter,
+                timeoutMs: tasks.timeoutMs,
+                templateId: tasks.templateId,
+                scheduledAt: tasks.scheduledAt,
+                hasResultLog: sql<number>`CASE WHEN ${tasks.resultLog} IS NOT NULL AND length(${tasks.resultLog}) > 0 THEN 1 ELSE 0 END`,
+                resultLogPreview: sql<string | null>`CASE WHEN ${tasks.resultLog} IS NULL THEN NULL ELSE substr(${tasks.resultLog}, 1, 512) END`,
+            })
+            .from(tasks)
+            .$dynamic();
+
+        if (conditions.length > 0) {
+            query = query.where(and(...conditions));
+        }
+        query = query.orderBy(desc(tasks.createdAt), desc(tasks.id));
+        if (options.limit) query = query.limit(options.limit);
+        if (options.offset) query = query.offset(options.offset);
+
+        const rows = await query;
+        return rows.map((row) => ({
+            ...row,
+            resultLog: null,
+            hasResultLog: Number(row.hasResultLog) === 1,
+            resultLogPreview: row.resultLogPreview,
+        }));
+    }
+
     static async stats(options: {
         batchId?: string;
         cwd?: string;
         legacyCwd?: boolean;
     } = {}): Promise<Record<string, number>> {
-        const conditions = [];
+        const conditions: SQL[] = [];
         if (options.batchId !== undefined) {
             const batchId = normalizeTaskBatchId(options.batchId);
-            conditions.push(batchId
-                ? sql`trim(${tasks.batchId}, ${TASK_BATCH_TRIM_CHARACTERS}) = ${batchId}`
-                : sql`0`);
+            conditions.push(batchId ? batchIdMatchCondition(batchId) : sql`0`);
         }
         if (options.legacyCwd) {
             conditions.push(legacyCwdCondition());
@@ -1080,39 +1432,158 @@ export class TaskService {
         return stats;
     }
 
-    static async projectSummaries(limit = 100): Promise<TaskProjectSummary[]> {
-        this.validateInteger('limit', limit, 1, 1000);
-        const lastCreatedAt = sql<number | null>`max(${tasks.createdAt})`;
-        const lastTaskId = sql<number>`max(${tasks.id})`;
-        const rows = await db
-            .select({
-                cwd: tasks.cwd,
-                total: sql<number>`count(*)`,
-                pending: sql<number>`sum(CASE WHEN ${tasks.status} = 'pending' THEN 1 ELSE 0 END)`,
-                running: sql<number>`sum(CASE WHEN ${tasks.status} = 'running' OR EXISTS (
-                    SELECT 1 FROM task_runs AS active_project_run
-                    WHERE active_project_run.task_id = ${tasks.id}
-                      AND active_project_run.status = 'running'
-                ) THEN 1 ELSE 0 END)`,
-                failed: sql<number>`sum(CASE WHEN ${tasks.status} IN ('failed', 'dead_letter') THEN 1 ELSE 0 END)`,
-                done: sql<number>`sum(CASE WHEN ${tasks.status} = 'done' THEN 1 ELSE 0 END)`,
-                lastCreatedAt,
-            })
-            .from(tasks)
-            .where(sql`${tasks.cwd} IS NOT NULL AND trim(${tasks.cwd}) <> ''`)
-            .groupBy(tasks.cwd)
-            .orderBy(desc(lastCreatedAt), desc(lastTaskId))
-            .limit(limit);
+    static async dashboardOverview(
+        cwdOrOptions?: string | { cwd?: string; legacyCwd?: boolean; projectLimit?: number },
+    ): Promise<DashboardOverview> {
+        const options = typeof cwdOrOptions === 'string'
+            ? { cwd: cwdOrOptions }
+            : (cwdOrOptions ?? {});
+        const projectLimit = options.projectLimit ?? 100;
+        validateIntegerField('projectLimit', projectLimit, 1, 1000);
 
-        return rows.flatMap((row) => row.cwd === null ? [] : [{
-            cwd: row.cwd,
-            total: Number(row.total),
-            pending: Number(row.pending),
-            running: Number(row.running),
-            failed: Number(row.failed),
-            done: Number(row.done),
-            lastCreatedAt: row.lastCreatedAt === null ? null : Number(row.lastCreatedAt) * 1000,
-        }]);
+        const cutoff7dSec = Math.floor(Date.now() / 1000) - 7 * 86_400;
+        const sqlite = getSqlite();
+        const rows = sqlite.query(DASHBOARD_OVERVIEW_SQL).all(
+            cutoff7dSec,
+            cutoff7dSec,
+            cutoff7dSec,
+            cutoff7dSec,
+        ) as Array<{
+            project_cwd: string | null;
+            total: number;
+            pending: number;
+            running_status: number;
+            active_execution: number;
+            done: number;
+            failed: number;
+            dead_letter: number;
+            cancelled: number;
+            last_created_at: number | null;
+            last_task_id: number;
+            done_7d: number;
+            failed_7d: number;
+            duration_sum_ms_7d: number;
+            duration_count_7d: number;
+        }>;
+
+        const globalStats = emptyDashboardStats();
+        const legacyStats = emptyDashboardStats();
+        const allProjects: Array<{
+            summary: DashboardProjectSummary;
+            stats: DashboardStatusStats;
+            lastCreatedAtSec: number;
+            lastTaskId: number;
+        }> = [];
+        let hasLegacyCwd = false;
+        let legacyTaskCount = 0;
+        let scopedStats: DashboardStatusStats | null = null;
+
+        for (const row of rows) {
+            const total = Number(row.total ?? 0);
+            const pending = Number(row.pending ?? 0);
+            const running = Number(row.running_status ?? 0);
+            const activeExecution = Number(row.active_execution ?? 0);
+            const done = Number(row.done ?? 0);
+            const failed = Number(row.failed ?? 0);
+            const deadLetter = Number(row.dead_letter ?? 0);
+            const cancelled = Number(row.cancelled ?? 0);
+
+            globalStats.total += total;
+            globalStats.pending += pending;
+            globalStats.running += running;
+            globalStats.activeExecution += activeExecution;
+            globalStats.done += done;
+            globalStats.failed += failed;
+            globalStats.dead_letter += deadLetter;
+            globalStats.cancelled += cancelled;
+
+            const isLegacy = row.project_cwd === null || row.project_cwd.trim() === '';
+            if (isLegacy) {
+                if (total > 0) hasLegacyCwd = true;
+                legacyTaskCount += total;
+                legacyStats.total += total;
+                legacyStats.pending += pending;
+                legacyStats.running += running;
+                legacyStats.activeExecution += activeExecution;
+                legacyStats.done += done;
+                legacyStats.failed += failed;
+                legacyStats.dead_letter += deadLetter;
+                legacyStats.cancelled += cancelled;
+                continue;
+            }
+
+            const rowStats: DashboardStatusStats = {
+                total,
+                pending,
+                running,
+                activeExecution,
+                done,
+                failed,
+                dead_letter: deadLetter,
+                cancelled,
+            };
+
+            if (!options.legacyCwd && options.cwd !== undefined && row.project_cwd === options.cwd) {
+                scopedStats = rowStats;
+            }
+
+            const durationCount = Number(row.duration_count_7d ?? 0);
+            const durationSum = Number(row.duration_sum_ms_7d ?? 0);
+            allProjects.push({
+                stats: rowStats,
+                lastCreatedAtSec: row.last_created_at === null ? -1 : Number(row.last_created_at),
+                lastTaskId: Number(row.last_task_id ?? 0),
+                summary: {
+                    cwd: row.project_cwd!,
+                    total,
+                    pending,
+                    running: activeExecution,
+                    failed: failed + deadLetter,
+                    done,
+                    deadLetter,
+                    cancelled,
+                    lastCreatedAt: row.last_created_at === null ? null : Number(row.last_created_at) * 1000,
+                    done7d: Number(row.done_7d ?? 0),
+                    failed7d: Number(row.failed_7d ?? 0),
+                    avgDurationMs7d: durationCount > 0
+                        ? Math.round(durationSum / durationCount)
+                        : null,
+                },
+            });
+        }
+
+        allProjects.sort((a, b) => (
+            (b.lastCreatedAtSec - a.lastCreatedAtSec) || (b.lastTaskId - a.lastTaskId)
+        ));
+        const projects = allProjects.slice(0, projectLimit).map((item) => item.summary);
+
+        const resolvedScoped = options.legacyCwd
+            ? legacyStats
+            : options.cwd !== undefined
+                ? (scopedStats ?? emptyDashboardStats())
+                : { ...globalStats };
+
+        return {
+            global: globalStats,
+            scoped: resolvedScoped,
+            projects,
+            hasLegacyCwd,
+            legacyTaskCount,
+        };
+    }
+
+    static async projectSummaries(limit = 100): Promise<TaskProjectSummary[]> {
+        validateIntegerField('limit', limit, 1, 1000);
+        const overview = await this.dashboardOverview({ projectLimit: limit });
+        return overview.projects.map((project) => ({
+            cwd: project.cwd,
+            total: project.total,
+            pending: project.pending,
+            running: project.running,
+            failed: project.failed,
+            done: project.done,
+            lastCreatedAt: project.lastCreatedAt,
+        }));
     }
 
     static async delete(id: number, scope: { cwd?: string } = {}): Promise<boolean> {
@@ -1155,6 +1626,85 @@ export class TaskService {
         );
     }
 
+    static async deleteBatch(
+        ids: number[],
+        scope: { cwd?: string } = {},
+    ): Promise<BatchDeleteResult> {
+        const uniqueIds = [...new Set(ids.filter((id) => Number.isInteger(id) && id > 0))];
+        if (uniqueIds.length === 0) {
+            return { deletedIds: [], notFoundIds: [], conflicts: [], deletedCount: 0 };
+        }
+        return db.transaction((tx) => {
+            const deletedIds: number[] = [];
+            let remaining = [...uniqueIds].sort((a, b) => b - a);
+
+            // 按叶到根收敛：当批内同时包含前置任务与下游任务时，先删下游再删前置，同时严守全部安全护栏。
+            while (remaining.length > 0) {
+                let progressed = false;
+                const nextRemaining: number[] = [];
+                for (const id of remaining) {
+                    const deleted = tx.delete(tasks).where(and(
+                        eq(tasks.id, id),
+                        sql`${tasks.status} <> 'running'`,
+                        sql`NOT EXISTS (
+                            SELECT 1 FROM ${taskRuns}
+                            WHERE ${taskRuns.taskId} = ${tasks.id}
+                              AND ${taskRuns.status} = 'running'
+                        )`,
+                        hasNoExecutableDependents(),
+                        ...this.buildScopeWhere(scope),
+                    )).returning({ id: tasks.id }).get();
+                    if (deleted) {
+                        tx.delete(taskRuns).where(eq(taskRuns.taskId, id)).run();
+                        deletedIds.push(id);
+                        progressed = true;
+                    } else {
+                        nextRemaining.push(id);
+                    }
+                }
+                remaining = nextRemaining;
+                if (!progressed) break;
+            }
+
+            const notFoundIds: number[] = [];
+            const conflicts: BatchDeleteConflict[] = [];
+            for (const id of remaining) {
+                const exists = tx
+                    .select({ id: tasks.id })
+                    .from(tasks)
+                    .where(and(eq(tasks.id, id), ...this.buildScopeWhere(scope)))
+                    .get();
+                if (!exists) {
+                    notFoundIds.push(id);
+                    continue;
+                }
+                const dependent = tx
+                    .select({ id: tasks.id })
+                    .from(tasks)
+                    .where(and(
+                        eq(tasks.dependsOn, id),
+                        sql`${tasks.status} IN ('pending', 'running', 'failed', 'dead_letter')`,
+                    ))
+                    .orderBy(asc(tasks.id))
+                    .limit(1)
+                    .get();
+                conflicts.push({
+                    id,
+                    reason: dependent
+                        ? `任务 #${id} 仍被可执行任务 #${dependent.id} 依赖，请先处理依赖任务`
+                        : `任务 #${id} 正在运行，请先取消任务并等待执行进程退出`,
+                });
+            }
+
+            return {
+                deletedIds,
+                notFoundIds,
+                conflicts,
+                deletedCount: deletedIds.length,
+            };
+        }, { behavior: 'immediate' });
+    }
+
     static async deleteOlderThan(
         retentionDays: number,
         shouldStop: () => boolean = () => false,
@@ -1171,82 +1721,100 @@ export class TaskService {
                 id INTEGER NOT NULL PRIMARY KEY
             ) WITHOUT ROWID;
         `);
+
+        // 使用 prepare() + finally finalize() 避免 bun:sqlite 的 query() 缓存语句锁住临时表导致 DROP 触发 SQLITE_LOCKED。
+        const clearCandidatesStmt = sqlite.prepare(`DELETE FROM ${candidateTable}`);
+        const firstPageCandidatesStmt = sqlite.prepare(`
+            INSERT INTO ${candidateTable}(id)
+            SELECT candidate.id
+            FROM tasks AS candidate
+            WHERE candidate.status IN ('done', 'dead_letter', 'cancelled')
+              AND candidate.finished_at IS NOT NULL
+              AND candidate.finished_at < ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM task_runs AS active_run
+                  WHERE active_run.task_id = candidate.id
+                    AND active_run.status = 'running'
+              )
+            ORDER BY candidate.id DESC
+            LIMIT ?
+        `);
+        const nextPageCandidatesStmt = sqlite.prepare(`
+            INSERT INTO ${candidateTable}(id)
+            SELECT candidate.id
+            FROM tasks AS candidate
+            WHERE candidate.status IN ('done', 'dead_letter', 'cancelled')
+              AND candidate.finished_at IS NOT NULL
+              AND candidate.finished_at < ?
+              AND candidate.id < ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM task_runs AS active_run
+                  WHERE active_run.task_id = candidate.id
+                    AND active_run.status = 'running'
+              )
+            ORDER BY candidate.id DESC
+            LIMIT ?
+        `);
+        const minCandidateStmt = sqlite.prepare(`SELECT min(id) AS nextCeilingId FROM ${candidateTable}`);
+        const pruneAnomalousStmt = sqlite.prepare(`
+            DELETE FROM ${candidateTable}
+            WHERE EXISTS (
+                SELECT 1 FROM tasks AS anomalous
+                WHERE anomalous.id = ${candidateTable}.id
+                  AND anomalous.depends_on IS NOT NULL
+                  AND anomalous.depends_on >= anomalous.id
+            )
+        `);
+        const pruneDependentStmt = sqlite.prepare(`
+            DELETE FROM ${candidateTable}
+            WHERE EXISTS (
+                SELECT 1 FROM tasks AS dependent_task
+                WHERE dependent_task.depends_on = ${candidateTable}.id
+                  AND NOT EXISTS (
+                      SELECT 1 FROM ${candidateTable} AS selected_dependent
+                      WHERE selected_dependent.id = dependent_task.id
+                  )
+            )
+        `);
+        const countSelectedStmt = sqlite.prepare(`SELECT count(*) AS count FROM ${candidateTable}`);
+        const deleteTasksStmt = sqlite.prepare(`
+            DELETE FROM tasks
+            WHERE id IN (SELECT id FROM ${candidateTable})
+        `);
+        const verifyRemainingStmt = sqlite.prepare(`
+            SELECT count(*) AS count
+            FROM tasks
+            WHERE id IN (SELECT id FROM ${candidateTable})
+        `);
+
         try {
             let ceilingId: number | null = null;
             while (true) {
                 if (shouldStop()) return deletedTotal;
                 const batch = db.transaction(() => {
-                    sqlite.query(`DELETE FROM ${candidateTable}`).run();
-                    const ceilingPredicate = ceilingId == null
-                        ? ''
-                        : 'AND candidate.id < ?';
-                    const rawCandidateStatement = sqlite.query(`
-                        INSERT INTO ${candidateTable}(id)
-                        SELECT candidate.id
-                        FROM tasks AS candidate NOT INDEXED
-                        WHERE candidate.status IN ('done', 'dead_letter', 'cancelled')
-                          AND candidate.finished_at IS NOT NULL
-                          AND candidate.finished_at < ?
-                          ${ceilingPredicate}
-                          AND NOT EXISTS (
-                              SELECT 1 FROM task_runs AS active_run
-                              WHERE active_run.task_id = candidate.id
-                                AND active_run.status = 'running'
-                          )
-                        ORDER BY candidate.id DESC
-                        LIMIT ?
-                    `);
+                    clearCandidatesStmt.run();
                     const rawCount = ceilingId == null
-                        ? rawCandidateStatement.run(cutoffSec, batchSize).changes
-                        : rawCandidateStatement.run(cutoffSec, ceilingId, batchSize).changes;
+                        ? firstPageCandidatesStmt.run(cutoffSec, batchSize).changes
+                        : nextPageCandidatesStmt.run(cutoffSec, ceilingId, batchSize).changes;
                     if (rawCount === 0) return { deleted: 0, nextCeilingId: null };
-                    const rawPage = sqlite.query(`
-                        SELECT min(id) AS nextCeilingId FROM ${candidateTable}
-                    `).get() as { nextCeilingId: number };
+                    const rawPage = minCandidateStmt.get() as { nextCeilingId: number };
 
                     // 正常依赖边总是 child.id > parent.id。反向边或自环说明数据异常，
                     // 先保留该节点，再通过下面的叶到根剪枝保留整个受影响祖先链。
-                    sqlite.query(`
-                        DELETE FROM ${candidateTable}
-                        WHERE EXISTS (
-                            SELECT 1 FROM tasks AS anomalous
-                            WHERE anomalous.id = ${candidateTable}.id
-                              AND anomalous.depends_on IS NOT NULL
-                              AND anomalous.depends_on >= anomalous.id
-                        )
-                    `).run();
+                    pruneAnomalousStmt.run();
 
                     while (true) {
-                        const pruned = sqlite.query(`
-                            DELETE FROM ${candidateTable}
-                            WHERE EXISTS (
-                                SELECT 1 FROM tasks AS dependent_task
-                                WHERE dependent_task.depends_on = ${candidateTable}.id
-                                  AND NOT EXISTS (
-                                      SELECT 1 FROM ${candidateTable} AS selected_dependent
-                                      WHERE selected_dependent.id = dependent_task.id
-                                  )
-                            )
-                        `).run().changes;
+                        const pruned = pruneDependentStmt.run().changes;
                         if (pruned === 0) break;
                     }
 
-                    const selected = sqlite.query(`
-                        SELECT count(*) AS count FROM ${candidateTable}
-                    `).get() as { count: number };
+                    const selected = countSelectedStmt.get() as { count: number };
                     if (selected.count === 0) {
                         return { deleted: 0, nextCeilingId: rawPage.nextCeilingId };
                     }
 
-                    sqlite.query(`
-                        DELETE FROM tasks
-                        WHERE id IN (SELECT id FROM ${candidateTable})
-                    `).run();
-                    const remaining = sqlite.query(`
-                        SELECT count(*) AS count
-                        FROM tasks
-                        WHERE id IN (SELECT id FROM ${candidateTable})
-                    `).get() as { count: number };
+                    deleteTasksStmt.run();
+                    const remaining = verifyRemainingStmt.get() as { count: number };
                     if (remaining.count !== 0) {
                         throw new Error('历史清理候选在同一写事务内发生漂移，已回滚本批删除');
                     }
@@ -1261,6 +1829,15 @@ export class TaskService {
             }
             return deletedTotal;
         } finally {
+            clearCandidatesStmt.finalize();
+            firstPageCandidatesStmt.finalize();
+            nextPageCandidatesStmt.finalize();
+            minCandidateStmt.finalize();
+            pruneAnomalousStmt.finalize();
+            pruneDependentStmt.finalize();
+            countSelectedStmt.finalize();
+            deleteTasksStmt.finalize();
+            verifyRemainingStmt.finalize();
             sqlite.exec(`DROP TABLE IF EXISTS ${candidateTable}`);
         }
     }

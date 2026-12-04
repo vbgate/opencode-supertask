@@ -6,6 +6,7 @@ import { Scheduler } from './scheduler';
 import { closeDb } from '@core/db';
 import { TaskService } from '@core/services/task.service';
 import { initializeGatewayHealth, resetGatewayHealth } from './health';
+import { gatewayEvents } from './events';
 import { identifyGatewayProcess, isProcessAlive } from '@core/process-control';
 import { getPackageVersion } from '@core/package-version';
 
@@ -198,6 +199,7 @@ async function main() {
             }
 
             await runGatewayShutdownStep(failures, 'lock.release', () => releaseLock());
+            await runGatewayShutdownStep(failures, 'events.reset', () => gatewayEvents.reset());
             await runGatewayShutdownStep(failures, 'health.reset', () => resetGatewayHealth());
             await runGatewayShutdownStep(failures, 'database.close', () => closeDb());
 

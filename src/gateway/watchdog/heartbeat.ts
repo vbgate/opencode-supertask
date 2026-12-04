@@ -2,11 +2,12 @@ import { openCodeExecutable } from '@core/opencode-cli';
 import { TaskRunService } from '@core/services/task-run.service';
 import { TaskService } from '@core/services/task.service';
 import {
+    inspectSpawnedProcessTreePresence,
     isProcessAlive,
-    isSpawnedProcessTreeAlive,
     signalRecordedProcessTreeWithResult,
     waitForSpawnedProcessTreeExit,
 } from '@core/process-control';
+import { gatewayEvents } from '@gateway/events';
 import {
     LEGACY_GUARDIAN_LAUNCH_PROTOCOL,
     TOKEN_GUARDIAN_LAUNCH_PROTOCOL,
@@ -50,10 +51,11 @@ export async function checkHeartbeats(
             }
             if (run.childPid != null
                 && run.launchProtocol !== TOKEN_GUARDIAN_LAUNCH_PROTOCOL) {
-                if (!isProcessAlive(run.childPid)
-                    && !isSpawnedProcessTreeAlive(run.childPid)) {
-                    // 旧协议没有不可复用的进程身份，绝不向存活 PID/PGID 发信号；
-                    // 但进程组明确不存在时无需长期隔离，可以安全收敛数据库状态。
+                if (run.childPid > 0
+                    && !isProcessAlive(run.childPid)
+                    && inspectSpawnedProcessTreePresence(run.childPid) === 'not-running') {
+                    // 旧协议没有不可复用的进程身份，绝不向存活或状态不明的 PID/PGID 发信号；
+                    // 仅在进程与进程组均明确不存在时才安全收敛数据库状态。
                 } else {
                     console.warn(JSON.stringify({
                         ts: new Date().toISOString(),
@@ -139,6 +141,22 @@ export async function checkHeartbeats(
             );
             if (!recovery) continue;
             result.recoveredRuns += 1;
+            gatewayEvents.emitRunFinished({
+                runId: run.runId,
+                taskId: run.taskId,
+                status: 'failed',
+                taskStatus: recovery.status,
+                cwd: run.taskCwd,
+            });
+            gatewayEvents.emitTaskChanged({
+                taskId: run.taskId,
+                cwd: run.taskCwd,
+                status: recovery.status,
+                reason: 'watchdog-recover',
+            });
+            if (recovery.status === 'pending' && (recovery.retryAfterMs == null || recovery.retryAfterMs <= Date.now())) {
+                gatewayEvents.requestWake('watchdog-recover');
+            }
 
             if (recovery.status === 'dead_letter') {
                 console.log(JSON.stringify({

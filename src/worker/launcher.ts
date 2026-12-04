@@ -1,4 +1,5 @@
 import { spawn } from 'child_process';
+import { readdirSync, readFileSync } from 'fs';
 import {
     drainProofForIdentity,
     isLaunchIdentity,
@@ -36,14 +37,39 @@ function waitForRelease(): Promise<boolean> {
     });
 }
 
-async function hasOtherProcessGroupMembers(): Promise<boolean | null> {
+function hasOtherProcessGroupMembersLinuxProc(): boolean | null {
+    try {
+        const entries = readdirSync('/proc');
+        for (const entry of entries) {
+            if (!/^\d+$/.test(entry)) continue;
+            const pid = Number(entry);
+            if (pid === process.pid) continue;
+            let stat: string;
+            try {
+                stat = readFileSync(`/proc/${entry}/stat`, 'utf8');
+            } catch {
+                continue;
+            }
+            const closeParen = stat.lastIndexOf(')');
+            if (closeParen < 0) continue;
+            const fields = stat.slice(closeParen + 2).trim().split(/\s+/);
+            const processGroupId = Number(fields[2]);
+            if (processGroupId === process.pid) return true;
+        }
+        return false;
+    } catch {
+        return null;
+    }
+}
+
+function runPsProbe(args: string[]): Promise<{ output: string; inspectionPid: number | undefined } | null> {
     return new Promise((resolve) => {
-        const inspection = spawn('ps', ['-axo', 'pid=,pgid='], {
+        const inspection = spawn('ps', args, {
             stdio: ['ignore', 'pipe', 'ignore'],
         });
         let output = '';
         let settled = false;
-        const finish = (result: boolean | null) => {
+        const finish = (result: { output: string; inspectionPid: number | undefined } | null) => {
             if (settled) return;
             settled = true;
             clearTimeout(timeout);
@@ -67,17 +93,41 @@ async function hasOtherProcessGroupMembers(): Promise<boolean | null> {
                 finish(null);
                 return;
             }
-            const hasMembers = output.split('\n').some((line) => {
-                const match = line.trim().match(/^(\d+)\s+(\d+)$/);
-                if (!match) return false;
-                const pid = Number(match[1]);
-                const processGroupId = Number(match[2]);
-                return pid !== process.pid
-                    && pid !== inspection.pid
-                    && processGroupId === process.pid;
-            });
-            finish(hasMembers);
+            finish({ output, inspectionPid: inspection.pid });
         });
+    });
+}
+
+async function hasOtherProcessGroupMembers(): Promise<boolean | null> {
+    if (process.platform === 'linux') {
+        const procResult = hasOtherProcessGroupMembersLinuxProc();
+        if (procResult !== null) return procResult;
+    }
+
+    if (process.platform === 'darwin') {
+        const groupProbe = await runPsProbe(['-g', String(process.pid), '-o', 'pid=']);
+        if (groupProbe) {
+            const pids = groupProbe.output
+                .split('\n')
+                .map((line) => line.trim())
+                .filter((line) => /^\d+$/.test(line))
+                .map(Number);
+            if (pids.includes(process.pid)) {
+                return pids.some((pid) => pid !== process.pid && pid !== groupProbe.inspectionPid);
+            }
+        }
+    }
+
+    const allProbe = await runPsProbe(['-axo', 'pid=,pgid=']);
+    if (!allProbe) return null;
+    return allProbe.output.split('\n').some((line) => {
+        const match = line.trim().match(/^(\d+)\s+(\d+)$/);
+        if (!match) return false;
+        const pid = Number(match[1]);
+        const processGroupId = Number(match[2]);
+        return pid !== process.pid
+            && pid !== allProbe.inspectionPid
+            && processGroupId === process.pid;
     });
 }
 

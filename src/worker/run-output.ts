@@ -10,13 +10,16 @@ type OutputStream = 'stdout' | 'stderr';
  * echo child/subagent session IDs inside tool output.
  */
 export class RunOutput {
-    private tail = '';
+    private lines: string[] = [];
+    private head = 0;
+    private totalChars = 0;
     private readonly partial: Record<OutputStream, string> = { stdout: '', stderr: '' };
     private sessionId: string | null = null;
 
     constructor(
         private readonly maxChars: number,
         private readonly onSessionId: (sessionId: string) => void,
+        private readonly onLine?: (stream: OutputStream, line: string) => void,
     ) {}
 
     push(stream: OutputStream, chunk: string): void {
@@ -39,13 +42,52 @@ export class RunOutput {
     }
 
     text(): string {
-        return this.tail;
+        if (this.head >= this.lines.length) return '';
+        return this.head === 0 ? this.lines.join('') : this.lines.slice(this.head).join('');
     }
 
     private appendLine(stream: OutputStream, line: string): void {
         const clean = line.endsWith('\r') ? line.slice(0, -1) : line;
-        this.tail = `${this.tail}${clean}\n`.slice(-this.maxChars);
+        this.pushBoundedLine(`${clean}\n`);
+        if (this.onLine) {
+            try {
+                this.onLine(stream, clean);
+            } catch {
+            }
+        }
         if (stream === 'stdout' && this.sessionId === null) this.detectSessionId(clean);
+    }
+
+    private pushBoundedLine(entry: string): void {
+        if (this.maxChars <= 0) return;
+        if (entry.length >= this.maxChars) {
+            const truncated = entry.slice(-this.maxChars);
+            this.lines = [truncated];
+            this.head = 0;
+            this.totalChars = truncated.length;
+            return;
+        }
+
+        this.lines.push(entry);
+        this.totalChars += entry.length;
+
+        while (this.totalChars > this.maxChars && this.head < this.lines.length) {
+            const first = this.lines[this.head];
+            if (this.totalChars - first.length >= this.maxChars) {
+                this.totalChars -= first.length;
+                this.head += 1;
+            } else {
+                const overflow = this.totalChars - this.maxChars;
+                this.lines[this.head] = first.slice(overflow);
+                this.totalChars = this.maxChars;
+                break;
+            }
+        }
+
+        if (this.head >= 1024 && this.head * 2 >= this.lines.length) {
+            this.lines = this.lines.slice(this.head);
+            this.head = 0;
+        }
     }
 
     private detectSessionId(line: string): void {

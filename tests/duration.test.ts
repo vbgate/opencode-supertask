@@ -56,6 +56,7 @@ describe("parseDuration", () => {
     });
 
     test("纯数字（毫秒）", () => {
+        expect(parseDuration("0")).toBe(0);
         expect(parseDuration("60000")).toBe(60_000);
         expect(parseDuration("1000")).toBe(1000);
     });
@@ -74,8 +75,13 @@ describe("parseDuration", () => {
     test("无效输入返回 null", () => {
         expect(parseDuration("abc")).toBeNull();
         expect(parseDuration("")).toBeNull();
-        expect(parseDuration("0")).toBeNull();
+        expect(parseDuration("   ")).toBeNull();
+        expect(parseDuration("-0")).toBeNull();
+        expect(parseDuration("-1")).toBeNull();
         expect(parseDuration("-1h")).toBeNull();
+        expect(parseDuration("Infinity")).toBeNull();
+        expect(parseDuration("-Infinity")).toBeNull();
+        expect(parseDuration("NaN")).toBeNull();
     });
 
     test('拒绝空 ISO 8601 时长与非数字分量', () => {

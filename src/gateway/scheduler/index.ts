@@ -13,10 +13,12 @@ import {
     markGatewayFailure,
     markGatewaySuccess,
 } from '../health';
+import { gatewayEvents } from '../events';
 
 export class Scheduler {
     private stopped = false;
     private ticking = false;
+    private tickPromise: Promise<void> | null = null;
     private timer: ReturnType<typeof setInterval> | null = null;
     private dueSweep: { cutoffNow: number; cursor: DueTemplateCursor | null } | null = null;
 
@@ -30,18 +32,32 @@ export class Scheduler {
         await this.initializeTemplates();
         markGatewaySuccess('scheduler');
 
-        this.timer = setInterval(() => this.tick(), this.cfg.scheduler.checkIntervalMs);
+        this.timer = setInterval(() => {
+            void this.tick();
+        }, this.cfg.scheduler.checkIntervalMs);
     }
 
-    stop() {
+    async stop(): Promise<void> {
         this.stopped = true;
         if (this.timer) {
             clearInterval(this.timer);
             this.timer = null;
         }
+        if (this.tickPromise) {
+            await this.tickPromise;
+        }
     }
 
-    private async tick() {
+    private tick(): Promise<void> {
+        if (this.stopped || this.ticking) return this.tickPromise ?? Promise.resolve();
+        const run = this.runTick().finally(() => {
+            if (this.tickPromise === run) this.tickPromise = null;
+        });
+        this.tickPromise = run;
+        return run;
+    }
+
+    private async runTick(): Promise<void> {
         if (this.stopped || this.ticking) return;
         markGatewayActivity('scheduler');
         this.ticking = true;
@@ -51,9 +67,21 @@ export class Scheduler {
             const dueTemplates = await getDueTemplates(sweep.cursor, sweep.cutoffNow);
             const lastTemplate = dueTemplates.at(-1);
             for (const tmpl of dueTemplates) {
+                if (this.stopped) break;
                 try {
                     const task = await cloneTaskFromTemplate(tmpl.id, tmpl.nextRunAt!);
                     if (task) {
+                        gatewayEvents.emitTaskChanged({
+                            taskId: task.id,
+                            cwd: task.cwd,
+                            status: task.status,
+                            reason: 'scheduler-clone',
+                        });
+                        gatewayEvents.emitTemplateChanged({
+                            templateId: tmpl.id,
+                            reason: 'scheduler-clone',
+                        });
+                        gatewayEvents.requestWake('scheduler-clone');
                         console.log(JSON.stringify({
                             ts: new Date().toISOString(),
                             level: 'info',
@@ -74,14 +102,16 @@ export class Scheduler {
                     }));
                 }
             }
-            this.dueSweep = dueTemplates.length < DUE_TEMPLATE_BATCH_SIZE
-                || lastTemplate?.nextRunAt == null
-                ? null
-                : {
-                    cutoffNow: sweep.cutoffNow,
-                    cursor: { nextRunAt: lastTemplate.nextRunAt, id: lastTemplate.id },
-                };
-            if (!hadFailure) markGatewaySuccess('scheduler');
+            if (!this.stopped) {
+                this.dueSweep = dueTemplates.length < DUE_TEMPLATE_BATCH_SIZE
+                    || lastTemplate?.nextRunAt == null
+                    ? null
+                    : {
+                        cutoffNow: sweep.cutoffNow,
+                        cursor: { nextRunAt: lastTemplate.nextRunAt, id: lastTemplate.id },
+                    };
+                if (!hadFailure) markGatewaySuccess('scheduler');
+            }
         } catch (err) {
             markGatewayFailure('scheduler', err);
             console.error(JSON.stringify({

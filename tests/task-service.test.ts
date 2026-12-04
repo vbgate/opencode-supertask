@@ -1476,4 +1476,180 @@ describe('TaskService', () => {
             expect((await TaskService.getById(active.id))?.status).toBe('running');
         });
     });
+
+    describe('Bug #4 回归与新增查询/原子闭环', () => {
+        test('update() 将保留失败次数的 pending 任务降预算收敛为 dead_letter 时补写 finishedAt', async () => {
+            const parent = await TaskService.add({
+                name: '待重跑父任务',
+                agent: 'build',
+                prompt: '测试收敛',
+                cwd: process.cwd(),
+                maxRetries: 3,
+            });
+            const child = await TaskService.add({
+                name: '下游子任务',
+                agent: 'build',
+                prompt: '依赖父任务',
+                cwd: process.cwd(),
+                dependsOn: parent.id,
+            });
+            await TaskService.markPendingForRetry(parent.id, Date.now(), 2);
+
+            const updated = await TaskService.update(parent.id, { maxRetries: 1 });
+            expect(updated?.status).toBe('dead_letter');
+            expect(updated?.finishedAt).not.toBeNull();
+
+            const cascadedChild = await TaskService.getById(child.id);
+            expect(cascadedChild?.status).toBe('dead_letter');
+            expect(cascadedChild?.finishedAt).not.toBeNull();
+
+            const cleaned = await TaskService.deleteOlderThan(-1);
+            expect(cleaned).toBe(2);
+        });
+
+        test('list() 支持 search / agent / templateId / excludeResultLog 与 listCompact()', async () => {
+            const t1 = await TaskService.add({
+                name: '优化 SQLite 100% 索引',
+                agent: 'build',
+                prompt: '重写 claimNext 并发查询',
+                cwd: process.cwd(),
+                batchId: 'perf-batch',
+                templateId: 42,
+            });
+            const t2 = await TaskService.add({
+                name: '编写发布说明',
+                agent: 'docs',
+                prompt: '整理 changelog',
+                cwd: process.cwd(),
+                batchId: 'docs_batch',
+                templateId: 99,
+            });
+            await TaskService.start(t1.id);
+            await TaskService.done(t1.id, 'A'.repeat(2000));
+
+            expect((await TaskService.list({ search: '100%' })).map((t) => t.id)).toEqual([t1.id]);
+            expect((await TaskService.list({ search: `#${t2.id}` })).map((t) => t.id)).toEqual([t2.id]);
+            expect((await TaskService.list({ search: 'docs_batch' })).map((t) => t.id)).toEqual([t2.id]);
+            expect((await TaskService.list({ agent: 'docs' })).map((t) => t.id)).toEqual([t2.id]);
+            expect((await TaskService.list({ templateId: 42 })).map((t) => t.id)).toEqual([t1.id]);
+
+            const noLog = await TaskService.list({ excludeResultLog: true });
+            expect(noLog.find((t) => t.id === t1.id)?.resultLog).toBeNull();
+
+            const compact = await TaskService.listCompact({ agent: 'build' });
+            expect(compact.length).toBe(1);
+            expect(compact[0].hasResultLog).toBe(true);
+            expect(compact[0].resultLog).toBeNull();
+            expect(compact[0].resultLogPreview?.length).toBe(512);
+        });
+
+        test('dashboardOverview() 单次聚合返回全局、项目 7 天统计、平均耗时与 legacyCwd', async () => {
+            const cwdA = process.cwd();
+            const nowSec = Math.floor(Date.now() / 1000);
+            const tDone = await TaskService.add({ name: '完成任务', agent: 'build', prompt: 'p', cwd: cwdA });
+            const tFail = await TaskService.add({ name: '失败任务', agent: 'build', prompt: 'p', cwd: cwdA, maxRetries: 0 });
+            await TaskService.add({ name: '排队任务', agent: 'build', prompt: 'p', cwd: cwdA });
+            testDb.sqlite.query(
+                `UPDATE tasks SET status = 'done', started_at = ?, finished_at = ? WHERE id = ?`,
+            ).run(nowSec - 120, nowSec - 60, tDone.id);
+            testDb.sqlite.query(
+                `UPDATE tasks SET status = 'dead_letter', finished_at = ? WHERE id = ?`,
+            ).run(nowSec - 30, tFail.id);
+            await testDb.db.insert(testDb.schema.tasks).values({
+                name: '历史无目录任务',
+                agent: 'build',
+                prompt: 'legacy',
+                cwd: null,
+            });
+
+            const overview = await TaskService.dashboardOverview(cwdA);
+            expect(overview.global.total).toBe(4);
+            expect(overview.global.done).toBe(1);
+            expect(overview.global.dead_letter).toBe(1);
+            expect(overview.scoped.total).toBe(3);
+            expect(overview.hasLegacyCwd).toBe(true);
+            expect(overview.legacyTaskCount).toBe(1);
+            expect(overview.projects.length).toBe(1);
+            expect(overview.projects[0]).toMatchObject({
+                cwd: cwdA,
+                total: 3,
+                done: 1,
+                failed: 1,
+                pending: 1,
+                done7d: 1,
+                failed7d: 1,
+                avgDurationMs7d: 60_000,
+            });
+        });
+
+        test('clone() 保留合法配置并支持覆写参数', async () => {
+            const orig = await TaskService.add({
+                name: '原任务',
+                agent: 'build',
+                model: 'openai/gpt-5',
+                variant: 'high',
+                prompt: '原始提示词',
+                cwd: process.cwd(),
+                importance: 4,
+                urgency: 5,
+                batchId: 'b1',
+                maxRetries: 2,
+                retryBackoffMs: 5000,
+                timeoutMs: 60_000,
+            });
+            await TaskService.start(orig.id);
+            await TaskService.done(orig.id, 'ok');
+
+            const cloned = await TaskService.clone(orig.id, {
+                name: '再跑一次',
+                urgency: 2,
+            });
+            expect(cloned).not.toBeNull();
+            expect(cloned!.id).not.toBe(orig.id);
+            expect(cloned!.status).toBe('pending');
+            expect(cloned!.name).toBe('再跑一次');
+            expect(cloned!.urgency).toBe(2);
+            expect(cloned!.importance).toBe(4);
+            expect(cloned!.model).toBe('openai/gpt-5');
+            expect(cloned!.variant).toBe('high');
+            expect(cloned!.batchId).toBe('b1');
+            expect(cloned!.timeoutMs).toBe(60_000);
+            expect(await TaskService.clone(999_999)).toBeNull();
+        });
+
+        test('cancelBatch() 与 deleteBatch() 复用单条安全护栏并支持叶到根批量删除', async () => {
+            const parent = await TaskService.add({ name: '父任务', agent: 'build', prompt: 'p', cwd: process.cwd() });
+            const child = await TaskService.add({
+                name: '子任务', agent: 'build', prompt: 'p', cwd: process.cwd(), dependsOn: parent.id,
+            });
+            const running = await TaskService.add({ name: '运行中', agent: 'build', prompt: 'p', cwd: process.cwd() });
+            await TaskService.start(running.id);
+            const doneTask = await TaskService.add({ name: '已完成', agent: 'build', prompt: 'p', cwd: process.cwd() });
+            await TaskService.start(doneTask.id);
+            await TaskService.done(doneTask.id);
+
+            const cancelRes = await TaskService.cancelBatch([parent.id, doneTask.id, 999_999]);
+            expect(cancelRes.cancelledIds).toEqual([parent.id]);
+            expect(cancelRes.skippedIds).toEqual([doneTask.id, 999_999]);
+            expect((await TaskService.getById(child.id))?.status).toBe('dead_letter');
+
+            const deleteRes = await TaskService.deleteBatch([parent.id, child.id, running.id, 999_999]);
+            expect(deleteRes.deletedIds.sort((a, b) => a - b)).toEqual([parent.id, child.id]);
+            expect(deleteRes.notFoundIds).toEqual([999_999]);
+            expect(deleteRes.conflicts.length).toBe(1);
+            expect(deleteRes.conflicts[0].id).toBe(running.id);
+        });
+
+        test('同一连接连续调用 deleteOlderThan() 不会因临时表缓存语句触发 SQLITE_LOCKED', async () => {
+            const t1 = await TaskService.add({ name: '旧1', agent: 'build', prompt: 'p', cwd: process.cwd() });
+            await TaskService.start(t1.id);
+            await TaskService.done(t1.id);
+            expect(await TaskService.deleteOlderThan(-1)).toBe(1);
+
+            const t2 = await TaskService.add({ name: '旧2', agent: 'build', prompt: 'p', cwd: process.cwd() });
+            await TaskService.start(t2.id);
+            await TaskService.done(t2.id);
+            expect(await TaskService.deleteOlderThan(-1)).toBe(1);
+        });
+    });
 });

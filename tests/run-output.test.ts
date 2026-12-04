@@ -54,4 +54,18 @@ describe('RunOutput', () => {
         output.push('stdout', 'y'.repeat(100));
         expect(output.text().length).toBeLessThanOrEqual(16);
     });
+
+    test('支持 onLine 回调且环形行缓冲与 slice(-maxChars) 尾部语义严格一致', () => {
+        const seen: Array<{ stream: string; line: string }> = [];
+        const output = new RunOutput(64, () => {}, (stream, line) => seen.push({ stream, line }));
+        let expected = '';
+        for (let i = 0; i < 200; i += 1) {
+            const line = `line-${i}-${'a'.repeat(i % 7)}`;
+            output.push(i % 2 === 0 ? 'stdout' : 'stderr', `${line}\n`);
+            expected = `${expected}${line}\n`.slice(-64);
+        }
+        expect(seen.length).toBe(200);
+        expect(seen[0]).toEqual({ stream: 'stdout', line: 'line-0-' });
+        expect(output.text()).toBe(expected);
+    });
 });

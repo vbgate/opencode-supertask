@@ -12,6 +12,7 @@ import { join } from 'path';
 import { tmpdir } from 'os';
 import {
     LAUNCH_IDENTITY_ARGUMENT,
+    LEGACY_GUARDIAN_LAUNCH_PROTOCOL,
     TOKEN_GUARDIAN_LAUNCH_PROTOCOL,
 } from '../src/core/launch-protocol';
 import {
@@ -451,6 +452,24 @@ setInterval(() => {}, 1000);
             await waitForSpawnedProcessTreeExit(reused.pid, 3_000);
             rmSync(dir, { recursive: true, force: true });
         }
+    });
+
+    test.each([0, -1])('旧协议记录的 childPid=%i 无法确认进程组状态时必须保持隔离（fail-closed）', async (invalidPid) => {
+        const task = await createTask({ maxRetries: 2 });
+        await TaskService.start(task.id);
+        const run = await TaskRunService.create({
+            taskId: task.id,
+            status: 'running',
+            launchProtocol: LEGACY_GUARDIAN_LAUNCH_PROTOCOL,
+        });
+        await TaskRunService.updatePid(run.id, 2_147_483_647, invalidPid);
+
+        const result = await checkHeartbeats(600_000);
+
+        expect(result.quarantinedRuns).toBe(1);
+        expect(result.recoveredRuns).toBe(0);
+        expect((await TaskService.getById(task.id))?.status).toBe('running');
+        expect((await TaskRunService.getById(run.id))?.status).toBe('running');
     });
 });
 

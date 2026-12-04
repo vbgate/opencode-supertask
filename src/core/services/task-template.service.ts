@@ -2,9 +2,9 @@ import { db, schema } from '@core/db';
 import { and, eq, desc, sql } from 'drizzle-orm';
 import type { TaskTemplate, NewTaskTemplate, ScheduleType } from '@core/db/schema';
 import { getNextCronRun, isValidCronExpr } from '@core/cron-parser';
-import { validateTaskWorkingDirectory } from '@core/task-working-directory';
 import { normalizeTaskBatchId } from '@core/task-batch';
 import { normalizeModelVariant } from '@core/model-variant';
+import { validateCommonTaskFields, validateIntegerField } from './task.service';
 
 const { taskTemplates } = schema;
 
@@ -40,10 +40,7 @@ export class TaskTemplateService {
     }
 
     private static validate(data: NewTaskTemplate): void {
-        if (!data.name.trim()) throw new Error('name 不能为空');
-        if (!data.agent.trim()) throw new Error('agent 不能为空');
-        if (!data.prompt.trim()) throw new Error('prompt 不能为空');
-        validateTaskWorkingDirectory(data.cwd);
+        validateCommonTaskFields(data);
 
         const scheduleType = data.scheduleType as ScheduleType;
         if (!['cron', 'delayed', 'recurring'].includes(scheduleType)) {
@@ -59,24 +56,7 @@ export class TaskTemplateService {
             throw new Error('runAt 必须是正整数时间戳');
         }
 
-        this.validateInteger('importance', data.importance, 1, 5);
-        this.validateInteger('urgency', data.urgency, 1, 5);
-        this.validateInteger('maxInstances', data.maxInstances, 1, 1000);
-        this.validateInteger('maxRetries', data.maxRetries, 0, 1000);
-        this.validateInteger('retryBackoffMs', data.retryBackoffMs, 0, 86_400_000);
-        this.validateInteger('timeoutMs', data.timeoutMs, 1000, 604_800_000);
-    }
-
-    private static validateInteger(
-        name: string,
-        value: number | null | undefined,
-        min: number,
-        max: number,
-    ): void {
-        if (value === undefined || value === null) return;
-        if (!Number.isInteger(value) || value < min || value > max) {
-            throw new Error(`${name} 必须是 ${min} 到 ${max} 之间的整数`);
-        }
+        validateIntegerField('maxInstances', data.maxInstances, 1, 1000);
     }
 
     static async list(limit = 50, offset = 0): Promise<TaskTemplate[]> {

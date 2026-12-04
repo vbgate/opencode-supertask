@@ -32,8 +32,10 @@ function parseRawDuration(trimmed: string): number | null {
         return ((days * 86400) + (hours * 3600) + (minutes * 60) + seconds) * 1000;
     }
 
-    const asNumber = Number(trimmed);
-    if (!isNaN(asNumber) && asNumber > 0) return asNumber;
+    if (trimmed.length > 0 && !trimmed.startsWith('-')) {
+        const asNumber = Number(trimmed);
+        if (Number.isFinite(asNumber) && asNumber >= 0) return asNumber;
+    }
 
     return null;
 }

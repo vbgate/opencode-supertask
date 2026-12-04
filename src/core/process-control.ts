@@ -1,4 +1,5 @@
 import { fileURLToPath } from 'url';
+import { readFileSync } from 'fs';
 import { basename, dirname, resolve } from 'path';
 import {
     isLaunchIdentity,
@@ -75,11 +76,51 @@ export type RecordedProcessSignalResult =
 export type GatewayProcessIdentity = 'match' | 'mismatch' | 'unknown' | 'not-running';
 export type SpawnedProcessTreePresence = 'running' | 'not-running' | 'unknown';
 
+const SUPPORTS_NATIVE_SPAWN_SYNC_TIMEOUT = (() => {
+    const version = typeof Bun !== 'undefined' ? Bun.version : '';
+    const match = /^(\d+)\.(\d+)/.exec(version);
+    if (!match) return false;
+    const major = Number(match[1]);
+    const minor = Number(match[2]);
+    return major > 1 || (major === 1 && minor >= 2);
+})();
+
 function runBoundedOsCommand(
     command: string,
     args: string[],
     captureOutput = true,
 ): { status: number | null; stdout: string } {
+    if (SUPPORTS_NATIVE_SPAWN_SYNC_TIMEOUT) {
+        try {
+            const result = Bun.spawnSync({
+                cmd: [command, ...args],
+                timeout: OS_COMMAND_TIMEOUT_MS,
+                maxBuffer: OS_COMMAND_MAX_OUTPUT_BYTES,
+                detached: process.platform !== 'win32',
+                stdin: 'ignore',
+                stdout: captureOutput ? 'pipe' : 'ignore',
+                stderr: 'ignore',
+            });
+            if (process.platform !== 'win32' && result.pid > 1) {
+                try {
+                    process.kill(-result.pid, 'SIGKILL');
+                } catch {
+                }
+            }
+            if (result.signalCode || result.exitCode === null) {
+                return { status: null, stdout: '' };
+            }
+            return {
+                status: result.exitCode,
+                stdout: captureOutput && result.stdout
+                    ? new TextDecoder().decode(result.stdout)
+                    : '',
+            };
+        } catch {
+            return { status: null, stdout: '' };
+        }
+    }
+
     // Bun 1.1.45 ignores child_process.spawnSync timeouts. The helper remains
     // synchronous to callers while enforcing the deadline with Bun.spawn.
     const result = Bun.spawnSync({
@@ -150,7 +191,34 @@ export function inspectSpawnedProcessTreePresence(pid: number): SpawnedProcessTr
     }
 }
 
+function inspectLinuxProcProcess(pid: number): ProcessInfo | null {
+    try {
+        const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const closeParen = stat.lastIndexOf(')');
+        if (closeParen < 0) return null;
+        const fields = stat.slice(closeParen + 2).trim().split(/\s+/);
+        const processGroupId = Number(fields[2]);
+        if (!Number.isInteger(processGroupId) || processGroupId <= 0) return null;
+
+        const rawCmdline = readFileSync(`/proc/${pid}/cmdline`);
+        if (rawCmdline.byteLength === 0) return null;
+        const command = new TextDecoder()
+            .decode(rawCmdline)
+            .replace(/\0+$/, '')
+            .replaceAll('\0', ' ')
+            .trim();
+        if (!command) return null;
+        return { processGroupId, command };
+    } catch {
+        return null;
+    }
+}
+
 function inspectUnixProcess(pid: number): ProcessInfo | null {
+    if (process.platform === 'linux') {
+        const procInfo = inspectLinuxProcProcess(pid);
+        if (procInfo) return procInfo;
+    }
     const result = runBoundedOsCommand(
         'ps',
         ['-o', 'pgid=', '-o', 'command=', '-p', String(pid)],
@@ -367,14 +435,6 @@ export function signalRecordedProcessTreeWithResult(
     } catch {
         return isProcessAlive(pid) ? 'signal-failed' : absentLeaderResult(pid);
     }
-}
-
-export async function waitForProcessExit(pid: number, timeoutMs = 5_000): Promise<boolean> {
-    const deadline = Date.now() + timeoutMs;
-    while (isProcessAlive(pid) && Date.now() < deadline) {
-        await Bun.sleep(Math.min(50, deadline - Date.now()));
-    }
-    return !isProcessAlive(pid);
 }
 
 export async function waitForSpawnedProcessTreeExit(
