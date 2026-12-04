@@ -1334,8 +1334,11 @@ app.get('/runs', async (c) => {
     const countQuery = cwdFilter
         ? db.select({ count: sql<number>`count(*)` }).from(taskRuns).innerJoin(tasks, eq(taskRuns.taskId, tasks.id)).$dynamic()
         : db.select({ count: sql<number>`count(*)` }).from(taskRuns).$dynamic();
+    const allCountQuery = cwdFilter
+        ? db.select({ count: sql<number>`count(*)` }).from(taskRuns).innerJoin(tasks, eq(taskRuns.taskId, tasks.id)).where(eq(tasks.cwd, cwdFilter))
+        : db.select({ count: sql<number>`count(*)` }).from(taskRuns);
 
-    const [runMetas, totalRow, sidebar] = await Promise.all([
+    const [runMetas, totalRow, allTotalRow, sidebar] = await Promise.all([
         TaskRunService.listMeta({
             limit,
             offset,
@@ -1344,10 +1347,12 @@ app.get('/runs', async (c) => {
             ...(cwdFilter ? { cwd: cwdFilter } : {}),
         }),
         countConditions.length > 0 ? countQuery.where(and(...countConditions)).get() : countQuery.get(),
+        parsedStatus ? allCountQuery.get() : Promise.resolve(null),
         loadSidebarContext(cwdFilter),
     ]);
 
     const total = Number(totalRow?.count ?? 0);
+    const allTotal = parsedStatus ? Number(allTotalRow?.count ?? 0) : total;
     const totalPages = Math.max(1, Math.ceil(total / limit));
     if (page > totalPages) {
         const params = new URLSearchParams({ page: String(totalPages) });
@@ -1382,6 +1387,7 @@ app.get('/runs', async (c) => {
         page,
         totalPages,
         total,
+        allTotal,
     });
 
     return c.html(renderLayout({
@@ -1420,6 +1426,11 @@ app.get('/system', async (c) => {
         TaskTemplateService.stats(),
         loadSidebarContext(''),
     ]);
+    const runningTaskIds = [...new Set(runningRuns.map((run) => run.taskId))];
+    const runningTaskRows = runningTaskIds.length > 0
+        ? await db.select({ id: schema.tasks.id, name: schema.tasks.name }).from(schema.tasks).where(inArray(schema.tasks.id, runningTaskIds))
+        : [];
+    const runningTaskNames = new Map(runningTaskRows.map((row) => [row.id, row.name]));
 
     const view = renderSystemView({
         locale,
@@ -1432,6 +1443,7 @@ app.get('/system', async (c) => {
         configExists,
         health: sidebar.health,
         runningRuns,
+        runningTaskNames,
         templateStats,
     });
 

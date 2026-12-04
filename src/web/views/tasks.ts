@@ -122,9 +122,6 @@ export function renderTasksView(params: TasksViewParams): { title: string; topba
 
     const topbar = `
       <h1 class="view-title">${esc(viewTitle)}</h1>
-      <div class="kpi-strip" role="navigation">
-        ${kpiPills.map((item) => `<a href="${esc(baseLink(item.status))}" class="kpi-pill ${statusFilter === item.status ? 'active' : ''}">${item.dot ? `<span class="kpi-dot ${item.dot}"></span>` : ''}<span>${item.label}</span><span class="kpi-count">${item.count}</span></a>`).join('')}
-      </div>
     </div>
     <div class="topbar-right">
       <label class="search-wrap">
@@ -132,15 +129,27 @@ export function renderTasksView(params: TasksViewParams): { title: string; topba
         <input id="task-search-input" type="search" value="${esc(search)}" placeholder="${t(locale, 'filter.searchTasks')}" aria-label="${t(locale, 'filter.searchTasks')}" oninput="onSearchInput(this.value)">
         <span class="kbd-hint">/</span>
       </label>
-      ${availableAgents.length > 0 ? `<select class="compact-select" aria-label="${t(locale, 'table.agent')}" onchange="onAgentFilterChange(this.value)">
-        <option value="">${t(locale, 'filter.allAgents')}</option>
-        ${availableAgents.map((a) => `<option value="${esc(a)}" ${agentFilter === a ? 'selected' : ''}>${esc(a)}</option>`).join('')}
-      </select>` : ''}
-      ${availableBatches.length > 0 ? `<select class="compact-select" aria-label="${t(locale, 'template.batchId')}" onchange="onBatchFilterChange(this.value)">
-        <option value="">${t(locale, 'filter.allBatches')}</option>
-        ${availableBatches.map((b) => `<option value="${esc(b)}" ${batchFilter === b ? 'selected' : ''}>${esc(b)}</option>`).join('')}
-      </select>` : ''}
       <button type="button" class="btn btn-primary" onclick="openTaskCreator()">${icon('plus')}${t(locale, 'action.createTask')}</button>`;
+
+    const statusToolbar = `<div class="status-toolbar">
+      <div class="status-strip" role="navigation" aria-label="${t(locale, 'table.status')}">
+        ${kpiPills.map((item) => {
+            const active = statusFilter === item.status;
+            const zero = item.status !== '' && item.count === 0 && !active;
+            return `<a href="${esc(baseLink(item.status))}" class="kpi-pill${active ? ' active' : ''}${zero ? ' is-zero' : ''}">${item.dot ? `<span class="kpi-dot ${item.dot}"></span>` : ''}<span>${item.label}</span><span class="kpi-count">${item.count}</span></a>`;
+        }).join('')}
+      </div>
+      ${availableAgents.length > 0 || availableBatches.length > 0 ? `<div class="toolbar-selects">
+        ${availableAgents.length > 0 ? `<select class="compact-select" aria-label="${t(locale, 'table.agent')}" onchange="onAgentFilterChange(this.value)">
+          <option value="">${t(locale, 'filter.allAgents')}</option>
+          ${availableAgents.map((a) => `<option value="${esc(a)}" ${agentFilter === a ? 'selected' : ''}>${esc(a)}</option>`).join('')}
+        </select>` : ''}
+        ${availableBatches.length > 0 ? `<select class="compact-select" aria-label="${t(locale, 'template.batchId')}" onchange="onBatchFilterChange(this.value)">
+          <option value="">${t(locale, 'filter.allBatches')}</option>
+          ${availableBatches.map((b) => `<option value="${esc(b)}" ${batchFilter === b ? 'selected' : ''}>${esc(b)}</option>`).join('')}
+        </select>` : ''}
+      </div>` : ''}
+    </div>`;
 
     const scopeBadges: string[] = [];
     if (templateIdFilter) {
@@ -213,8 +222,9 @@ export function renderTasksView(params: TasksViewParams): { title: string; topba
           <td class="col-id">#${task.id}</td>
           <td>
             <div class="task-title-line"><span class="task-name">${esc(task.name)}</span></div>
-            <div class="task-prompt" title="${esc(task.prompt)}">${esc(task.prompt.slice(0, 140))}</div>
-            ${errorSummary ? `<div class="task-error-line" title="${esc(errorSummary)}">${esc(errorSummary)}</div>` : ''}
+            ${errorSummary
+                ? `<div class="task-error-line" title="${esc(errorSummary)}">${esc(errorSummary)}</div>`
+                : `<div class="task-prompt" title="${esc(task.prompt)}">${esc(task.prompt.slice(0, 140))}</div>`}
             <div class="task-meta">
               <span class="tag" title="${esc(task.cwd ?? '')}">${esc(task.cwd ? (basename(task.cwd) || task.cwd) : t(locale, 'projects.legacy'))}</span>
               ${batchId ? `<span class="tag">${esc(batchId)}</span>` : ''}
@@ -277,6 +287,7 @@ export function renderTasksView(params: TasksViewParams): { title: string; topba
           </table></div>`;
 
     const body = `
+      ${statusToolbar}
       ${scopeBadges.length > 0 ? `<div class="scope-bar">${scopeBadges.join('')}</div>` : ''}
       <section class="panel">${tableHtml}</section>
       ${pagination(locale, '/', page, totalPages, filteredTotal, suffix)}

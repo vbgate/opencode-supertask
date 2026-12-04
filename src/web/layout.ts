@@ -44,6 +44,22 @@ function projectLink(activeTab: ActiveTab, cwd: string): string {
     return cwd ? `${base}?cwd=${encodeURIComponent(cwd)}` : base;
 }
 
+function renderProjectSlots(
+    locale: Locale,
+    running: number,
+    pending: number,
+    failed: number,
+): string {
+    const slots = [
+        { cls: 'running', count: running, label: t(locale, 'stats.running') },
+        { cls: 'pending', count: pending, label: t(locale, 'stats.pending') },
+        { cls: 'failed', count: failed, label: t(locale, 'stats.failedDead') },
+    ];
+    return slots.map((slot) => (
+        `<span class="proj-slot ${slot.cls}${slot.count === 0 ? ' is-zero' : ''}" title="${esc(`${slot.label}: ${slot.count}`)}"><span class="slot-dot"></span><span>${slot.count}</span></span>`
+    )).join('');
+}
+
 function renderSidebarProjects(locale: Locale, activeTab: ActiveTab, sidebar: SidebarContext): string {
     const { overview, activeProject } = sidebar;
     const globalIssues = overview.global.failed + overview.global.dead_letter;
@@ -53,9 +69,7 @@ function renderSidebarProjects(locale: Locale, activeTab: ActiveTab, sidebar: Si
         <span class="proj-total num">${overview.global.total}</span>
       </div>
       <div class="proj-metrics">
-        ${overview.global.activeExecution > 0 ? `<span class="proj-pill running">${overview.global.activeExecution} ${t(locale, 'stats.running')}</span>` : ''}
-        ${overview.global.pending > 0 ? `<span class="proj-pill">${overview.global.pending} ${t(locale, 'stats.pending')}</span>` : ''}
-        ${globalIssues > 0 ? `<span class="proj-pill failed">${globalIssues} ${t(locale, 'stats.failedDead')}</span>` : ''}
+        ${renderProjectSlots(locale, overview.global.activeExecution, overview.global.pending, globalIssues)}
       </div>
     </a>`;
 
@@ -71,18 +85,20 @@ function renderSidebarProjects(locale: Locale, activeTab: ActiveTab, sidebar: Si
     const projectItems = overview.projects.map((project) => {
         const label = basename(project.cwd) || project.cwd;
         const total7d = project.done7d + project.failed7d;
-        const rate7d = total7d > 0 ? Math.round((project.done7d / total7d) * 100) : null;
+        const rate7d = total7d >= 3 ? Math.round((project.done7d / total7d) * 100) : null;
+        const rateHtml = rate7d !== null
+            ? `<span class="proj-pill rate ${rate7d < 80 ? 'warn' : ''}" title="${esc(`${t(locale, 'projects.rate7d')}: ${project.done7d}/${total7d}`)}">${rate7d}%</span>`
+            : total7d > 0
+                ? `<span class="proj-pill rate muted-rate" title="${esc(`${t(locale, 'projects.rate7d')}: ${project.done7d}/${total7d}`)}">${project.done7d}/${total7d}</span>`
+                : '';
         return `<a class="project-item ${activeProject === project.cwd ? 'active' : ''}" href="${esc(projectLink(activeTab, project.cwd))}" title="${esc(project.cwd)}">
           <div class="proj-top">
             <span class="proj-name">${esc(label)}</span>
             <span class="proj-total num">${project.total}</span>
           </div>
           <div class="proj-metrics">
-            <span class="proj-pill ${project.running > 0 ? 'running' : ''}">${project.running}</span>
-            <span>·</span>
-            <span class="proj-pill">${project.pending}</span>
-            ${project.failed > 0 ? `<span>·</span><span class="proj-pill failed">${project.failed}</span>` : ''}
-            ${rate7d !== null ? `<span class="proj-pill rate ${rate7d < 80 ? 'warn' : ''}">${rate7d}%</span>` : ''}
+            ${renderProjectSlots(locale, project.running, project.pending, project.failed)}
+            ${rateHtml}
           </div>
         </a>`;
     }).join('');
@@ -138,6 +154,8 @@ export function renderLayout(options: LayoutOptions): string {
             alert: icon('alert'),
             copy: icon('copy'),
             folder: icon('folder'),
+            more: icon('more'),
+            trash: icon('trash'),
         },
     }).replace(/</g, '\\u003c');
 
@@ -179,7 +197,7 @@ export function renderLayout(options: LayoutOptions): string {
         <a id="gateway-pulse" class="pulse-box" href="/system">
           <div class="pulse-row">
             <span class="pulse-status"><span class="pulse-dot ${healthOk ? '' : 'degraded'}"></span>${t(locale, healthOk ? 'system.healthy' : 'system.degraded')}</span>
-            <span class="pulse-meta">${runningCount} / ${sidebar.maxConcurrency}</span>
+            <span class="pulse-meta" title="${esc(t(locale, 'system.concurrency'))}">${runningCount} / ${sidebar.maxConcurrency}</span>
           </div>
           <div class="pulse-bar"><div class="pulse-bar-fill" style="width:${concurrencyPct}%"></div></div>
         </a>
@@ -196,7 +214,6 @@ export function renderLayout(options: LayoutOptions): string {
               <option value="dark">${t(locale, 'theme.dark')}</option>
             </select>
           </label>
-          <button type="button" class="icon-btn" onclick="refreshPage(this)" aria-label="${t(locale, 'action.refresh')}" title="${t(locale, 'action.refresh')}">${icon('refresh')}</button>
         </div>
       </div>
     </aside>
@@ -306,6 +323,7 @@ export function pagination(
     total: number,
     suffix = '',
 ): string {
+    if (pages <= 1) return '';
     const previous = page > 1
         ? `<a class="btn btn-xs" href="${basePath}?page=${page - 1}${suffix}">${icon('chevronLeft')}${t(locale, 'pagination.previous')}</a>`
         : '';

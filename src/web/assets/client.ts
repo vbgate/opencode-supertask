@@ -340,6 +340,7 @@ export const APP_JS = `
         history.pushState({}, '', targetUrl);
       }
       syncBatchBar();
+      syncActiveInspectorRow();
       if (inspectorState.open && inspectorState.type === 'task' && inspectorState.id) {
         refreshInspectorOverviewIfOpen();
       }
@@ -568,10 +569,16 @@ export const APP_JS = `
       if (p.tokens) {
         const chip = document.createElement('span');
         chip.className = 'metric-chip';
-        const parts = ['in ' + fmtNumber(p.tokens.input), 'out ' + fmtNumber(p.tokens.output)];
-        if (p.tokens.reasoning > 0) parts.push('reason ' + fmtNumber(p.tokens.reasoning));
+        const parts = [
+          text('logs.tokInput') + ' ' + fmtNumber(p.tokens.input),
+          text('logs.tokOutput') + ' ' + fmtNumber(p.tokens.output),
+        ];
+        if (p.tokens.reasoning > 0) parts.push(text('logs.tokReasoning') + ' ' + fmtNumber(p.tokens.reasoning));
         if (p.tokens.cacheRead > 0 || p.tokens.cacheWrite > 0) {
-          parts.push('cache ' + fmtNumber(p.tokens.cacheRead) + '/' + fmtNumber(p.tokens.cacheWrite));
+          parts.push(
+            text('logs.tokCache') + ' ' + text('logs.tokCacheRead') + ' ' + fmtNumber(p.tokens.cacheRead)
+            + ' / ' + text('logs.tokCacheWrite') + ' ' + fmtNumber(p.tokens.cacheWrite),
+          );
         }
         chip.innerHTML = escHtml(text('logs.tokens')) + ' <strong>' + escHtml(parts.join(' · ')) + '</strong>';
         metrics.appendChild(chip);
@@ -600,25 +607,39 @@ export const APP_JS = `
       copyBtn.onclick = function () { copyOrShow(p.command.command, text('feedback.commandCopied')); };
       head.append(title, copyBtn);
       const pre = document.createElement('pre');
-      pre.className = 'log-pre mono';
+      pre.className = 'log-pre mono command';
       pre.id = 'command-' + runId;
       pre.textContent = p.command.command;
       sec.append(head, pre);
       frag.appendChild(sec);
     }
 
-    // Errors
+    // Errors (deduplicate against toolCalls errors: if tools already report the error, show a single root-cause line)
     if (Array.isArray(p.errors) && p.errors.length > 0) {
-      const sec = document.createElement('div');
-      sec.className = 'log-section';
-      const head = document.createElement('div');
-      head.className = 'log-section-head';
-      head.textContent = text('logs.error');
-      const pre = document.createElement('pre');
-      pre.className = 'log-pre error';
-      pre.textContent = p.errors.join('\\n');
-      sec.append(head, pre);
-      frag.appendChild(sec);
+      const toolErrors = Array.isArray(p.toolCalls)
+        ? p.toolCalls.filter(function (c) { return Boolean(c.error); }).map(function (c) { return String(c.error); })
+        : [];
+      const nonToolErrors = p.errors.filter(function (err) {
+        return !toolErrors.some(function (te) { return err === te || err.endsWith(': ' + te); });
+      });
+      if (nonToolErrors.length === 0 && toolErrors.length > 0) {
+        const rootCause = document.createElement('div');
+        rootCause.className = 'log-root-cause';
+        rootCause.textContent = text('logs.rootCause') + ' · ' + p.errors[0];
+        rootCause.title = p.errors[0];
+        frag.appendChild(rootCause);
+      } else {
+        const sec = document.createElement('div');
+        sec.className = 'log-section';
+        const head = document.createElement('div');
+        head.className = 'log-section-head';
+        head.textContent = text('logs.error');
+        const pre = document.createElement('pre');
+        pre.className = 'log-pre error';
+        pre.textContent = (nonToolErrors.length > 0 ? nonToolErrors : p.errors).join('\\n');
+        sec.append(head, pre);
+        frag.appendChild(sec);
+      }
     }
 
     // Tool call timeline
@@ -665,17 +686,19 @@ export const APP_JS = `
       frag.appendChild(sec);
     }
 
-    // Text output
-    const outSec = document.createElement('div');
-    outSec.className = 'log-section';
-    const outHead = document.createElement('div');
-    outHead.className = 'log-section-head';
-    outHead.textContent = text('logs.output');
-    const outPre = document.createElement('pre');
-    outPre.className = 'log-pre';
-    outPre.textContent = p.text || text('logs.noText');
-    outSec.append(outHead, outPre);
-    frag.appendChild(outSec);
+    // Text output (hide empty block when there is no text output)
+    if (p.text && p.text.trim()) {
+      const outSec = document.createElement('div');
+      outSec.className = 'log-section';
+      const outHead = document.createElement('div');
+      outHead.className = 'log-section-head';
+      outHead.textContent = text('logs.output');
+      const outPre = document.createElement('pre');
+      outPre.className = 'log-pre';
+      outPre.textContent = p.text;
+      outSec.append(outHead, outPre);
+      frag.appendChild(outSec);
+    }
 
     // Raw JSONL collapsible
     if (logData.raw) {
@@ -807,21 +830,38 @@ export const APP_JS = `
     }
   }
 
+  function syncActiveInspectorRow() {
+    document.querySelectorAll('tr.row-active').forEach(function (el) { el.classList.remove('row-active'); });
+    if (!inspectorState.open || !inspectorState.id) return;
+    const selector = inspectorState.type === 'task'
+      ? 'tr[data-task-id="' + inspectorState.id + '"]'
+      : inspectorState.type === 'run'
+        ? 'tr[data-run-id="' + inspectorState.id + '"]'
+        : null;
+    if (!selector) return;
+    const row = document.querySelector(selector);
+    if (row) row.classList.add('row-active');
+  }
+
   function closeInspector() {
     closeInspectorStream();
     inspectorState.open = false;
+    document.body.classList.remove('inspector-open');
     const drawer = document.getElementById('inspector-drawer');
     const backdrop = document.getElementById('inspector-backdrop');
     if (drawer) drawer.classList.remove('open');
     if (backdrop) backdrop.classList.remove('open');
+    syncActiveInspectorRow();
   }
 
   function openInspectorShell() {
     inspectorState.open = true;
+    document.body.classList.add('inspector-open');
     const drawer = document.getElementById('inspector-drawer');
     const backdrop = document.getElementById('inspector-backdrop');
     if (drawer) drawer.classList.add('open');
     if (backdrop) backdrop.classList.add('open');
+    syncActiveInspectorRow();
   }
 
   function setInspectorTab(tab, runId) {
@@ -885,7 +925,25 @@ export const APP_JS = `
         addBtn(text('action.continueSession'), 'btn-primary', function () { copySessionCommand(latestRun.id); });
       }
       if (data.status !== 'running' && !execActive) {
-        addBtn(text('action.delete'), 'btn-danger', function () { deleteTask(data.id); });
+        const menuWrap = document.createElement('div');
+        menuWrap.className = 'menu-wrap';
+        const moreBtn = document.createElement('button');
+        moreBtn.type = 'button';
+        moreBtn.className = 'icon-btn icon-btn-xs';
+        moreBtn.setAttribute('aria-label', text('action.more'));
+        moreBtn.innerHTML = ICONS.more || '···';
+        moreBtn.onclick = function (e) { toggleRowMenu(moreBtn, e); };
+        const dropdown = document.createElement('div');
+        dropdown.className = 'menu-dropdown';
+        dropdown.hidden = true;
+        const delItem = document.createElement('button');
+        delItem.type = 'button';
+        delItem.className = 'menu-item danger';
+        delItem.innerHTML = (ICONS.trash || '') + escHtml(text('action.delete'));
+        delItem.onclick = function () { closeAllMenus(); deleteTask(data.id); };
+        dropdown.appendChild(delItem);
+        menuWrap.append(moreBtn, dropdown);
+        actionsEl.appendChild(menuWrap);
       }
 
       tabsEl.hidden = false;
@@ -911,7 +969,7 @@ export const APP_JS = `
       });
     } else if (type === 'run') {
       titleEl.textContent = text('details.runTitle', { id: data.id });
-      badgeEl.className = 'badge b-' + (data.status || 'unknown');
+      badgeEl.className = 'badge ' + (data.status === 'failed' ? 'rb-failed' : 'b-' + (data.status || 'unknown'));
       badgeEl.textContent = fmtStatus('run', data.status);
       badgeEl.hidden = false;
       if (data.resumable) {
@@ -1076,7 +1134,8 @@ export const APP_JS = `
           const row = document.createElement('div');
           row.className = 'history-item';
           const left = document.createElement('div');
-          left.innerHTML = '<strong>Run #' + escHtml(String(run.id)) + '</strong> <span class="badge b-' + escHtml(run.status || 'unknown') + '">' + escHtml(fmtStatus('run', run.status)) + '</span>'
+          const runBadgeCls = run.status === 'failed' ? 'rb-failed' : 'b-' + (run.status || 'unknown');
+          left.innerHTML = '<strong>Run #' + escHtml(String(run.id)) + '</strong> <span class="badge ' + escHtml(runBadgeCls) + '">' + escHtml(fmtStatus('run', run.status)) + '</span>'
             + '<div class="small muted" style="margin-top:3px">' + escHtml(fmtDate(run.startedAt)) + (run.model ? ' · ' + escHtml(fmtModel(run.model)) : '') + (run.variant ? ' #' + escHtml(run.variant) : '') + '</div>';
           const right = document.createElement('div');
           right.className = 'row-actions';
@@ -2093,11 +2152,18 @@ export const APP_JS = `
       const rows = Array.from(document.querySelectorAll('tr[data-task-row]'));
       if (rows.length === 0) return;
       event.preventDefault();
+      if (focusedRowIndex < 0 && inspectorState.open && inspectorState.type === 'task' && inspectorState.id) {
+        focusedRowIndex = rows.findIndex(function (r) { return Number(r.dataset.taskId) === inspectorState.id; });
+      }
       focusedRowIndex = event.key === 'j'
         ? Math.min(rows.length - 1, focusedRowIndex + 1)
         : Math.max(0, focusedRowIndex - 1);
       rows.forEach(function (r, idx) { r.classList.toggle('row-selected', idx === focusedRowIndex); });
-      rows[focusedRowIndex].scrollIntoView({ block: 'nearest' });
+      const activeRow = rows[focusedRowIndex];
+      activeRow.scrollIntoView({ block: 'nearest' });
+      if (inspectorState.open && inspectorState.type === 'task' && activeRow.dataset.taskId) {
+        openTaskInspector(Number(activeRow.dataset.taskId), inspectorState.tab);
+      }
     } else if (event.key === 'Enter' && focusedRowIndex >= 0) {
       const rows = Array.from(document.querySelectorAll('tr[data-task-row]'));
       const row = rows[focusedRowIndex];

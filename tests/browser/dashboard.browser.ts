@@ -49,7 +49,7 @@ test('剪贴板被拒绝时回退到手动复制对话框', async ({ page }) => 
 
 test('系统设置可保存单位换算后为小数的合法配置并展示 4 组件健康度', async ({ page }) => {
     await page.goto('/system');
-    await expect(page.locator('.health-card')).toHaveCount(4);
+    await expect(page.locator('[data-health-component]')).toHaveCount(4);
     await expect(page.locator('#to')).toHaveValue('1.5');
     await expect(page.locator('#wcl')).toHaveValue('0.5');
     const saved = page.waitForRequest((request) => request.url().endsWith('/api/config') && request.method() === 'PUT');

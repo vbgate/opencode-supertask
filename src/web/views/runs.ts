@@ -26,6 +26,7 @@ export interface RunsViewParams {
     page: number;
     totalPages: number;
     total: number;
+    allTotal: number;
 }
 
 function buildRunsUrl(status: string, cwd: string): string {
@@ -37,11 +38,11 @@ function buildRunsUrl(status: string, cwd: string): string {
 }
 
 export function renderRunsView(params: RunsViewParams): { topbar: string; body: string } {
-    const { locale, runs, cwdFilter, statusFilter, page, totalPages, total } = params;
+    const { locale, runs, cwdFilter, statusFilter, page, totalPages, total, allTotal } = params;
     const viewTitle = cwdFilter ? `${t(locale, 'page.runs.title')} · ${basename(cwdFilter) || cwdFilter}` : t(locale, 'page.runs.title');
 
-    const kpis: Array<{ status: string; label: string; dot?: string }> = [
-        { status: '', label: t(locale, 'filter.all') },
+    const kpis: Array<{ status: string; label: string; dot?: string; count?: number }> = [
+        { status: '', label: t(locale, 'filter.all'), count: allTotal },
         { status: 'running', label: t(locale, 'stats.pageRunning'), dot: 'blue' },
         { status: 'done', label: t(locale, 'stats.pageDone'), dot: 'green' },
         { status: 'failed', label: t(locale, 'stats.pageFailed'), dot: 'red' },
@@ -50,17 +51,17 @@ export function renderRunsView(params: RunsViewParams): { topbar: string; body: 
     const topbar = `
       <h1 class="view-title">${esc(viewTitle)}</h1>
       <div class="kpi-strip">
-        <span class="kpi-pill"><span>${t(locale, 'stats.records')}</span><span class="kpi-count">${total}</span></span>
-        ${kpis.map((item) => `<a href="${esc(buildRunsUrl(item.status, cwdFilter))}" class="kpi-pill ${statusFilter === item.status ? 'active' : ''}">${item.dot ? `<span class="kpi-dot ${item.dot}"></span>` : ''}<span>${item.label}</span></a>`).join('')}
+        ${kpis.map((item) => `<a href="${esc(buildRunsUrl(item.status, cwdFilter))}" class="kpi-pill ${statusFilter === item.status ? 'active' : ''}">${item.dot ? `<span class="kpi-dot ${item.dot}"></span>` : ''}<span>${item.label}</span>${item.count !== undefined ? `<span class="kpi-count">${item.count}</span>` : ''}</a>`).join('')}
       </div>
     </div>
     <div class="topbar-right">`;
 
     const rows = runs.map((run) => {
         const status = ['running', 'done', 'failed'].includes(run.status ?? '') ? run.status! : 'unknown';
+        const badgeCls = status === 'failed' ? 'rb-failed' : `b-${status}`;
         const resumable = isValidSessionId(run.sessionId);
         const showLogButton = run.hasLog || run.status === 'running';
-        return `<tr class="run-summary-row" data-run-row onclick="openRunInspector(${run.id})">
+        return `<tr class="run-summary-row" data-run-row data-run-id="${run.id}" onclick="openRunInspector(${run.id})">
           <td class="col-id">#${run.id}</td>
           <td>
             <div class="task-name">${esc(run.taskName)} <span class="faint">#${run.taskId}</span></div>
@@ -68,13 +69,13 @@ export function renderRunsView(params: RunsViewParams): { topbar: string; body: 
           </td>
           <td><span class="tag">${esc(run.taskAgent)}</span></td>
           <td class="mono small muted">${esc(maskSessionId(run.sessionId))}</td>
-          <td><span class="badge b-${status}">${runStatusText(locale, status)}</span></td>
+          <td><span class="badge ${badgeCls}">${runStatusText(locale, status)}</span></td>
           <td data-num class="small">${formatDuration(run.startedAt, run.finishedAt)}</td>
           <td class="small muted">${formatRelative(run.heartbeatAt, locale)}</td>
           <td class="col-actions" onclick="event.stopPropagation()">
-            <div class="row-actions">
-              ${showLogButton ? `<button type="button" class="btn btn-xs" aria-expanded="false" onclick="toggleRunLog(${run.id},this)">${t(locale, 'action.logs')}</button>` : ''}
-              ${resumable ? `<button type="button" class="btn btn-xs" onclick="copySessionCommand(${run.id})">${icon('copy')}${t(locale, 'action.continueSession')}</button>` : ''}
+            <div class="row-actions run-actions">
+              <span class="action-slot-log">${showLogButton ? `<button type="button" class="btn btn-xs" aria-expanded="false" onclick="toggleRunLog(${run.id},this)">${t(locale, 'action.logs')}</button>` : ''}</span>
+              <span class="action-slot-icon">${resumable ? `<button type="button" class="icon-btn icon-btn-xs" onclick="copySessionCommand(${run.id})" aria-label="${esc(t(locale, 'action.continueSession'))}" title="${esc(t(locale, 'action.continueSession'))}">${icon('copy')}</button>` : ''}</span>
               <button type="button" class="btn btn-xs" onclick="openRunInspector(${run.id})">${t(locale, 'action.details')}</button>
             </div>
           </td>

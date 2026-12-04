@@ -271,13 +271,13 @@ describe('Dashboard 安全边界', () => {
         expect(activeHtml).toContain('正在停止的网页任务');
         expect(activeHtml).toContain('进程退出中');
         expect(activeHtml).toContain('<span>运行中</span><span class="kpi-count">1</span>');
-        expect(activeHtml).toContain('1 / 1 · 共 1 条');
+        expect(activeHtml).not.toContain('class="pagination"');
 
         await TaskRunService.fail(run.id, '进程树已退出');
         const stoppedHtml = await (await dashboardApp.request(url)).text();
         expect(stoppedHtml).not.toContain('正在停止的网页任务');
         expect(stoppedHtml).toContain('<span>运行中</span><span class="kpi-count">0</span>');
-        expect(stoppedHtml).toContain('1 / 1 · 共 0 条');
+        expect(stoppedHtml).toContain('暂无任务');
     });
 
     test('定时任务页面可创建和编辑完整执行配置', async () => {
@@ -663,7 +663,7 @@ describe('Dashboard 安全边界', () => {
         expect(html).toContain('等待重试');
         expect(html).toContain('已停止');
         expect(html).not.toContain('>死信<');
-        expect(runsHtml).toContain('<span class="badge b-failed">失败</span>');
+        expect(runsHtml).toContain('<span class="badge rb-failed">失败</span>');
     });
 
     test('Dashboard 使用自定义确认对话框，清库仍要求输入 CLEAR', async () => {

@@ -230,8 +230,17 @@ const ZH = {
     'logs.live': '实时流',
     'logs.steps': '步骤',
     'logs.tokens': 'Tokens',
+    'logs.tokInput': '输入',
+    'logs.tokOutput': '输出',
+    'logs.tokReasoning': '推理',
+    'logs.tokCache': '缓存',
+    'logs.tokCacheRead': '读',
+    'logs.tokCacheWrite': '写',
     'logs.cost': '费用',
     'logs.autoScroll': '自动滚底',
+    'logs.rootCause': '根因',
+    'projects.rate7d': '近 7 天成功率',
+    'table.pidTooltip': 'Worker › OpenCode',
     'inspector.tab.overview': '概览',
     'inspector.tab.output': '实时输出',
     'inspector.tab.history': '执行历史',
@@ -565,8 +574,17 @@ const EN: Record<MessageKey, string> = {
     'logs.live': 'Live',
     'logs.steps': 'Steps',
     'logs.tokens': 'Tokens',
+    'logs.tokInput': 'In',
+    'logs.tokOutput': 'Out',
+    'logs.tokReasoning': 'Reasoning',
+    'logs.tokCache': 'Cache',
+    'logs.tokCacheRead': 'R',
+    'logs.tokCacheWrite': 'W',
     'logs.cost': 'Cost',
     'logs.autoScroll': 'Auto-scroll',
+    'logs.rootCause': 'Root cause',
+    'projects.rate7d': '7d success rate',
+    'table.pidTooltip': 'Worker › OpenCode',
     'inspector.tab.overview': 'Overview',
     'inspector.tab.output': 'Live output',
     'inspector.tab.history': 'History',
@@ -746,8 +764,9 @@ export function formatDuration(startAt: Date | null, endAt: Date | null): string
     if (!startAt) return '—';
     const start = new Date(startAt).getTime();
     const end = endAt ? new Date(endAt).getTime() : Date.now();
-    const seconds = Math.floor((end - start) / 1000);
-    if (seconds < 0) return '0s';
+    const diffMs = end - start;
+    if (diffMs < 1000) return '<1s';
+    const seconds = Math.floor(diffMs / 1000);
     if (seconds < 60) return `${seconds}s`;
     if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
     return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
