@@ -13,30 +13,138 @@ writeFileSync(configPath, JSON.stringify({
     watchdog: { cleanupIntervalMs: 1_800_000 },
 }));
 
-const [{ dashboardApp }, { closeDb }, { TaskService }, { TaskRunService }] = await Promise.all([
+const [
+    { dashboardApp },
+    { closeDb },
+    { TaskService },
+    { TaskRunService },
+    { TaskTemplateService },
+    { initializeGatewayHealth },
+] = await Promise.all([
     import('../../src/web/index'),
     import('../../src/core/db'),
     import('../../src/core/services/task.service'),
     import('../../src/core/services/task-run.service'),
+    import('../../src/core/services/task-template.service'),
+    import('../../src/gateway/health'),
 ]);
 
-const seededTask = await TaskService.add({ name: 'Resumable run', agent: 'build', prompt: 'seed', cwd: tmpdir() });
-await TaskService.start(seededTask.id);
-const seededRun = await TaskRunService.create({ taskId: seededTask.id, status: 'running' });
-await TaskRunService.updateSessionId(seededRun.id, 'ses_browserSeed1');
-await TaskRunService.done(seededRun.id, JSON.stringify({
-    type: 'supertask_command',
-    executable: '/opt/opencode-v1/opencode',
-    args: ['run', '--agent', 'build', '--format', 'json', 'seed'],
-    cwd: '/tmp/browser project',
-}));
-await TaskService.done(seededTask.id, 'ok');
-await TaskService.add({
-    name: 'Odd durations', agent: 'build', prompt: 'edit me', cwd: tmpdir(), retryBackoffMs: 12_345, timeoutMs: 1_250,
+initializeGatewayHealth({
+    workerPollIntervalMs: 1000,
+    schedulerEnabled: true,
+    schedulerCheckIntervalMs: 1000,
+    watchdogCheckIntervalMs: 60_000,
+    watchdogCleanupIntervalMs: 1_800_000,
 });
+
+const seededTask = await TaskService.add({
+    name: 'Resumable run',
+    agent: 'build',
+    prompt: 'Verify authentication flow and export coverage report',
+    cwd: tmpdir(),
+    batchId: 'release-v2',
+});
+await TaskService.start(seededTask.id);
+const seededRun = await TaskRunService.create({
+    taskId: seededTask.id,
+    model: 'openai/gpt-5',
+    variant: 'high',
+    status: 'running',
+});
+await TaskRunService.updateSessionId(seededRun.id, 'ses_browserSeed1');
+const richLog = [
+    JSON.stringify({
+        type: 'supertask_command',
+        executable: '/opt/opencode-v1/opencode',
+        args: ['run', '--agent', 'build', '--format', 'json', 'seed'],
+        cwd: '/tmp/browser project',
+    }),
+    JSON.stringify({
+        type: 'tool_use',
+        part: {
+            id: 'call_1',
+            type: 'tool',
+            tool: 'read',
+            state: {
+                status: 'completed',
+                input: { filePath: 'src/auth/session.ts' },
+                time: { start: 1000, end: 1180 },
+            },
+        },
+    }),
+    JSON.stringify({
+        type: 'step_finish',
+        part: {
+            type: 'step-finish',
+            reason: 'stop',
+            cost: 0.0042,
+            tokens: { input: 640, output: 180, reasoning: 40, cache: { read: 120, write: 0 } },
+        },
+    }),
+    JSON.stringify({
+        type: 'text',
+        part: { type: 'text', text: 'All authentication checks passed without regressions.' },
+    }),
+].join('\n');
+await TaskRunService.done(seededRun.id, richLog);
+await TaskService.done(seededTask.id, richLog);
+
+await TaskService.add({
+    name: 'Odd durations',
+    agent: 'build',
+    prompt: 'edit me',
+    cwd: tmpdir(),
+    retryBackoffMs: 12_345,
+    timeoutMs: 1_250,
+    dependsOn: seededTask.id,
+    batchId: 'release-v2',
+});
+
+const failedTask = await TaskService.add({
+    name: 'Deploy staging preview',
+    agent: 'plan',
+    prompt: 'Deploy preview environment and run smoke assertions',
+    cwd: process.cwd(),
+    maxRetries: 0,
+});
+await TaskService.start(failedTask.id);
+const failedRun = await TaskRunService.create({
+    taskId: failedTask.id,
+    model: 'anthropic/claude-sonnet-4',
+    status: 'running',
+});
+const errLog = JSON.stringify({
+    type: 'tool_use',
+    part: {
+        id: 'call_err',
+        type: 'tool',
+        tool: 'bash',
+        state: {
+            status: 'error',
+            input: { command: 'bun run deploy:staging' },
+            error: 'Missing STAGING_TOKEN environment variable',
+            time: { start: 2000, end: 2350 },
+        },
+    },
+});
+await TaskRunService.fail(failedRun.id, errLog);
+await TaskService.fail(failedTask.id, errLog);
+
+await TaskTemplateService.create({
+    name: 'Nightly regression sweep',
+    agent: 'build',
+    model: 'openai/gpt-5',
+    prompt: 'Run full regression suite and summarize failures',
+    cwd: process.cwd(),
+    scheduleType: 'cron',
+    cronExpr: '0 9 * * 1-5',
+    maxInstances: 1,
+});
+
 const server = Bun.serve({
     hostname: '127.0.0.1',
     port: 4780,
+    idleTimeout: 60,
     fetch: dashboardApp.fetch,
 });
 

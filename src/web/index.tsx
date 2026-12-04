@@ -1,21 +1,20 @@
 import { Hono, type Context } from 'hono';
-import { desc, eq, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, or, sql, type SQL } from 'drizzle-orm';
 import {
     existsSync,
     mkdirSync,
-    readFileSync,
     readdirSync,
     renameSync,
     statSync,
     writeFileSync,
 } from 'fs';
 import { homedir } from 'os';
-import { basename, dirname, join } from 'path';
+import { dirname, join } from 'path';
 import { db, schema } from '@core/db';
-import type { NewTask, TaskStatus } from '@core/db/schema';
-import { parseDuration } from '@core/duration';
+import type { TaskRunStatus, TaskStatus } from '@core/db/schema';
 import { loadOpenCodeCatalog } from '@core/opencode-catalog';
 import { openCodeExecutable } from '@core/opencode-cli';
+import { TASK_BATCH_TRIM_CHARACTERS } from '@core/task-batch';
 import { validateTaskWorkingDirectory } from '@core/task-working-directory';
 import {
     DatabaseMaintenanceConflictError,
@@ -25,58 +24,56 @@ import { TaskRunService } from '@core/services/task-run.service';
 import {
     TaskDeletionConflictError,
     TaskService,
-    type EditableTaskUpdate,
+    type TaskListOptions,
 } from '@core/services/task.service';
-import {
-    TaskTemplateService,
-    type TaskTemplateUpdate,
-} from '@core/services/task-template.service';
-import { CONFIG_BOUNDS, getConfigPath, loadConfig, validateConfig, type GatewayConfig } from '@gateway/config';
+import { TaskTemplateService } from '@core/services/task-template.service';
+import { getConfigPath, loadConfig, validateConfig, type GatewayConfig } from '@gateway/config';
+import { gatewayEvents, type GatewayEvent, type RunFinishedEvent, type RunLogEvent } from '@gateway/events';
 import { getGatewayHealth } from '@gateway/health';
 import { triggerTaskFromTemplate } from '@gateway/scheduler/job-templates';
 import type { GatewayDiagnostic } from '../daemon/pm2';
+import { serveAppCss, serveAppJs } from './assets';
 import { getDashboardGatewayDiagnostic } from './gateway-diagnostic';
+import { t, type Locale } from './i18n';
+import { LEGACY_PROJECT_FILTER, renderLayout, type SidebarContext } from './layout';
 import {
-    formatDateTime,
-    formatFuture,
-    formatRelative,
-    icon,
-    renderLayout,
-    runStatusText,
-    statusText,
-    t,
-    type Locale,
-} from './ui';
+    findRunCommandMetadata,
+    isValidSessionId,
+    maskSessionId,
+    presentRunLog,
+    sessionCommand,
+} from './log-presenter';
+import {
+    editableTaskPayload,
+    parseCloneOverrides,
+    parseIdArray,
+    parseTaskPayload,
+    parseTemplatePayload,
+} from './payload';
+import { renderRunsView, type RunListRow } from './views/runs';
+import { renderSystemView } from './views/system';
+import { renderTasksView } from './views/tasks';
+import { renderTemplatesView } from './views/templates';
+
+export {
+    findRunCommandMetadata,
+    presentRunLog,
+    sessionCommand,
+} from './log-presenter';
 
 const app = new Hono();
-const LEGACY_PROJECT_FILTER = '__supertask_legacy__';
 const TASK_STATUSES = new Set<TaskStatus>([
     'pending', 'running', 'done', 'failed', 'dead_letter', 'cancelled',
 ]);
-const SESSION_ID_PATTERN = /^ses_[A-Za-z0-9_]+$/;
+const RUN_STATUSES = new Set<TaskRunStatus>(['running', 'done', 'failed']);
 const LOOPBACK_HOST_PATTERN = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::([1-9]\d{0,4}))?$/i;
+const SSE_KEEPALIVE_MS = 15_000;
+
 let runtimeConfig: GatewayConfig | null = null;
 let restartScheduled = false;
 
 export function setDashboardRuntimeConfig(config: GatewayConfig | null): void {
     runtimeConfig = config === null ? null : structuredClone(config);
-}
-
-function isValidSessionId(value: string | null | undefined): value is string {
-    return typeof value === 'string' && SESSION_ID_PATTERN.test(value);
-}
-
-function maskSessionId(value: string | null | undefined): string {
-    return isValidSessionId(value) ? `${value.slice(4, 7)}***${value.slice(-3)}` : '—';
-}
-
-export function sessionCommand(
-    value: string,
-    context: { executable: string; cwd: string | null },
-): string {
-    if (!isValidSessionId(value)) throw new Error('session unavailable');
-    const resume = `${shellQuote(context.executable)} --session ${value}`;
-    return context.cwd ? `cd ${shellQuote(context.cwd)} && ${resume}` : resume;
 }
 
 function configsEqual(left: GatewayConfig, right: GatewayConfig): boolean {
@@ -117,14 +114,60 @@ async function canRestartCurrentGateway(fresh = false): Promise<boolean> {
     }
 }
 
+function safeReadConfigForDisplay(): GatewayConfig {
+    try {
+        return loadConfig();
+    } catch {
+        return runtimeConfig ?? validateConfig({ configVersion: 2 });
+    }
+}
+
+function writeConfig(cfg: GatewayConfig): void {
+    const configPath = getConfigPath();
+    const dir = dirname(configPath);
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+    const tempPath = `${configPath}.${process.pid}.tmp`;
+    writeFileSync(tempPath, JSON.stringify(cfg, null, 2) + '\n', { mode: 0o600 });
+    renameSync(tempPath, configPath);
+}
+
 function parsePositiveInteger(value: string): number | null {
     if (!/^\d+$/.test(value)) return null;
     const parsed = Number(value);
     return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
+function parseNonNegativeInteger(value: string): number | null {
+    if (!/^\d+$/.test(value)) return null;
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
 function parseTaskStatus(value: string): TaskStatus | null {
     return TASK_STATUSES.has(value as TaskStatus) ? value as TaskStatus : null;
+}
+
+function parseRunStatus(value: string): TaskRunStatus | null {
+    return RUN_STATUSES.has(value as TaskRunStatus) ? value as TaskRunStatus : null;
+}
+
+function resolveLocale(c: Context): Locale {
+    const requested = c.req.query('lang');
+    if (requested === 'en' || requested === 'zh-CN') return requested;
+
+    const cookie = c.req.header('Cookie') ?? '';
+    const match = /(?:^|;\s*)supertask_locale=([^;]+)/.exec(cookie);
+    if (match) {
+        try {
+            const saved = decodeURIComponent(match[1]);
+            if (saved === 'en' || saved === 'zh-CN') return saved;
+        } catch {
+            // Ignore malformed client cookies.
+        }
+    }
+
+    const accepted = c.req.header('Accept-Language')?.toLowerCase() ?? '';
+    return accepted.startsWith('en') ? 'en' : 'zh-CN';
 }
 
 function listChildDirectories(path: string): Array<{ name: string; path: string; hidden: boolean }> {
@@ -147,166 +190,104 @@ function listChildDirectories(path: string): Array<{ name: string; path: string;
     });
 }
 
-function parseTaskPayload(value: unknown): NewTask {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-        throw new Error('请求内容必须是对象');
-    }
-    const input = value as Record<string, unknown>;
-    const requiredString = (name: string): string => {
-        const field = input[name];
-        if (typeof field !== 'string' || !field.trim()) throw new Error(`${name} 不能为空`);
-        return field.trim();
-    };
-    const optionalString = (name: string, fallback: string | null = null): string | null => {
-        const field = input[name];
-        if (field === undefined || field === null || field === '') return fallback;
-        if (typeof field !== 'string') throw new Error(`${name} 必须是字符串`);
-        return field.trim() || fallback;
-    };
-    const integer = (name: string, fallback: number | null): number | null => {
-        const field = input[name];
-        if (field === undefined || field === null || field === '') return fallback;
-        if (typeof field !== 'number' || !Number.isSafeInteger(field)) {
-            throw new Error(`${name} 必须是整数`);
-        }
-        return field;
-    };
-    const duration = (name: string, fallback: string | null, allowZero = false): number | null => {
-        const raw = optionalString(name, fallback);
-        if (raw === null) return null;
-        if (allowZero && raw === '0') return 0;
-        if (Number.isFinite(Number(raw))) {
-            throw new Error(`${name} 必须带时间单位，请使用 30s、5min、1h 或 2d`);
-        }
-        const milliseconds = parseDuration(raw);
-        if (milliseconds === null || !Number.isSafeInteger(milliseconds)) {
-            throw new Error(`${name} 格式无效，请使用 30s、5min、1h 或 2d`);
-        }
-        return milliseconds;
-    };
+function escapeLikePattern(value: string): string {
+    return value.replace(/[\\%_]/g, '\\$&');
+}
 
+async function countFilteredTasks(options: TaskListOptions): Promise<number> {
+    const { tasks, taskRuns } = schema;
+    const conditions: SQL[] = [];
+
+    if (options.activeExecution) {
+        conditions.push(sql`(
+            ${tasks.status} = 'running'
+            OR EXISTS (
+                SELECT 1 FROM ${taskRuns}
+                WHERE ${taskRuns.taskId} = ${tasks.id}
+                  AND ${taskRuns.status} = 'running'
+            )
+        )`);
+    } else if (options.status) {
+        conditions.push(eq(tasks.status, options.status));
+    }
+    if (options.batchId) {
+        const trimmed = options.batchId.trim();
+        conditions.push(sql`(
+            ${tasks.batchId} = ${trimmed}
+            OR trim(${tasks.batchId}, ${TASK_BATCH_TRIM_CHARACTERS}) = ${trimmed}
+        )`);
+    }
+    if (options.agent) {
+        conditions.push(eq(tasks.agent, options.agent));
+    }
+    if (options.templateId !== undefined) {
+        conditions.push(eq(tasks.templateId, options.templateId));
+    }
+    if (options.search) {
+        const trimmed = options.search.trim();
+        if (trimmed) {
+            const pattern = `%${escapeLikePattern(trimmed)}%`;
+            const idCandidate = trimmed.startsWith('#') ? trimmed.slice(1) : trimmed;
+            const parsedId = /^\d+$/.test(idCandidate) ? Number(idCandidate) : null;
+            const textMatch = sql`(
+                ${tasks.name} LIKE ${pattern} ESCAPE '\\'
+                OR ${tasks.prompt} LIKE ${pattern} ESCAPE '\\'
+                OR ${tasks.batchId} LIKE ${pattern} ESCAPE '\\'
+            )`;
+            conditions.push(
+                parsedId !== null && Number.isSafeInteger(parsedId) && parsedId > 0
+                    ? or(eq(tasks.id, parsedId), textMatch)!
+                    : textMatch,
+            );
+        }
+    }
+    if (options.legacyCwd) {
+        conditions.push(or(isNull(tasks.cwd), sql`trim(${tasks.cwd}) = ''`)!);
+    } else if (options.cwd) {
+        conditions.push(eq(tasks.cwd, options.cwd));
+    }
+
+    const base = db.select({ count: sql<number>`count(*)` }).from(tasks).$dynamic();
+    const row = conditions.length > 0 ? await base.where(and(...conditions)).get() : await base.get();
+    return Number(row?.count ?? 0);
+}
+
+async function loadSidebarContext(
+    projectFilter: string,
+): Promise<SidebarContext> {
+    const legacy = projectFilter === LEGACY_PROJECT_FILTER;
+    const cwd = legacy ? '' : projectFilter;
+    const [overview, templateStats] = await Promise.all([
+        TaskService.dashboardOverview({
+            ...(legacy ? { legacyCwd: true } : cwd ? { cwd } : {}),
+            projectLimit: 1000,
+        }),
+        TaskTemplateService.stats(),
+    ]);
+    const activeCfg = runtimeConfig ?? safeReadConfigForDisplay();
     return {
-        name: requiredString('name'),
-        cwd: requiredString('cwd'),
-        agent: requiredString('agent'),
-        model: optionalString('model', 'default'),
-        variant: Object.hasOwn(input, 'variant') ? optionalString('variant') : undefined,
-        prompt: requiredString('prompt'),
-        category: optionalString('category', 'general'),
-        batchId: optionalString('batchId'),
-        importance: integer('importance', 3),
-        urgency: integer('urgency', 3),
-        maxRetries: integer('maxRetries', 3),
-        retryBackoffMs: duration('retryBackoff', '30s', true),
-        timeoutMs: duration('timeout', null),
+        overview,
+        activeProject: projectFilter,
+        templateEnabledCount: templateStats.enabled,
+        maxConcurrency: activeCfg.worker.maxConcurrency,
+        health: getGatewayHealth(),
     };
 }
 
-function editableTaskPayload(input: NewTask): EditableTaskUpdate {
+function sseHeaders(): Record<string, string> {
     return {
-        name: input.name,
-        agent: input.agent,
-        model: input.model ?? 'default',
-        ...(input.variant === undefined ? {} : { variant: input.variant }),
-        prompt: input.prompt,
-        category: input.category ?? 'general',
-        batchId: input.batchId ?? null,
-        importance: input.importance ?? 3,
-        urgency: input.urgency ?? 3,
-        maxRetries: input.maxRetries ?? 3,
-        retryBackoffMs: input.retryBackoffMs ?? 30_000,
-        timeoutMs: input.timeoutMs ?? null,
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
     };
 }
 
-function parseTemplatePayload(value: unknown): TaskTemplateUpdate {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-        throw new Error('请求内容必须是对象');
-    }
-    const input = value as Record<string, unknown>;
-    const requiredString = (name: string): string => {
-        const field = input[name];
-        if (typeof field !== 'string' || !field.trim()) throw new Error(`${name} 不能为空`);
-        return field.trim();
-    };
-    const optionalString = (name: string, fallback: string | null = null): string | null => {
-        const field = input[name];
-        if (field === undefined || field === null || field === '') return fallback;
-        if (typeof field !== 'string') throw new Error(`${name} 必须是字符串`);
-        return field.trim() || fallback;
-    };
-    const integer = (name: string, fallback: number | null): number | null => {
-        const field = input[name];
-        if (field === undefined || field === null || field === '') return fallback;
-        if (typeof field !== 'number' || !Number.isSafeInteger(field)) {
-            throw new Error(`${name} 必须是整数`);
-        }
-        return field;
-    };
-    const duration = (name: string, fallback: string | null, allowZero = false): number | null => {
-        const raw = optionalString(name, fallback);
-        if (raw === null) return null;
-        if (allowZero && raw === '0') return 0;
-        if (Number.isFinite(Number(raw))) {
-            throw new Error(`${name} 必须带时间单位，请使用 30s、5min、1h 或 2d`);
-        }
-        const milliseconds = parseDuration(raw);
-        if (milliseconds === null || !Number.isSafeInteger(milliseconds)) {
-            throw new Error(`${name} 格式无效，请使用 30s、5min、1h 或 2d`);
-        }
-        return milliseconds;
-    };
-
-    const scheduleType = requiredString('scheduleType');
-    if (!['cron', 'delayed', 'recurring'].includes(scheduleType)) {
-        throw new Error('scheduleType 必须是 cron、delayed 或 recurring');
-    }
-
-    return {
-        name: requiredString('name'),
-        agent: requiredString('agent'),
-        model: optionalString('model', 'default'),
-        variant: Object.hasOwn(input, 'variant') ? optionalString('variant') : undefined,
-        prompt: requiredString('prompt'),
-        cwd: requiredString('cwd'),
-        category: optionalString('category', 'general'),
-        importance: integer('importance', 3),
-        urgency: integer('urgency', 3),
-        batchId: optionalString('batchId'),
-        scheduleType,
-        cronExpr: scheduleType === 'cron' ? requiredString('cronExpr') : null,
-        intervalMs: scheduleType === 'recurring' ? duration('interval', null) : null,
-        runAt: scheduleType === 'delayed' ? integer('runAt', null) : null,
-        maxInstances: integer('maxInstances', 1),
-        maxRetries: integer('maxRetries', 3),
-        retryBackoffMs: duration('retryBackoff', '30s', true),
-        timeoutMs: duration('timeout', null),
-    };
+function formatSseFrame(event: string, data: unknown): Uint8Array {
+    return new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
-function safeStatus(value: string | null): TaskStatus | 'unknown' {
-    return value && TASK_STATUSES.has(value as TaskStatus) ? value as TaskStatus : 'unknown';
-}
-
-function resolveLocale(c: Context): Locale {
-    const requested = c.req.query('lang');
-    if (requested === 'en' || requested === 'zh-CN') return requested;
-
-    const cookie = c.req.header('Cookie') ?? '';
-    const match = /(?:^|;\s*)supertask_locale=([^;]+)/.exec(cookie);
-    if (match) {
-        try {
-            const saved = decodeURIComponent(match[1]);
-            if (saved === 'en' || saved === 'zh-CN') return saved;
-        } catch {
-            // Ignore malformed client cookies and continue with browser negotiation.
-        }
-    }
-
-    const accepted = c.req.header('Accept-Language')?.toLowerCase() ?? '';
-    return accepted.startsWith('en') ? 'en' : 'zh-CN';
-}
-
+// Global security middleware: loopback Host validation + security headers
 app.use('*', async (c, next) => {
     const requestHostname = new URL(c.req.url).hostname;
     const hostHeader = c.req.header('Host');
@@ -324,9 +305,8 @@ app.use('*', async (c, next) => {
     c.header('Referrer-Policy', 'no-referrer');
 });
 
+// API CSRF / cross-site middleware
 app.use('/api/*', async (c, next) => {
-    // GET 也有副作用：能力目录会在指定目录启动 OpenCode 并加载该项目的插件。
-    // 浏览器跨站/同站其他端口发起的任何 API 请求（含 <img> 等无 CORS 请求）一律拒绝。
     const fetchSite = c.req.header('Sec-Fetch-Site');
     if (fetchSite && !['same-origin', 'none'].includes(fetchSite)) {
         return c.json({ error: 'cross-site request rejected' }, 403);
@@ -350,11 +330,234 @@ app.use('/api/*', async (c, next) => {
     return next();
 });
 
+// Static assets with content-hash ETag & immutable Cache-Control
+app.get('/assets/app.css', (c) => serveAppCss(c));
+app.get('/assets/app.js', (c) => serveAppJs(c));
+
+// Health endpoint
 app.get('/health', (c) => {
     const health = getGatewayHealth();
     return c.json(health, health.status === 'ok' ? 200 : 503);
 });
 
+// Internal zero-latency wake endpoint (loopback only, no DB writes)
+app.post('/api/internal/wake', async (c) => {
+    const raw: unknown = await c.req.json().catch(() => null);
+    const reason = raw && typeof raw === 'object' && !Array.isArray(raw) && typeof (raw as Record<string, unknown>).reason === 'string'
+        ? (raw as Record<string, unknown>).reason as string
+        : 'internal-wake';
+    gatewayEvents.requestWake(reason);
+    return c.body(null, 204);
+});
+
+// Global SSE event stream
+app.get('/api/events', (c) => {
+    const encoder = new TextEncoder();
+    let cleanup: (() => void) | null = null;
+
+    const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+            let closed = false;
+            const safeEnqueue = (chunk: Uint8Array) => {
+                if (closed) return;
+                try {
+                    controller.enqueue(chunk);
+                } catch {
+                    teardown();
+                }
+            };
+            const unsubscribe = gatewayEvents.subscribe((event: GatewayEvent) => {
+                safeEnqueue(formatSseFrame(event.type, event));
+            }, { excludeRunLogs: true });
+
+            const keepalive = setInterval(() => {
+                safeEnqueue(encoder.encode(': keepalive\n\n'));
+            }, SSE_KEEPALIVE_MS);
+            keepalive.unref?.();
+
+            const teardown = () => {
+                if (closed) return;
+                closed = true;
+                clearInterval(keepalive);
+                unsubscribe();
+                try {
+                    controller.close();
+                } catch {
+                }
+            };
+            cleanup = teardown;
+            c.req.raw.signal.addEventListener('abort', teardown, { once: true });
+            safeEnqueue(formatSseFrame('connected', { ts: Date.now() }));
+        },
+        cancel() {
+            cleanup?.();
+        },
+    });
+
+    return new Response(stream, { status: 200, headers: sseHeaders() });
+});
+
+// Per-run live log SSE stream
+app.get('/api/runs/:id/stream', async (c) => {
+    const id = parsePositiveInteger(c.req.param('id'));
+    if (id === null) return c.json({ error: 'invalid id' }, 400);
+    const run = await TaskRunService.getLogById(id);
+    if (!run) return c.json({ error: 'not found' }, 404);
+
+    const encoder = new TextEncoder();
+    let cleanup: (() => void) | null = null;
+
+    const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+            let closed = false;
+            let lastSeq = 0;
+            const safeEnqueue = (chunk: Uint8Array) => {
+                if (closed) return;
+                try {
+                    controller.enqueue(chunk);
+                } catch {
+                    teardown();
+                }
+            };
+            let keepalive: ReturnType<typeof setInterval> | null = null;
+            let unsubscribe: (() => void) | null = null;
+            const teardown = () => {
+                if (closed) return;
+                closed = true;
+                if (keepalive) clearInterval(keepalive);
+                unsubscribe?.();
+                try {
+                    controller.close();
+                } catch {
+                }
+            };
+            cleanup = teardown;
+            c.req.raw.signal.addEventListener('abort', teardown, { once: true });
+
+            const sub = gatewayEvents.subscribeRunLog(id, (event: RunLogEvent | RunFinishedEvent) => {
+                if (event.type === 'run:log') {
+                    if (event.seq <= lastSeq) return;
+                    lastSeq = event.seq;
+                    safeEnqueue(formatSseFrame('log', event));
+                    return;
+                }
+                void TaskRunService.getLogById(id).then((finalSlice) => {
+                    const finalLog = finalSlice?.log ?? '';
+                    const status = finalSlice?.status ?? event.status;
+                    safeEnqueue(formatSseFrame('done', {
+                        runId: id,
+                        status,
+                        presentation: presentRunLog(finalLog, status !== 'done'),
+                        raw: finalLog,
+                    }));
+                    teardown();
+                }).catch(() => {
+                    safeEnqueue(formatSseFrame('done', { runId: id, status: event.status }));
+                    teardown();
+                });
+            });
+            unsubscribe = sub.unsubscribe;
+
+            // Already finished in DB and not active in memory -> send final snapshot and close immediately
+            if (!sub.active && run.status !== 'running') {
+                const raw = run.log;
+                safeEnqueue(formatSseFrame('snapshot', {
+                    runId: id,
+                    status: run.status,
+                    raw,
+                }));
+                safeEnqueue(formatSseFrame('done', {
+                    runId: id,
+                    status: run.status,
+                    presentation: presentRunLog(raw, run.status !== 'done'),
+                    raw,
+                }));
+                teardown();
+                return;
+            }
+
+            // Replay buffered lines
+            if (sub.snapshot.length > 0) {
+                for (const entry of sub.snapshot) {
+                    lastSeq = Math.max(lastSeq, entry.seq);
+                    safeEnqueue(formatSseFrame('log', entry));
+                }
+            } else if (run.log) {
+                safeEnqueue(formatSseFrame('snapshot', {
+                    runId: id,
+                    status: run.status,
+                    raw: run.log,
+                }));
+            }
+
+            keepalive = setInterval(() => {
+                safeEnqueue(encoder.encode(': keepalive\n\n'));
+            }, SSE_KEEPALIVE_MS);
+            keepalive.unref?.();
+        },
+        cancel() {
+            cleanup?.();
+        },
+    });
+
+    return new Response(stream, { status: 200, headers: sseHeaders() });
+});
+
+// On-demand structured run log API
+app.get('/api/runs/:id/log', async (c) => {
+    const id = parsePositiveInteger(c.req.param('id'));
+    if (id === null) return c.json({ error: 'invalid id' }, 400);
+    const tailLinesParam = c.req.query('tailLines');
+    let tailLines: number | undefined;
+    if (tailLinesParam !== undefined) {
+        const parsed = parseNonNegativeInteger(tailLinesParam);
+        if (parsed === null) {
+            return c.json({ error: 'invalid tailLines' }, 400);
+        }
+        tailLines = parsed;
+    }
+    const includeRaw = c.req.query('includeRaw') !== '0';
+
+    const slice = await TaskRunService.getLogById(id, tailLines !== undefined ? { tailLines } : {});
+    if (!slice) return c.json({ error: 'not found' }, 404);
+
+    let logText = slice.log;
+    let live = false;
+    let totalLength = slice.totalLength;
+    let truncated = slice.truncated;
+
+    if (slice.status === 'running') {
+        const snapshot = gatewayEvents.getRunLogSnapshot(id);
+        if (snapshot && snapshot.lines.length > 0) {
+            live = snapshot.active;
+            const lines = snapshot.lines.map((entry) => entry.line);
+            const fullBuffered = lines.join('\n');
+            totalLength = fullBuffered.length;
+            if (tailLines !== undefined && lines.length > tailLines) {
+                logText = tailLines === 0 ? '' : lines.slice(-tailLines).join('\n');
+                truncated = true;
+            } else {
+                logText = fullBuffered;
+                truncated = false;
+            }
+        }
+    }
+
+    return c.json({
+        id: slice.id,
+        taskId: slice.taskId,
+        status: slice.status,
+        sessionId: maskSessionId(slice.sessionId),
+        resumable: isValidSessionId(slice.sessionId),
+        totalLength,
+        truncated,
+        live,
+        presentation: presentRunLog(logText, slice.status !== 'done'),
+        ...(includeRaw ? { raw: logText } : {}),
+    });
+});
+
+// Directory & OpenCode catalog endpoints
 app.get('/api/filesystem/directories', (c) => {
     const requestedPath = c.req.query('path')?.trim() || homedir();
     try {
@@ -384,667 +587,188 @@ app.get('/api/opencode/catalog', async (c) => {
     }
 });
 
-function formatDuration(startAt: Date | null, endAt: Date | null): string {
-    if (!startAt) return '—';
-    const start = new Date(startAt).getTime();
-    const end = endAt ? new Date(endAt).getTime() : Date.now();
-    const seconds = Math.floor((end - start) / 1000);
-    if (seconds < 0) return '0s';
-    if (seconds < 60) return `${seconds}s`;
-    if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
-    return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
-}
-
-interface RunCommandPresentation {
-    cwd: string;
-    command: string;
-}
-
-interface RunLogPresentation {
-    command: RunCommandPresentation | null;
-    text: string;
-    errors: string[];
-    tools: string[];
-}
-
-function recordValue(value: unknown): Record<string, unknown> | null {
-    return value !== null && typeof value === 'object' && !Array.isArray(value)
-        ? value as Record<string, unknown>
-        : null;
-}
-
-function shellQuote(value: string): string {
-    if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(value)) return value;
-    return `'${value.replace(/'/g, `'"'"'`)}'`;
-}
-
-interface RunCommandMetadata {
-    executable: string;
-    args: string[];
-    cwd: string;
-}
-
-function parseRunCommandMetadata(parsed: Record<string, unknown>): RunCommandMetadata | null {
-    if (parsed.type !== 'supertask_command') return null;
-    const executable = typeof parsed.executable === 'string' ? parsed.executable : null;
-    const cwd = typeof parsed.cwd === 'string' ? parsed.cwd : null;
-    const args = Array.isArray(parsed.args) && parsed.args.every((item) => typeof item === 'string')
-        ? parsed.args as string[]
-        : null;
-    return executable && cwd && args ? { executable, args, cwd } : null;
-}
-
-/** 1.x: `{ name, data: { message } }`；2.x: `{ type, message }`；工具错误可能是字符串。 */
-function eventErrorMessage(value: unknown): string | null {
-    if (typeof value === 'string') return value || null;
-    const error = recordValue(value);
-    if (!error) return null;
-    const data = recordValue(error.data);
-    const message = typeof error.message === 'string' ? error.message
-        : typeof data?.message === 'string' ? data.message : null;
-    const kind = typeof error.name === 'string' ? error.name
-        : typeof error.type === 'string' ? error.type : null;
-    if (message && kind) return `${kind}: ${message}`;
-    return message ?? kind;
-}
-
-export function findRunCommandMetadata(log: string | null): RunCommandMetadata | null {
-    for (const line of log?.split('\n') ?? []) {
-        if (!line.includes('supertask_command')) continue;
-        try {
-            const parsed = recordValue(JSON.parse(line.trim()) as unknown);
-            const metadata = parsed ? parseRunCommandMetadata(parsed) : null;
-            if (metadata) return metadata;
-        } catch {
-            continue;
-        }
-    }
-    return null;
-}
-
-export function presentRunLog(log: string, includeErrors = true): RunLogPresentation {
-    let command: RunCommandPresentation | null = null;
-    const textParts: string[] = [];
-    const errors: string[] = [];
-    const tools: string[] = [];
-
-    for (const line of log.split('\n')) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        let parsed: Record<string, unknown> | null = null;
-        try {
-            parsed = recordValue(JSON.parse(trimmed) as unknown);
-        } catch {
-            if (includeErrors) errors.push(line);
-            continue;
-        }
-        if (!parsed) continue;
-
-        if (parsed.type === 'supertask_command') {
-            const metadata: RunCommandMetadata | null = command ? null : parseRunCommandMetadata(parsed);
-            if (metadata) {
-                command = {
-                    cwd: metadata.cwd,
-                    command: `cd ${shellQuote(metadata.cwd)} && ${[metadata.executable, ...metadata.args].map(shellQuote).join(' ')}`,
-                };
-            }
-            continue;
-        }
-
-        const part = recordValue(parsed.part);
-        const eventType = typeof parsed.type === 'string' ? parsed.type : '';
-        const partType = typeof part?.type === 'string' ? part.type : '';
-        const text = typeof part?.text === 'string'
-            ? part.text
-            : typeof parsed.text === 'string' ? parsed.text : null;
-        if (text && (eventType === 'text' || partType === 'text')) textParts.push(text);
-
-        const tool = typeof part?.tool === 'string'
-            ? part.tool
-            : typeof parsed.tool === 'string' ? parsed.tool : null;
-        if (tool && (eventType === 'tool_use' || partType === 'tool')) tools.push(tool);
-
-        const error = eventErrorMessage(parsed.error) ?? eventErrorMessage(part?.error);
-        if (error && includeErrors) errors.push(error);
-    }
-
-    return {
-        command,
-        text: textParts.join('\n').trim(),
-        errors: [...new Set(errors)],
-        tools,
-    };
-}
-
-function renderRunLog(runId: number, taskName: string, log: string, locale: Locale, includeErrors: boolean): string {
-    const presentation = presentRunLog(log, includeErrors);
-    const command = presentation.command
-        ? `<div class="run-command"><div class="log-section-head"><strong>${t(locale, 'logs.command')}</strong><button type="button" class="btn" onclick="copyRunCommand(${runId})">${icon('copy')}${t(locale, 'action.copyCommand')}</button></div><div class="command-cwd">${esc(presentation.command.cwd)}</div><pre id="command-${runId}">${esc(presentation.command.command)}</pre></div>`
-        : '';
-    const errors = presentation.errors.length > 0
-        ? `<div class="run-error"><strong>${t(locale, 'logs.error')}</strong><pre>${esc(presentation.errors.join('\n'))}</pre></div>`
-        : '';
-    const tools = presentation.tools.length > 0
-        ? `<div class="run-tools"><strong>${t(locale, 'logs.tools')}</strong><div class="actions">${presentation.tools.map((tool) => `<span class="tag">${esc(tool)}</span>`).join('')}</div></div>`
-        : '';
-    const output = `<div class="run-output"><strong>${t(locale, 'logs.output')}</strong><pre>${esc(presentation.text || t(locale, 'logs.noText'))}</pre></div>`;
-    return `<section class="panel log-panel"><div class="panel-head"><h3>Run #${runId} · ${esc(taskName)}</h3></div><div class="log-content">${command}${errors}${output}${tools}<details class="raw-log"><summary>${t(locale, 'logs.raw')}</summary><div class="log-box">${esc(log)}</div></details></div></section>`;
-}
-
-function esc(value: string | null | undefined): string {
-    if (!value) return '';
-    return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-}
-
-function readCurrentConfig(): Record<string, unknown> {
-    const configPath = getConfigPath();
-    if (!existsSync(configPath)) return {};
-    try {
-        return JSON.parse(readFileSync(configPath, 'utf-8'));
-    } catch {
-        return {};
-    }
-}
-
-function writeConfig(cfg: GatewayConfig): void {
-    const configPath = getConfigPath();
-    const dir = dirname(configPath);
-    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-    const tempPath = `${configPath}.${process.pid}.tmp`;
-    writeFileSync(tempPath, JSON.stringify(cfg, null, 2) + '\n', { mode: 0o600 });
-    renameSync(tempPath, configPath);
-}
-
-function statCard(value: number, label: string, tone: string, cardIcon: string, delay = ''): string {
-    return `<div class="stat-card ${tone} reveal ${delay}">
-      <div class="stat-top"><div class="stat-icon">${cardIcon}</div></div>
-      <div class="stat-value">${value}</div><div class="stat-label">${label}</div>
-    </div>`;
-}
-
-function emptyState(title: string, hint: string, code = ''): string {
-    return `<div class="empty-state"><div><div class="empty-icon">${icon('inbox')}</div>
-      <h3>${title}</h3><p>${hint}</p>${code ? `<code>${code}</code>` : ''}</div></div>`;
-}
-
-function durationControl(
-    locale: Locale,
-    id: string,
-    value: number | null,
-    kind: 'interval' | 'retry' | 'timeout',
-): string {
-    const units = [
-        { value: 's', label: t(locale, 'duration.seconds') },
-        { value: 'min', label: t(locale, 'duration.minutes') },
-        { value: 'h', label: t(locale, 'duration.hours') },
-        { value: 'd', label: t(locale, 'duration.days') },
-    ];
-    const values = kind === 'interval'
-        ? [300_000, 900_000, 1_800_000, 3_600_000, 21_600_000, 43_200_000, 86_400_000]
-        : kind === 'retry'
-            ? [0, 10_000, 30_000, 60_000, 300_000]
-            : [300_000, 900_000, 1_800_000, 3_600_000, 7_200_000, 14_400_000];
-    const presets: Array<{ value: string; label: string }> = [
-        ...(kind === 'timeout' ? [{ value: '', label: t(locale, 'duration.systemDefault') }] : []),
-        ...values.map((milliseconds) => ({
-            value: String(milliseconds),
-            label: milliseconds === 0
-                ? t(locale, 'duration.immediate')
-                : kind === 'interval'
-                    ? t(locale, 'duration.every', { duration: formatInterval(milliseconds, locale) })
-                    : formatInterval(milliseconds, locale),
-        })),
-        { value: 'custom', label: t(locale, 'duration.custom') },
-    ];
-    const selected = value === null ? '' : String(value);
-    return `<div class="duration-picker"><select id="${id}-preset" onchange="updateDurationControl('${id}')">${presets.map((item) => `<option value="${item.value}" ${item.value === selected ? 'selected' : ''}>${item.label}</option>`).join('')}</select><div id="${id}-custom" class="duration-control" hidden><input id="${id}-value" type="number" min="0" step="any" inputmode="decimal"><select id="${id}-unit" aria-label="${t(locale, 'duration.unit')}">${units.map((item) => `<option value="${item.value}">${item.label}</option>`).join('')}</select></div></div>`;
-}
-
-function formatInterval(milliseconds: number, locale: Locale): string {
-    const formatter = new Intl.NumberFormat(locale === 'en' ? 'en-US' : 'zh-CN', {
-        maximumFractionDigits: 1,
-    });
-    if (milliseconds < 60_000) {
-        return t(locale, 'schedule.seconds', { count: formatter.format(milliseconds / 1_000) });
-    }
-    if (milliseconds < 3_600_000) {
-        return t(locale, 'schedule.minutes', { count: formatter.format(milliseconds / 60_000) });
-    }
-    if (milliseconds < 86_400_000) {
-        return t(locale, 'schedule.hours', { count: formatter.format(milliseconds / 3_600_000) });
-    }
-    return t(locale, 'schedule.days', { count: formatter.format(milliseconds / 86_400_000) });
-}
-
-function pagination(locale: Locale, basePath: string, page: number, pages: number, total: number, suffix = ''): string {
-    const previous = page > 1
-        ? `<a class="btn" href="${basePath}?page=${page - 1}${suffix}">${icon('chevronLeft')}${t(locale, 'pagination.previous')}</a>`
-        : '';
-    const next = page < pages
-        ? `<a class="btn" href="${basePath}?page=${page + 1}${suffix}">${t(locale, 'pagination.next')}${icon('chevronRight')}</a>`
-        : '';
-    return `<div class="pagination">${previous}<span class="summary">${t(locale, 'pagination.summary', { page, pages, total })}</span>${next}</div>`;
-}
-
-app.get('/', async (c) => {
-    const locale = resolveLocale(c);
-    const page = parsePositiveInteger(c.req.query('page') || '1');
-    if (page === null) return c.text('invalid page', 400);
-    const statusFilter = c.req.query('status') || '';
+// Overview & Task listing APIs
+app.get('/api/overview', async (c) => {
     const requestedCwd = c.req.query('cwd') || '';
-    const legacyProjectFilter = requestedCwd === LEGACY_PROJECT_FILTER;
-    const cwdFilter = legacyProjectFilter ? '' : requestedCwd;
-    const projectFilter = legacyProjectFilter ? LEGACY_PROJECT_FILTER : cwdFilter;
-    const parsedStatus = statusFilter ? parseTaskStatus(statusFilter) : null;
-    if (statusFilter && !parsedStatus) return c.text('invalid status', 400);
-    const limit = 50;
-    const offset = (page - 1) * limit;
-
-    const [tasks, statsData, globalStats, projects, globalRunning, legacyStats, legacyRunning] = await Promise.all([
-        TaskService.list({
-            limit,
-            offset,
-            ...(parsedStatus === 'running'
-                ? { activeExecution: true }
-                : parsedStatus ? { status: parsedStatus } : {}),
-            ...(legacyProjectFilter ? { legacyCwd: true } : cwdFilter ? { cwd: cwdFilter } : {}),
+    const legacy = requestedCwd === LEGACY_PROJECT_FILTER;
+    const cwd = legacy ? '' : requestedCwd;
+    const [overview, templateStats] = await Promise.all([
+        TaskService.dashboardOverview({
+            ...(legacy ? { legacyCwd: true } : cwd ? { cwd } : {}),
+            projectLimit: 1000,
         }),
-        TaskService.stats(legacyProjectFilter ? { legacyCwd: true } : cwdFilter ? { cwd: cwdFilter } : {}),
-        TaskService.stats(),
-        TaskService.projectSummaries(1000),
-        TaskService.countRunning(),
-        TaskService.stats({ legacyCwd: true }),
-        TaskService.countRunning({ legacyCwd: true }),
-    ]);
-    const latestRuns = await TaskRunService.getLatestByTaskIds(tasks.map((task) => task.id));
-    const selectedRunning = legacyProjectFilter
-        ? legacyRunning
-        : cwdFilter
-            ? (projects.find((project) => project.cwd === cwdFilter)?.running ?? 0)
-            : globalRunning;
-    const counts = {
-        pending: statsData.pending || 0,
-        running: selectedRunning,
-        done: statsData.done || 0,
-        failed: (statsData.failed || 0) + (statsData.dead_letter || 0),
-        total: statsData.total || 0,
-    };
-    const filteredTotal = parsedStatus === 'running'
-        ? selectedRunning
-        : parsedStatus ? Number(statsData[parsedStatus] ?? 0) : counts.total;
-    const totalPages = Math.max(1, Math.ceil(filteredTotal / limit));
-    if (page > totalPages) {
-        const params = new URLSearchParams({ page: String(totalPages) });
-        if (statusFilter) params.set('status', statusFilter);
-        if (projectFilter) params.set('cwd', projectFilter);
-        return c.redirect(`/?${params.toString()}`);
-    }
-
-    const taskListUrl = (status: string, cwd: string): string => {
-        const params = new URLSearchParams();
-        if (status) params.set('status', status);
-        if (cwd) params.set('cwd', cwd);
-        const query = params.toString();
-        return query ? `/?${query}` : '/';
-    };
-
-    const filterItems: Array<{ status: '' | TaskStatus; label: string }> = [
-        { status: '', label: t(locale, 'filter.all') },
-        { status: 'pending', label: statusText(locale, 'pending') },
-        { status: 'running', label: statusText(locale, 'running') },
-        { status: 'done', label: statusText(locale, 'done') },
-        { status: 'failed', label: statusText(locale, 'failed') },
-        { status: 'dead_letter', label: statusText(locale, 'dead_letter') },
-        { status: 'cancelled', label: statusText(locale, 'cancelled') },
-    ];
-    const filters = filterItems.map(({ status, label }) => {
-        const href = taskListUrl(status, projectFilter);
-        return `<a href="${esc(href)}" class="filter-chip ${statusFilter === status ? 'active' : ''}">${label}</a>`;
-    }).join('');
-
-    const rows = tasks.map((task) => {
-        const status = safeStatus(task.status);
-        const latestRun = latestRuns.get(task.id);
-        const executionActive = latestRun?.status === 'running';
-        const batchId = task.batchId?.trim() || null;
-        const searchable = esc(`${task.name} ${task.agent} ${task.model ?? ''} ${task.variant ?? ''} ${task.prompt} ${task.cwd ?? ''} ${task.batchId ?? ''} ${task.category ?? ''}`);
-        return `<tr data-task-row data-search="${searchable}">
-          <td class="faint" data-label="${t(locale, 'table.id')}">#${task.id}</td>
-          <td data-primary data-label="${t(locale, 'table.task')}"><div class="task-name">${esc(task.name)}</div><div class="task-prompt" title="${esc(task.prompt)}">${esc(task.prompt.substring(0, 160))}</div>
-            <div class="actions task-context"><span class="tag" title="${esc(task.cwd ?? '')}">${esc(task.cwd ? (basename(task.cwd) || task.cwd) : t(locale, 'projects.legacy'))}</span>${batchId ? `<span class="tag" title="${esc(t(locale, 'template.batchId'))}">${esc(batchId)}</span>` : ''}</div></td>
-          <td data-label="${t(locale, 'table.agent')}"><span class="tag">${esc(task.agent)}</span></td>
-          <td data-label="${t(locale, 'table.status')}"><span class="badge b-${status}" ${status === 'dead_letter' ? `title="${esc(t(locale, 'status.deadLetterHint'))}"` : ''}>${statusText(locale, status)}</span>${status === 'dead_letter' ? `<div class="muted small" style="margin-top:5px">${t(locale, 'status.deadLetterAction')}</div>` : ''}${executionActive && status !== 'running' ? `<div class="muted small" style="margin-top:5px">${t(locale, 'status.executionStillActive')}</div>` : ''}</td>
-          <td data-label="${t(locale, 'table.duration')}" class="small ${executionActive || task.status === 'running' ? '' : 'muted'}">${formatDuration(task.startedAt, task.finishedAt)}</td>
-          <td data-label="${t(locale, 'table.retries')}" class="muted small">${(task.retryCount ?? 0) > 0 ? task.retryCount : '—'}</td>
-          <td data-label="${t(locale, 'table.actions')}"><div class="actions">
-            ${task.cwd?.trim() && ['pending', 'failed', 'dead_letter'].includes(task.status ?? '') ? `<button type="button" class="btn" onclick="openTaskEditor(${task.id})">${t(locale, 'action.edit')}</button>` : ''}
-            <button type="button" class="btn" onclick="showDetail(${task.id})">${t(locale, 'action.details')}</button>
-            ${isValidSessionId(latestRun?.sessionId) ? `<button type="button" class="btn" onclick="copySessionCommand(${latestRun.id})">${icon('copy')}${t(locale, 'action.continueSession')}</button>` : ''}
-            ${task.status === 'failed' || task.status === 'dead_letter' ? `<button type="button" class="btn btn-warning" onclick="retryTask(${task.id})">${t(locale, 'action.retry')}</button>` : ''}
-            ${['pending', 'running', 'failed'].includes(task.status ?? '') ? `<button type="button" class="btn btn-warning" onclick="cancelTask(${task.id})">${t(locale, 'action.cancel')}</button>` : ''}
-            ${task.status === 'running' || executionActive ? '' : `<button type="button" class="btn btn-danger" onclick="deleteTask(${task.id})">${t(locale, 'action.delete')}</button>`}
-          </div></td>
-        </tr>`;
-    }).join('');
-
-    const table = tasks.length === 0
-        ? emptyState(t(locale, 'empty.tasks'), t(locale, 'empty.tasksHint'))
-        : `<div class="table-wrap"><table class="responsive-table">
-            <thead><tr><th>ID</th><th>${t(locale, 'table.task')}</th><th>${t(locale, 'table.agent')}</th><th>${t(locale, 'table.status')}</th><th>${t(locale, 'table.duration')}</th><th>${t(locale, 'table.retries')}</th><th>${t(locale, 'table.actions')}</th></tr></thead>
-            <tbody>${rows}</tbody>
-          </table></div>
-          <div id="search-empty" hidden>${emptyState(t(locale, 'filter.noResults'), '')}</div>`;
-    const paginationParts = [];
-    if (statusFilter) paginationParts.push(`status=${encodeURIComponent(statusFilter)}`);
-    if (projectFilter) paginationParts.push(`cwd=${encodeURIComponent(projectFilter)}`);
-    const suffix = paginationParts.length > 0 ? `&${paginationParts.join('&')}` : '';
-    const projectCards = [
-        `<a class="project-card ${projectFilter ? '' : 'active'}" href="${esc(taskListUrl(statusFilter, ''))}">
-          <div class="project-card-head"><strong>${t(locale, 'projects.all')}</strong><span>${globalStats.total || 0}</span></div>
-          <div class="project-counts">${t(locale, 'projects.counts', { running: globalRunning, pending: globalStats.pending || 0, failed: (globalStats.failed || 0) + (globalStats.dead_letter || 0) })}</div>
-        </a>`,
-        ...(legacyStats.total > 0 ? [`<a class="project-card ${legacyProjectFilter ? 'active' : ''}" href="${esc(taskListUrl(statusFilter, LEGACY_PROJECT_FILTER))}">
-          <div class="project-card-head"><strong>${t(locale, 'projects.legacy')}</strong><span>${legacyStats.total}</span></div>
-          <div class="project-path">${t(locale, 'projects.legacyHint')}</div>
-          <div class="project-counts">${t(locale, 'projects.counts', { running: legacyRunning, pending: legacyStats.pending || 0, failed: (legacyStats.failed || 0) + (legacyStats.dead_letter || 0) })}</div>
-        </a>`] : []),
-        ...projects.map((project) => `<a class="project-card ${cwdFilter === project.cwd ? 'active' : ''}" href="${esc(taskListUrl(statusFilter, project.cwd))}" title="${esc(project.cwd)}">
-          <div class="project-card-head"><strong>${esc(basename(project.cwd) || project.cwd)}</strong><span>${project.total}</span></div>
-          <div class="project-path">${esc(project.cwd)}</div>
-          <div class="project-counts">${t(locale, 'projects.counts', { running: project.running, pending: project.pending, failed: project.failed })}</div>
-        </a>`),
-    ].join('');
-    const projectData = JSON.stringify(Object.fromEntries(projects.map((project) => [project.cwd, {
-        total: project.total,
-        pending: project.pending,
-        running: project.running,
-        failed: project.failed,
-    }]))).replace(/</g, '\\u003c');
-    const body = `
-      <div class="stats-grid">
-        ${statCard(counts.pending, t(locale, 'stats.pending'), 'tone-neutral', icon('clock'))}
-        ${statCard(counts.running, t(locale, 'stats.running'), 'tone-blue', icon('activity'), 'reveal-delay-1')}
-        ${statCard(counts.done, t(locale, 'stats.done'), 'tone-green', icon('check'), 'reveal-delay-1')}
-        ${statCard(counts.failed, t(locale, 'stats.failedDead'), 'tone-red', icon('alert'), 'reveal-delay-2')}
-      </div>
-      <section class="panel project-panel reveal reveal-delay-1">
-        <div class="panel-head"><div><h2>${t(locale, 'projects.title')}</h2><p>${t(locale, 'projects.description')}</p></div><button type="button" class="btn btn-primary" onclick="openTaskCreator()">${t(locale, 'action.createTask')}</button></div>
-        <div class="project-grid">${projectCards}</div>
-      </section>
-      <div class="toolbar reveal reveal-delay-1">
-        <div class="filters">${filters}</div>
-        <label class="search-box">${icon('search')}<input type="search" oninput="filterTasks(this.value)" placeholder="${t(locale, 'filter.searchTasks')}" aria-label="${t(locale, 'filter.searchTasks')}"></label>
-      </div>
-      <section class="panel reveal reveal-delay-2">${table}</section>
-      ${pagination(locale, '/', page, totalPages, filteredTotal, suffix)}
-      <script type="application/json" id="task-project-data">${projectData}</script>
-      <dialog id="task-dialog" class="template-dialog">
-        <form id="task-form" data-default-cwd="${esc(cwdFilter)}" onsubmit="saveTask(event)">
-          <input id="task-id" type="hidden">
-          <div class="dialog-head"><div><h2 id="task-dialog-title">${t(locale, 'task.createTitle')}</h2><p>${t(locale, 'task.formSubtitle')}</p></div><button type="button" class="icon-button" onclick="document.getElementById('task-dialog').close()" aria-label="${t(locale, 'action.close')}">${icon('close')}</button></div>
-          <div class="dialog-body">
-            <div class="template-form-grid">
-              <label class="form-field"><span>${t(locale, 'template.name')}</span><input id="task-name" required maxlength="200" autocomplete="off"></label>
-              <label class="form-field"><span>${t(locale, 'template.cwd')}</span><div class="field-action"><input id="task-cwd" required autocomplete="off" list="task-cwd-options" placeholder="/path/to/project" oninput="updateTaskProjectStatus();scheduleCatalogLoad('task')"><button id="task-cwd-picker" type="button" class="btn" onclick="openDirectoryPicker('task-cwd')">${icon('folder')}${t(locale, 'action.chooseFolder')}</button></div><small>${t(locale, 'template.cwdHint')}</small></label>
-              <datalist id="task-cwd-options">${projects.map((project) => `<option value="${esc(project.cwd)}"></option>`).join('')}</datalist>
-              <label class="form-field"><span>${t(locale, 'template.agent')}</span><select id="task-agent" required><option value="">${t(locale, 'catalog.chooseProject')}</option></select><small>${t(locale, 'catalog.agentHint')}</small></label>
-              <label class="form-field"><span>${t(locale, 'template.model')}</span><div class="model-selector"><select id="task-model-provider" aria-label="${t(locale, 'catalog.provider')}" onchange="handleProviderChange('task')"><option value="">${t(locale, 'catalog.defaultProvider')}</option></select><select id="task-model" required aria-label="${t(locale, 'catalog.model')}" onchange="handleModelChange('task')" disabled><option value="default">${t(locale, 'catalog.defaultModel')}</option></select></div><small>${t(locale, 'catalog.modelHint')}</small></label>
-              <label class="form-field"><span>${t(locale, 'template.variant')}</span><select id="task-variant" onchange="handleVariantChange('task')" disabled><option value="">${t(locale, 'catalog.defaultVariant')}</option></select><small>${t(locale, 'catalog.variantHint')}</small></label>
-              <label class="form-field form-field-wide"><span>${t(locale, 'template.prompt')}</span><textarea id="task-prompt" rows="6" required></textarea></label>
-            </div>
-            <p id="task-project-status" class="form-note"></p>
-            <p id="task-catalog-status" class="form-note catalog-status" role="status" aria-live="polite"></p>
-            <details class="advanced-fields">
-              <summary>${t(locale, 'template.advanced')}</summary>
-              <div class="template-form-grid">
-                <label class="form-field"><span>${t(locale, 'template.category')}</span><input id="task-category" autocomplete="off" value="general"></label>
-                <label class="form-field"><span>${t(locale, 'template.batchId')}</span><input id="task-batch" autocomplete="off"><small>${t(locale, 'task.batchHint')}</small></label>
-                <label class="form-field"><span>${t(locale, 'template.importance')}</span><input id="task-importance" type="number" min="1" max="5" step="1" value="3" required></label>
-                <label class="form-field"><span>${t(locale, 'template.urgency')}</span><input id="task-urgency" type="number" min="1" max="5" step="1" value="3" required></label>
-                <label class="form-field"><span>${t(locale, 'template.maxRetries')}</span><input id="task-max-retries" type="number" min="0" max="1000" step="1" value="3" required></label>
-                <label class="form-field"><span>${t(locale, 'template.retryBackoff')}</span>${durationControl(locale, 'task-retry-backoff', 30_000, 'retry')}<small>${t(locale, 'template.retryBackoffHint')}</small></label>
-                <label class="form-field"><span>${t(locale, 'template.timeout')}</span>${durationControl(locale, 'task-timeout', null, 'timeout')}<small>${t(locale, 'template.timeoutHint')}</small></label>
-              </div>
-            </details>
-          </div>
-          <div class="dialog-actions"><button type="button" class="btn" onclick="document.getElementById('task-dialog').close()">${t(locale, 'action.cancel')}</button><button id="task-save" type="submit" class="btn btn-primary">${t(locale, 'action.saveTask')}</button></div>
-        </form>
-      </dialog>`;
-
-    return c.html(renderLayout({ locale, activeTab: 'tasks', body }));
-});
-
-app.get('/templates', async (c) => {
-    const locale = resolveLocale(c);
-    const page = parsePositiveInteger(c.req.query('page') || '1');
-    if (page === null) return c.text('invalid page', 400);
-    const limit = 50;
-    const offset = (page - 1) * limit;
-    const [templates, templateStats] = await Promise.all([
-        TaskTemplateService.list(limit, offset),
         TaskTemplateService.stats(),
     ]);
-    const totalPages = Math.max(1, Math.ceil(templateStats.total / limit));
-    if (page > totalPages) return c.redirect(`/templates?page=${totalPages}`);
-
-    const rows = templates.map((template) => {
-        const scheduleType = ['cron', 'recurring', 'delayed'].includes(template.scheduleType)
-            ? template.scheduleType as 'cron' | 'recurring' | 'delayed'
-            : 'unknown';
-        const typeLabel = scheduleType === 'cron' ? t(locale, 'schedule.cron')
-            : scheduleType === 'recurring' ? t(locale, 'schedule.recurring')
-            : scheduleType === 'delayed' ? t(locale, 'schedule.delayed')
-            : t(locale, 'schedule.unknown');
-        let rule = '—';
-        if (template.scheduleType === 'cron') rule = template.cronExpr || '—';
-        if (template.scheduleType === 'recurring' && template.intervalMs) rule = formatInterval(template.intervalMs, locale);
-        if (template.scheduleType === 'delayed') rule = formatDateTime(template.runAt, locale);
-        const toggle = template.enabled
-            ? `<button type="button" class="btn btn-warning" onclick="disableTmpl(${template.id})">${t(locale, 'action.disable')}</button>`
-            : `<button type="button" class="btn" onclick="enableTmpl(${template.id})">${t(locale, 'action.enable')}</button>`;
-        return `<tr>
-          <td class="faint" data-label="${t(locale, 'table.id')}">#${template.id}</td>
-          <td data-primary data-label="${t(locale, 'table.name')}"><div class="task-name">${esc(template.name)}</div><div class="task-prompt" title="${esc(template.prompt)}">${esc(template.prompt.substring(0, 140))}</div>
-            <div class="actions" style="margin-top:5px"><span class="tag">${esc(template.agent)}</span>${template.model && template.model !== 'default' ? `<span class="tag">${esc(template.model)}</span>` : ''}${template.variant ? `<span class="tag">${esc(template.variant)}</span>` : ''}</div></td>
-          <td data-label="${t(locale, 'table.type')}"><span class="tag t-${scheduleType}">${typeLabel}</span></td>
-          <td data-label="${t(locale, 'table.rule')}" class="m small">${esc(rule)}</td>
-          <td data-label="${t(locale, 'table.status')}"><span class="badge ${template.enabled ? 'b-done' : 'b-cancelled'}">${t(locale, template.enabled ? 'schedule.enabled' : 'schedule.disabled')}</span></td>
-          <td data-label="${t(locale, 'table.lastRun')}" class="small muted">${formatRelative(template.lastRunAt, locale)}</td>
-          <td data-label="${t(locale, 'table.nextRun')}" class="small">${formatFuture(template.nextRunAt, locale)}</td>
-          <td data-label="${t(locale, 'table.actions')}"><div class="actions"><button type="button" class="btn" onclick="openTemplateEditor(${template.id})">${t(locale, 'action.edit')}</button><button type="button" class="btn" onclick="showTemplateDetail(${template.id})">${t(locale, 'action.details')}</button>
-            <button type="button" class="btn btn-primary" onclick="triggerTmpl(${template.id})">${t(locale, 'action.trigger')}</button>${toggle}
-            <button type="button" class="btn btn-danger" onclick="deleteTmpl(${template.id})">${t(locale, 'action.delete')}</button></div></td>
-        </tr>`;
-    }).join('');
-
-    const body = `
-      <div class="stats-grid three">
-        ${statCard(templateStats.total, t(locale, 'stats.templates'), 'tone-purple', icon('templates'))}
-        ${statCard(templateStats.enabled, t(locale, 'stats.enabled'), 'tone-green', icon('check'), 'reveal-delay-1')}
-        ${statCard(templateStats.disabled, t(locale, 'stats.disabled'), 'tone-neutral', icon('clock'), 'reveal-delay-2')}
-      </div>
-      <section class="panel reveal reveal-delay-2">
-        <div class="panel-head"><h2>${t(locale, 'page.templates.title')}</h2><button type="button" class="btn btn-primary" onclick="openTemplateCreator()">${t(locale, 'action.createTemplate')}</button></div>
-        ${templates.length === 0
-            ? emptyState(t(locale, 'empty.templates'), t(locale, 'empty.templatesHint'))
-            : `<div class="table-wrap"><table class="responsive-table"><thead><tr><th>ID</th><th>${t(locale, 'table.name')}</th><th>${t(locale, 'table.type')}</th><th>${t(locale, 'table.rule')}</th><th>${t(locale, 'table.status')}</th><th>${t(locale, 'table.lastRun')}</th><th>${t(locale, 'table.nextRun')}</th><th>${t(locale, 'table.actions')}</th></tr></thead><tbody>${rows}</tbody></table></div>`}
-      </section>
-      <dialog id="template-dialog" class="template-dialog">
-        <form id="template-form" onsubmit="saveTemplate(event)">
-          <input id="template-id" type="hidden">
-          <div class="dialog-head"><div><h2 id="template-dialog-title">${t(locale, 'template.createTitle')}</h2><p>${t(locale, 'template.formSubtitle')}</p></div><button type="button" class="icon-button" onclick="document.getElementById('template-dialog').close()" aria-label="${t(locale, 'action.close')}">${icon('close')}</button></div>
-          <div class="dialog-body">
-            <div class="template-form-grid">
-              <label class="form-field"><span>${t(locale, 'template.name')}</span><input id="template-name" required maxlength="200" autocomplete="off"></label>
-              <label class="form-field"><span>${t(locale, 'template.cwd')}</span><div class="field-action"><input id="template-cwd" required autocomplete="off" placeholder="/path/to/project" oninput="scheduleCatalogLoad('template')"><button type="button" class="btn" onclick="openDirectoryPicker('template-cwd')">${icon('folder')}${t(locale, 'action.chooseFolder')}</button></div><small>${t(locale, 'template.cwdHint')}</small></label>
-              <label class="form-field"><span>${t(locale, 'template.agent')}</span><select id="template-agent" required><option value="">${t(locale, 'catalog.chooseProject')}</option></select><small>${t(locale, 'catalog.agentHint')}</small></label>
-              <label class="form-field"><span>${t(locale, 'template.model')}</span><div class="model-selector"><select id="template-model-provider" aria-label="${t(locale, 'catalog.provider')}" onchange="handleProviderChange('template')"><option value="">${t(locale, 'catalog.defaultProvider')}</option></select><select id="template-model" required aria-label="${t(locale, 'catalog.model')}" onchange="handleModelChange('template')" disabled><option value="default">${t(locale, 'catalog.defaultModel')}</option></select></div><small>${t(locale, 'catalog.modelHint')}</small></label>
-              <label class="form-field"><span>${t(locale, 'template.variant')}</span><select id="template-variant" onchange="handleVariantChange('template')" disabled><option value="">${t(locale, 'catalog.defaultVariant')}</option></select><small>${t(locale, 'catalog.variantHint')}</small></label>
-              <label class="form-field form-field-wide"><span>${t(locale, 'template.prompt')}</span><textarea id="template-prompt" rows="6" required></textarea></label>
-              <label class="form-field"><span>${t(locale, 'template.scheduleType')}</span><select id="template-schedule-type" onchange="updateTemplateScheduleFields()"><option value="recurring">${t(locale, 'schedule.recurring')}</option><option value="delayed">${t(locale, 'schedule.delayed')}</option><option value="cron">${t(locale, 'schedule.cron')}</option></select></label>
-              <label id="template-cron-field" class="form-field" hidden><span>${t(locale, 'template.cronExpr')}</span><input id="template-cron" autocomplete="off" placeholder="0 9 * * *"><small>${t(locale, 'template.cronHint')}</small></label>
-              <label id="template-interval-field" class="form-field"><span>${t(locale, 'template.interval')}</span>${durationControl(locale, 'template-interval', 3_600_000, 'interval')}<small>${t(locale, 'template.intervalHint')}</small></label>
-              <label id="template-run-at-field" class="form-field" hidden><span>${t(locale, 'template.runAt')}</span><input id="template-run-at" type="datetime-local" step="0.001"></label>
-            </div>
-            <p id="template-catalog-status" class="form-note catalog-status" role="status" aria-live="polite"></p>
-            <details class="advanced-fields">
-              <summary>${t(locale, 'template.advanced')}</summary>
-              <div class="template-form-grid">
-                <label class="form-field"><span>${t(locale, 'template.category')}</span><input id="template-category" autocomplete="off" value="general"></label>
-                <label class="form-field"><span>${t(locale, 'template.batchId')}</span><input id="template-batch" autocomplete="off"><small>${t(locale, 'template.optional')}</small></label>
-                <label class="form-field"><span>${t(locale, 'template.importance')}</span><input id="template-importance" type="number" min="1" max="5" step="1" value="3" required></label>
-                <label class="form-field"><span>${t(locale, 'template.urgency')}</span><input id="template-urgency" type="number" min="1" max="5" step="1" value="3" required></label>
-                <label class="form-field"><span>${t(locale, 'template.maxInstances')}</span><input id="template-max-instances" type="number" min="1" max="1000" step="1" value="1" required><small>${t(locale, 'template.maxInstancesHint')}</small></label>
-                <label class="form-field"><span>${t(locale, 'template.maxRetries')}</span><input id="template-max-retries" type="number" min="0" max="1000" step="1" value="3" required></label>
-                <label class="form-field"><span>${t(locale, 'template.retryBackoff')}</span>${durationControl(locale, 'template-retry-backoff', 30_000, 'retry')}<small>${t(locale, 'template.retryBackoffHint')}</small></label>
-                <label class="form-field"><span>${t(locale, 'template.timeout')}</span>${durationControl(locale, 'template-timeout', null, 'timeout')}<small>${t(locale, 'template.timeoutHint')}</small></label>
-              </div>
-            </details>
-            <p class="form-note">${t(locale, 'template.futureOnly')}</p>
-          </div>
-          <div class="dialog-actions"><button type="button" class="btn" onclick="document.getElementById('template-dialog').close()">${t(locale, 'action.cancel')}</button><button id="template-save" type="submit" class="btn btn-primary">${t(locale, 'action.saveTemplate')}</button></div>
-        </form>
-      </dialog>
-      ${pagination(locale, '/templates', page, totalPages, templateStats.total)}`;
-
-    return c.html(renderLayout({ locale, activeTab: 'templates', body }));
+    const savedConfig = safeReadConfigForDisplay();
+    const activeCfg = runtimeConfig ?? savedConfig;
+    return c.json({
+        overview,
+        templateStats,
+        health: getGatewayHealth(),
+        concurrency: {
+            running: overview.global.activeExecution,
+            limit: activeCfg.worker.maxConcurrency,
+        },
+        restartRequired: runtimeConfig !== null && !configsEqual(savedConfig, runtimeConfig),
+    });
 });
 
-app.get('/runs', async (c) => {
-    const locale = resolveLocale(c);
+app.get('/api/tasks', async (c) => {
     const page = parsePositiveInteger(c.req.query('page') || '1');
-    if (page === null) return c.text('invalid page', 400);
-    const limit = 50;
-    const offset = (page - 1) * limit;
-    const { taskRuns, tasks } = schema;
-    const runs = await db.select({
-        id: taskRuns.id, taskId: taskRuns.taskId, sessionId: taskRuns.sessionId,
-        model: taskRuns.model, variant: taskRuns.variant, status: taskRuns.status, startedAt: taskRuns.startedAt,
-        finishedAt: taskRuns.finishedAt, log: taskRuns.log, heartbeatAt: taskRuns.heartbeatAt,
-        workerPid: taskRuns.workerPid, childPid: taskRuns.childPid,
-        taskName: tasks.name, taskAgent: tasks.agent,
-    }).from(taskRuns).innerJoin(tasks, eq(taskRuns.taskId, tasks.id))
-        .orderBy(desc(taskRuns.startedAt), desc(taskRuns.id)).limit(limit).offset(offset);
-    const totalResult = await db.select({ count: sql<number>`count(*)` }).from(taskRuns);
-    const total = Number(totalResult[0]?.count ?? 0);
-    const totalPages = Math.max(1, Math.ceil(total / limit));
-    if (page > totalPages) return c.redirect(`/runs?page=${totalPages}`);
+    if (page === null) return c.json({ error: 'invalid page' }, 400);
+    const limitParam = c.req.query('limit') || '50';
+    const parsedLimit = parsePositiveInteger(limitParam);
+    if (parsedLimit === null || parsedLimit > 200) return c.json({ error: 'invalid limit' }, 400);
+    const statusParam = c.req.query('status') || '';
+    const parsedStatus = statusParam ? parseTaskStatus(statusParam) : null;
+    if (statusParam && !parsedStatus) return c.json({ error: 'invalid status' }, 400);
 
-    const rows = runs.map((run) => {
-        const status = safeStatus(run.status);
-        const resumable = isValidSessionId(run.sessionId);
-        const log = run.log ? renderRunLog(run.id, run.taskName, run.log, locale, run.status !== 'done') : '';
-        return `<tr class="run-summary-row">
-          <td class="faint" data-label="${t(locale, 'table.run')}">#${run.id}</td>
-          <td data-primary data-label="${t(locale, 'table.task')}"><div class="task-name">${esc(run.taskName)} <span class="faint">#${run.taskId}</span></div>${run.model || run.variant ? `<div class="actions" style="margin-top:4px">${run.model ? `<span class="tag">${esc(run.model)}</span>` : ''}${run.variant ? `<span class="tag">${esc(run.variant)}</span>` : ''}</div>` : ''}</td>
-          <td data-label="${t(locale, 'table.agent')}"><span class="tag">${esc(run.taskAgent)}</span></td>
-          <td data-label="${t(locale, 'table.session')}" class="m small">${esc(maskSessionId(run.sessionId))}</td>
-          <td data-label="${t(locale, 'table.status')}"><span class="badge b-${status}">${runStatusText(locale, run.status ?? 'unknown')}</span></td>
-          <td data-label="${t(locale, 'table.duration')}" class="small">${formatDuration(run.startedAt, run.finishedAt)}</td>
-          <td data-label="${t(locale, 'table.heartbeat')}" class="small muted">${formatRelative(run.heartbeatAt, locale)}</td>
-          <td data-label="${t(locale, 'table.actions')}"><div class="actions"><button type="button" class="btn" onclick="showRunDetail(${run.id})">${t(locale, 'action.details')}</button>
-            ${resumable ? `<button type="button" class="btn" onclick="copySessionCommand(${run.id})">${icon('copy')}${t(locale, 'action.continueSession')}</button>` : ''}
-            ${run.log ? `<button type="button" class="btn" aria-expanded="false" onclick="toggleLog(${run.id},this)">${t(locale, 'action.logs')}</button>` : ''}</div></td>
-        </tr>${log ? `<tr id="log-${run.id}" class="run-log-row" hidden><td class="run-log-cell" colspan="8">${log}</td></tr>` : ''}`;
-    }).join('');
+    const templateIdParam = c.req.query('templateId');
+    const templateId = templateIdParam ? parsePositiveInteger(templateIdParam) : undefined;
+    if (templateIdParam && templateId === null) return c.json({ error: 'invalid templateId' }, 400);
 
-    const body = `
-      <div class="stats-grid">
-        ${statCard(total, t(locale, 'stats.records'), 'tone-purple', icon('runs'))}
-        ${statCard(runs.filter((run) => run.status === 'done').length, t(locale, 'stats.pageDone'), 'tone-green', icon('check'), 'reveal-delay-1')}
-        ${statCard(runs.filter((run) => run.status === 'failed').length, t(locale, 'stats.pageFailed'), 'tone-red', icon('alert'), 'reveal-delay-1')}
-        ${statCard(runs.filter((run) => run.status === 'running').length, t(locale, 'stats.pageRunning'), 'tone-blue', icon('activity'), 'reveal-delay-2')}
-      </div>
-      <section class="panel reveal reveal-delay-2">${runs.length === 0
-          ? emptyState(t(locale, 'empty.runs'), '')
-          : `<div class="table-wrap"><table class="responsive-table"><thead><tr><th>${t(locale, 'table.run')}</th><th>${t(locale, 'table.task')}</th><th>${t(locale, 'table.agent')}</th><th>${t(locale, 'table.session')}</th><th>${t(locale, 'table.status')}</th><th>${t(locale, 'table.duration')}</th><th>${t(locale, 'table.heartbeat')}</th><th>${t(locale, 'table.actions')}</th></tr></thead><tbody>${rows}</tbody></table></div>`}</section>
-      ${pagination(locale, '/runs', page, totalPages, total)}`;
+    const requestedCwd = c.req.query('cwd') || '';
+    const legacy = requestedCwd === LEGACY_PROJECT_FILTER;
+    const cwd = legacy ? '' : requestedCwd;
+    const search = c.req.query('search')?.trim() || '';
+    const agent = c.req.query('agent')?.trim() || '';
+    const batchId = c.req.query('batchId')?.trim() || '';
 
-    return c.html(renderLayout({ locale, activeTab: 'runs', body }));
-});
+    const listOptions: TaskListOptions = {
+        limit: parsedLimit,
+        offset: (page - 1) * parsedLimit,
+        ...(parsedStatus === 'running'
+            ? { activeExecution: true }
+            : parsedStatus ? { status: parsedStatus } : {}),
+        ...(legacy ? { legacyCwd: true } : cwd ? { cwd } : {}),
+        ...(search ? { search } : {}),
+        ...(agent ? { agent } : {}),
+        ...(batchId ? { batchId } : {}),
+        ...(templateId !== undefined ? { templateId: templateId ?? undefined } : {}),
+    };
 
-app.get('/system', async (c) => {
-    const locale = resolveLocale(c);
-    const config = loadConfig();
-    const activeConfig = runtimeConfig ?? config;
-    const restartRequired = runtimeConfig !== null && !configsEqual(config, runtimeConfig);
-    const managedRestart = await canRestartCurrentGateway();
-    const configState = resolveDashboardConfigState(
-        runtimeConfig !== null,
-        restartRequired,
-        managedRestart,
-    );
-    const configStateKey = ({
-        foreground: 'system.configForeground',
-        applied: 'system.configApplied',
-        pending: 'system.configPending',
-        manual: 'system.configRestartManually',
-    } as const)[configState];
-    const configStateText = t(locale, configStateKey);
-    const configPath = getConfigPath();
-    const [stats, runningRuns, templateStats] = await Promise.all([
-        TaskService.stats({}), TaskRunService.getAllRunningRuns(), TaskTemplateService.stats(),
+    const [tasks, total] = await Promise.all([
+        TaskService.listCompact(listOptions),
+        countFilteredTasks(listOptions),
     ]);
-    const configExists = existsSync(configPath);
-    const runRows = runningRuns.map((run) => {
-        const session = maskSessionId(run.sessionId);
-        return `<tr><td class="faint" data-label="${t(locale, 'table.run')}">#${run.id}</td><td data-primary data-label="${t(locale, 'table.task')}">#${run.taskId}</td><td data-label="${t(locale, 'table.session')}" class="m small">${esc(session)}</td>
-          <td data-label="${t(locale, 'table.model')}" class="small">${esc(run.model) || '—'}${run.variant ? ` · ${esc(run.variant)}` : ''}</td><td data-label="${t(locale, 'table.startedAt')}" class="small">${formatDateTime(run.startedAt, locale)}</td>
-          <td data-label="${t(locale, 'table.heartbeat')}" class="small muted">${formatRelative(run.heartbeatAt, locale)}</td><td data-label="${t(locale, 'table.pid')}" class="m small">W:${run.workerPid ?? '—'} C:${run.childPid ?? '—'}</td>
-          <td data-label="${t(locale, 'table.duration')}" class="small">${formatDuration(run.startedAt, null)}</td></tr>`;
-    }).join('');
+    const latestRuns = await TaskRunService.getLatestMetaByTaskIds(tasks.map((task) => task.id));
 
-    // 范围直接取自 validateConfig 的 CONFIG_BOUNDS（按显示单位换算）；step=any 允许 1.5 分钟等合法值，最终以服务端整数毫秒校验为准。
-    const unitInput = (name: string, value: number, bounds: readonly [number, number], factor: number, unit: string) =>
-        `<div class="input-unit"><input id="${name}" type="number" name="${name}" value="${value}" min="${bounds[0] / factor}" max="${bounds[1] / factor}" step="${factor === 1 ? 1 : 'any'}"><span>${unit}</span></div>`;
-    const body = `
-      <form id="config-form" onsubmit="event.preventDefault();saveConfig()">
-        <div class="settings-grid reveal">
-          <section class="card settings-card"><h2 class="settings-title"><span>${icon('activity')}${t(locale, 'system.worker')}</span></h2>
-            <div class="field"><label for="mc">${t(locale, 'system.maxConcurrency')}</label>${unitInput('mc', config.worker.maxConcurrency, CONFIG_BOUNDS.maxConcurrency, 1, '×')}</div>
-            <div class="field"><label for="pi">${t(locale, 'system.pollInterval')}</label>${unitInput('pi', config.worker.pollIntervalMs, CONFIG_BOUNDS.pollIntervalMs, 1, t(locale, 'system.milliseconds'))}</div>
-            <div class="field"><label for="hi">${t(locale, 'system.heartbeatInterval')}</label>${unitInput('hi', config.worker.heartbeatIntervalMs / 1000, CONFIG_BOUNDS.heartbeatIntervalMs, 1000, t(locale, 'system.seconds'))}</div>
-            <div class="field"><label for="to">${t(locale, 'system.taskTimeout')}</label>${unitInput('to', config.worker.taskTimeoutMs / 60_000, CONFIG_BOUNDS.taskTimeoutMs, 60_000, t(locale, 'system.minutes'))}</div>
-          </section>
-          <section class="card settings-card reveal-delay-1"><h2 class="settings-title"><span>${icon('templates')}${t(locale, 'system.scheduler')}</span><span class="badge ${activeConfig.scheduler.enabled ? 'b-done' : 'b-cancelled'}">${t(locale, activeConfig.scheduler.enabled ? 'schedule.enabled' : 'schedule.disabled')}</span></h2>
-            <div class="switch-field"><label for="se">${t(locale, 'system.schedulerEnabled')}</label><label class="switch"><input id="se" type="checkbox" name="se" ${config.scheduler.enabled ? 'checked' : ''}><span></span></label></div>
-            <div class="field"><label for="si">${t(locale, 'system.checkInterval')}</label>${unitInput('si', config.scheduler.checkIntervalMs, CONFIG_BOUNDS.schedulerCheckIntervalMs, 1, t(locale, 'system.milliseconds'))}</div>
-            <div class="info-row"><span class="info-key">${t(locale, 'system.activeTemplates')}</span><span class="info-value">${templateStats.enabled} / ${templateStats.total}</span></div>
-          </section>
-          <section class="card settings-card reveal-delay-2"><h2 class="settings-title"><span>${icon('system')}${t(locale, 'system.watchdog')}</span></h2>
-            <div class="field"><label for="wt">${t(locale, 'system.heartbeatTimeout')}</label>${unitInput('wt', config.watchdog.heartbeatTimeoutMs / 1000, CONFIG_BOUNDS.heartbeatTimeoutMs, 1000, t(locale, 'system.seconds'))}</div>
-            <div class="field"><label for="wci">${t(locale, 'system.checkInterval')}</label>${unitInput('wci', config.watchdog.checkIntervalMs / 1000, CONFIG_BOUNDS.watchdogCheckIntervalMs, 1000, t(locale, 'system.seconds'))}</div>
-            <div class="field"><label for="wcl">${t(locale, 'system.cleanupInterval')}</label>${unitInput('wcl', config.watchdog.cleanupIntervalMs / 3_600_000, CONFIG_BOUNDS.cleanupIntervalMs, 3_600_000, t(locale, 'system.hours'))}</div>
-            <div class="field"><label for="rd">${t(locale, 'system.retentionDays')}</label>${unitInput('rd', config.watchdog.retentionDays, CONFIG_BOUNDS.retentionDays, 1, t(locale, 'system.days'))}</div>
-          </section>
-        </div>
-        <div class="save-row"><span class="muted small">${configStateText}</span><div class="actions"><button type="submit" class="btn">${t(locale, 'action.save')}</button>${managedRestart ? `<button type="button" class="btn btn-primary" onclick="saveConfig(true,${runningRuns.length})">${t(locale, 'action.saveAndRestart')}</button>` : ''}</div></div>
-      </form>
-      <section class="panel reveal">
-        <div class="panel-head"><h2>${t(locale, 'system.runningTasks', { running: runningRuns.length, limit: activeConfig.worker.maxConcurrency })}</h2></div>
-        ${runningRuns.length === 0 ? emptyState(t(locale, 'empty.running'), '') : `<div class="table-wrap"><table class="responsive-table"><thead><tr><th>${t(locale, 'table.run')}</th><th>${t(locale, 'table.task')}</th><th>${t(locale, 'table.session')}</th><th>${t(locale, 'table.model')}</th><th>${t(locale, 'table.startedAt')}</th><th>${t(locale, 'table.heartbeat')}</th><th>${t(locale, 'table.pid')}</th><th>${t(locale, 'table.duration')}</th></tr></thead><tbody>${runRows}</tbody></table></div>`}
-      </section>
-      <section class="panel reveal reveal-delay-1"><div class="panel-head"><h2>${t(locale, 'system.taskStats')}</h2></div><div class="overview-grid">
-        <div class="overview-item"><span>${statusText(locale, 'pending')}</span><strong>${stats.pending || 0}</strong></div>
-        <div class="overview-item"><span>${statusText(locale, 'running')}</span><strong style="color:var(--blue)">${stats.running || 0}</strong></div>
-        <div class="overview-item"><span>${statusText(locale, 'done')}</span><strong style="color:var(--green)">${stats.done || 0}</strong></div>
-        <div class="overview-item"><span>${t(locale, 'stats.failedDead')}</span><strong style="color:var(--red)">${(stats.failed || 0) + (stats.dead_letter || 0)}</strong></div>
-      </div></section>
-      <section class="panel reveal reveal-delay-1"><div class="panel-head"><h2>${t(locale, 'system.configFile')}</h2></div><div class="info-list">
-        <div class="info-row"><span class="info-key">${t(locale, 'system.path')}</span><span class="info-value m small">${esc(configPath)}</span></div>
-        <div class="info-row"><span class="info-key">${t(locale, 'system.fileExists')}</span><span class="badge ${configExists ? 'b-done' : 'b-cancelled'}">${t(locale, configExists ? 'system.yes' : 'system.noDefault')}</span></div>
-      </div></section>
-      <section class="card danger-card reveal reveal-delay-2"><h2>${icon('alert')}${t(locale, 'system.danger')}</h2><p>${t(locale, 'system.dangerDescription')}</p>
-        <button type="button" class="btn btn-danger" onclick="clearDatabase()">${icon('database')}${t(locale, 'action.clearDatabase')}</button></section>`;
-
-    return c.html(renderLayout({ locale, activeTab: 'system', body }));
+    return c.json({
+        tasks: tasks.map((task) => {
+            const run = latestRuns.get(task.id);
+            return {
+                ...task,
+                latestRun: run
+                    ? {
+                        id: run.id,
+                        status: run.status,
+                        resumable: isValidSessionId(run.sessionId),
+                        sessionId: maskSessionId(run.sessionId),
+                        model: run.model,
+                        variant: run.variant,
+                        startedAt: run.startedAt,
+                        finishedAt: run.finishedAt,
+                    }
+                    : null,
+            };
+        }),
+        total,
+        page,
+        limit: parsedLimit,
+        totalPages: Math.max(1, Math.ceil(total / parsedLimit)),
+    });
 });
 
+// Task mutations & batch APIs
 app.post('/api/tasks', async (c) => {
     try {
         const task = await TaskService.add(parseTaskPayload(await c.req.json()));
+        gatewayEvents.emitTaskChanged({
+            taskId: task.id,
+            cwd: task.cwd,
+            status: task.status,
+            reason: 'created',
+        });
+        gatewayEvents.requestWake('dashboard:task:add');
         return c.json({ success: true, task }, 201);
+    } catch (error) {
+        return c.json({
+            error: error instanceof Error ? error.message : String(error),
+        }, 400);
+    }
+});
+
+app.post('/api/tasks/batch/retry', async (c) => {
+    try {
+        const raw: unknown = await c.req.json();
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+            return c.json({ error: '请求内容必须是对象' }, 400);
+        }
+        const body = raw as Record<string, unknown>;
+        if (typeof body.batchId === 'string' && body.batchId.trim()) {
+            const retriedCount = await TaskService.retryBatch(body.batchId.trim());
+            if (retriedCount > 0) {
+                gatewayEvents.emitTaskChanged({ reason: 'batch_retried' });
+                gatewayEvents.requestWake('dashboard:task:batch_retry');
+            }
+            return c.json({ success: true, retriedCount });
+        }
+        const ids = parseIdArray(body.ids);
+        const retriedIds: number[] = [];
+        const skippedIds: number[] = [];
+        for (const id of ids) {
+            const retried = await TaskService.retry(id);
+            if (retried) retriedIds.push(id);
+            else skippedIds.push(id);
+        }
+        if (retriedIds.length > 0) {
+            gatewayEvents.emitTaskChanged({ taskIds: retriedIds, reason: 'batch_retried' });
+            gatewayEvents.requestWake('dashboard:task:batch_retry');
+        }
+        return c.json({
+            success: true,
+            retriedIds,
+            skippedIds,
+            retriedCount: retriedIds.length,
+        });
+    } catch (error) {
+        return c.json({
+            error: error instanceof Error ? error.message : String(error),
+        }, 400);
+    }
+});
+
+app.post('/api/tasks/batch/cancel', async (c) => {
+    try {
+        const raw: unknown = await c.req.json();
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+            return c.json({ error: '请求内容必须是对象' }, 400);
+        }
+        const ids = parseIdArray((raw as Record<string, unknown>).ids);
+        const result = await TaskService.cancelBatch(ids);
+        if (result.cancelledCount > 0) {
+            gatewayEvents.emitTaskChanged({ taskIds: result.cancelledIds, reason: 'batch_cancelled' });
+        }
+        return c.json({ success: true, ...result });
+    } catch (error) {
+        return c.json({
+            error: error instanceof Error ? error.message : String(error),
+        }, 400);
+    }
+});
+
+app.post('/api/tasks/batch/delete', async (c) => {
+    try {
+        const raw: unknown = await c.req.json();
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+            return c.json({ error: '请求内容必须是对象' }, 400);
+        }
+        const ids = parseIdArray((raw as Record<string, unknown>).ids);
+        const result = await TaskService.deleteBatch(ids);
+        if (result.deletedCount > 0) {
+            gatewayEvents.emitTaskChanged({ taskIds: result.deletedIds, reason: 'batch_deleted' });
+        }
+        return c.json({ success: true, ...result });
     } catch (error) {
         return c.json({
             error: error instanceof Error ? error.message : String(error),
@@ -1058,10 +782,42 @@ app.put('/api/tasks/:id', async (c) => {
     try {
         const input = parseTaskPayload(await c.req.json());
         const task = await TaskService.update(id, editableTaskPayload(input));
-        if (task) return c.json({ success: true, task });
+        if (task) {
+            gatewayEvents.emitTaskChanged({
+                taskId: task.id,
+                cwd: task.cwd,
+                status: task.status,
+                reason: 'updated',
+            });
+            return c.json({ success: true, task });
+        }
         return await TaskService.getById(id)
             ? c.json({ error: 'task status does not allow editing' }, 409)
             : c.json({ error: 'not found' }, 404);
+    } catch (error) {
+        return c.json({
+            error: error instanceof Error ? error.message : String(error),
+        }, 400);
+    }
+});
+
+app.post('/api/tasks/:id/clone', async (c) => {
+    const id = parsePositiveInteger(c.req.param('id'));
+    if (id === null) return c.json({ error: 'invalid id' }, 400);
+    try {
+        const rawText = await c.req.text();
+        const rawBody: unknown = rawText.trim() ? JSON.parse(rawText) : {};
+        const overrides = parseCloneOverrides(rawBody);
+        const task = await TaskService.clone(id, overrides);
+        if (!task) return c.json({ error: 'not found' }, 404);
+        gatewayEvents.emitTaskChanged({
+            taskId: task.id,
+            cwd: task.cwd,
+            status: task.status,
+            reason: 'cloned',
+        });
+        gatewayEvents.requestWake('dashboard:task:clone');
+        return c.json({ success: true, task }, 201);
     } catch (error) {
         return c.json({
             error: error instanceof Error ? error.message : String(error),
@@ -1074,11 +830,35 @@ app.get('/api/tasks/:id', async (c) => {
     if (id === null) return c.json({ error: 'invalid id' }, 400);
     const task = await TaskService.getById(id);
     if (!task) return c.json({ error: 'not found' }, 404);
-    const runs = await TaskRunService.listByTaskId(id);
+
+    const { tasks } = schema;
+    const [runs, upstream, downstream] = await Promise.all([
+        TaskRunService.listMeta({ taskId: id, limit: 100, includePreview: false }),
+        task.dependsOn
+            ? db.select({ id: tasks.id, name: tasks.name, status: tasks.status })
+                .from(tasks)
+                .where(eq(tasks.id, task.dependsOn))
+                .get()
+            : Promise.resolve(undefined),
+        db.select({ id: tasks.id, name: tasks.name, status: tasks.status })
+            .from(tasks)
+            .where(eq(tasks.dependsOn, id))
+            .orderBy(asc(tasks.id))
+            .limit(20),
+    ]);
+
     return c.json({
         ...task,
         _resultPresentation: task.resultLog ? presentRunLog(task.resultLog, task.status !== 'done') : null,
-        _runs: runs,
+        _runs: runs.map((run) => ({
+            ...run,
+            sessionId: maskSessionId(run.sessionId),
+            resumable: isValidSessionId(run.sessionId),
+        })),
+        _dependency: {
+            upstream: upstream ?? null,
+            downstream,
+        },
     });
 });
 
@@ -1087,7 +867,14 @@ app.get('/api/runs/:id', async (c) => {
     if (id === null) return c.json({ error: 'invalid id' }, 400);
     const run = await TaskRunService.getById(id);
     if (!run) return c.json({ error: 'not found' }, 404);
-    return c.json(run);
+    const { log: _ignored, ...meta } = run;
+    return c.json({
+        ...meta,
+        sessionId: maskSessionId(run.sessionId),
+        resumable: isValidSessionId(run.sessionId),
+        hasLog: Boolean(run.log && run.log.length > 0),
+        logLength: run.log?.length ?? 0,
+    });
 });
 
 app.get('/api/runs/:id/session-command', async (c) => {
@@ -1107,7 +894,7 @@ app.get('/api/runs/:id/session-command', async (c) => {
 });
 
 app.get('/api/gateway/status', async (c) => {
-    const savedConfig = loadConfig();
+    const savedConfig = safeReadConfigForDisplay();
     const managed = await canRestartCurrentGateway();
     return c.json({
         pid: process.pid,
@@ -1129,6 +916,7 @@ app.post('/api/templates', async (c) => {
     try {
         const input = parseTemplatePayload(await c.req.json());
         const template = await TaskTemplateService.create(input);
+        gatewayEvents.emitTemplateChanged({ templateId: template.id, reason: 'created' });
         return c.json({ success: true, template }, 201);
     } catch (error) {
         return c.json({
@@ -1143,9 +931,11 @@ app.put('/api/templates/:id', async (c) => {
     try {
         const input = parseTemplatePayload(await c.req.json());
         const template = await TaskTemplateService.update(id, input);
-        return template
-            ? c.json({ success: true, template })
-            : c.json({ error: 'not found' }, 404);
+        if (template) {
+            gatewayEvents.emitTemplateChanged({ templateId: template.id, reason: 'updated' });
+            return c.json({ success: true, template });
+        }
+        return c.json({ error: 'not found' }, 404);
     } catch (error) {
         return c.json({
             error: error instanceof Error ? error.message : String(error),
@@ -1157,7 +947,11 @@ app.post('/api/tasks/:id/retry', async (c) => {
     const id = parsePositiveInteger(c.req.param('id'));
     if (id === null) return c.json({ error: 'invalid id' }, 400);
     const task = await TaskService.retry(id);
-    if (task) return c.json({ success: true });
+    if (task) {
+        gatewayEvents.emitTaskChanged({ taskId: task.id, cwd: task.cwd, status: task.status, reason: 'retried' });
+        gatewayEvents.requestWake('dashboard:task:retry');
+        return c.json({ success: true });
+    }
     return await TaskService.getById(id)
         ? c.json({ error: 'task status does not allow retry' }, 409)
         : c.json({ error: 'not found' }, 404);
@@ -1167,7 +961,10 @@ app.post('/api/tasks/:id/cancel', async (c) => {
     const id = parsePositiveInteger(c.req.param('id'));
     if (id === null) return c.json({ error: 'invalid id' }, 400);
     const task = await TaskService.cancel(id);
-    if (task) return c.json({ success: true });
+    if (task) {
+        gatewayEvents.emitTaskChanged({ taskId: task.id, cwd: task.cwd, status: task.status, reason: 'cancelled' });
+        return c.json({ success: true });
+    }
     return await TaskService.getById(id)
         ? c.json({ error: 'task status does not allow cancellation' }, 409)
         : c.json({ error: 'not found' }, 404);
@@ -1178,7 +975,11 @@ app.delete('/api/tasks/:id', async (c) => {
     if (id === null) return c.json({ error: 'invalid id' }, 400);
     try {
         const deleted = await TaskService.delete(id);
-        return deleted ? c.json({ success: true }) : c.json({ error: 'not found' }, 404);
+        if (deleted) {
+            gatewayEvents.emitTaskChanged({ taskId: id, reason: 'deleted' });
+            return c.json({ success: true });
+        }
+        return c.json({ error: 'not found' }, 404);
     } catch (error) {
         if (error instanceof TaskDeletionConflictError) {
             return c.json({ error: error.message }, 409);
@@ -1191,33 +992,60 @@ app.post('/api/templates/:id/enable', async (c) => {
     const id = parsePositiveInteger(c.req.param('id'));
     if (id === null) return c.json({ error: 'invalid id' }, 400);
     const result = await TaskTemplateService.enable(id);
-    return result ? c.json({ success: true }) : c.json({ error: 'not found' }, 404);
+    if (result) {
+        gatewayEvents.emitTemplateChanged({ templateId: id, reason: 'enabled' });
+        return c.json({ success: true });
+    }
+    return c.json({ error: 'not found' }, 404);
 });
 
 app.post('/api/templates/:id/disable', async (c) => {
     const id = parsePositiveInteger(c.req.param('id'));
     if (id === null) return c.json({ error: 'invalid id' }, 400);
     const result = await TaskTemplateService.disable(id);
-    return result ? c.json({ success: true }) : c.json({ error: 'not found' }, 404);
+    if (result) {
+        gatewayEvents.emitTemplateChanged({ templateId: id, reason: 'disabled' });
+        return c.json({ success: true });
+    }
+    return c.json({ error: 'not found' }, 404);
 });
 
 app.delete('/api/templates/:id', async (c) => {
     const id = parsePositiveInteger(c.req.param('id'));
     if (id === null) return c.json({ error: 'invalid id' }, 400);
     const deleted = await TaskTemplateService.delete(id);
-    return deleted ? c.json({ success: true }) : c.json({ error: 'not found' }, 404);
+    if (deleted) {
+        gatewayEvents.emitTemplateChanged({ templateId: id, reason: 'deleted' });
+        return c.json({ success: true });
+    }
+    return c.json({ error: 'not found' }, 404);
 });
 
 app.post('/api/templates/:id/trigger', async (c) => {
     const id = parsePositiveInteger(c.req.param('id'));
     if (id === null) return c.json({ error: 'invalid id' }, 400);
     const task = await triggerTaskFromTemplate(id);
-    return task
-        ? c.json({ success: true, taskId: task.id })
-        : c.json({ error: 'not found' }, 404);
+    if (task) {
+        gatewayEvents.emitTaskChanged({ taskId: task.id, cwd: task.cwd, status: task.status, reason: 'triggered' });
+        gatewayEvents.emitTemplateChanged({ templateId: id, reason: 'triggered' });
+        gatewayEvents.requestWake('dashboard:template:trigger');
+        return c.json({ success: true, taskId: task.id });
+    }
+    return c.json({ error: 'not found' }, 404);
 });
 
+// Fixed PUT /api/config: uses loadConfig() for v1->v2 migration & fail-closed on corrupt disk JSON
 app.put('/api/config', async (c) => {
+    let current: GatewayConfig;
+    try {
+        current = loadConfig();
+    } catch (error) {
+        return c.json({
+            success: false,
+            error: error instanceof Error ? error.message : String(error),
+        }, 400);
+    }
+
     try {
         const rawBody: unknown = await c.req.json();
         if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
@@ -1232,20 +1060,17 @@ app.put('/api/config', async (c) => {
             }
             return value as Record<string, unknown>;
         };
-        const current = readCurrentConfig();
-        const currentWorker = (current.worker ?? {}) as Record<string, unknown>;
-        const currentScheduler = (current.scheduler ?? {}) as Record<string, unknown>;
-        const currentWatchdog = (current.watchdog ?? {}) as Record<string, unknown>;
         const bodyWorker = section('worker');
         const bodyScheduler = section('scheduler');
         const bodyWatchdog = section('watchdog');
+        const bodyDashboard = section('dashboard');
+
         const merged = {
-            ...current,
-            ...body,
-            configVersion: 2,
-            worker: { ...currentWorker, ...bodyWorker },
-            scheduler: { ...currentScheduler, ...bodyScheduler },
-            watchdog: { ...currentWatchdog, ...bodyWatchdog },
+            configVersion: 2 as const,
+            worker: { ...current.worker, ...bodyWorker },
+            scheduler: { ...current.scheduler, ...bodyScheduler },
+            watchdog: { ...current.watchdog, ...bodyWatchdog },
+            dashboard: { ...current.dashboard, ...bodyDashboard },
         };
         const savedConfig = validateConfig(merged);
         writeConfig(savedConfig);
@@ -1294,6 +1119,8 @@ app.post('/api/database/clear', async (c) => {
     }
     try {
         const result = DatabaseMaintenanceService.clear({ allowCurrentGateway: true });
+        gatewayEvents.emitTaskChanged({ reason: 'database_cleared' });
+        gatewayEvents.emitTemplateChanged({ reason: 'database_cleared' });
         return c.json({ success: true, ...result });
     } catch (error) {
         const status = error instanceof DatabaseMaintenanceConflictError ? 409 : 500;
@@ -1304,10 +1131,324 @@ app.post('/api/database/clear', async (c) => {
     }
 });
 
+// SSR: Task workbench (/)
+app.get('/', async (c) => {
+    const locale = resolveLocale(c);
+    const page = parsePositiveInteger(c.req.query('page') || '1');
+    if (page === null) return c.text('invalid page', 400);
+    const statusFilter = c.req.query('status') || '';
+    const parsedStatus = statusFilter ? parseTaskStatus(statusFilter) : null;
+    if (statusFilter && !parsedStatus) return c.text('invalid status', 400);
+
+    const templateIdParam = c.req.query('templateId');
+    const templateIdFilter = templateIdParam ? parsePositiveInteger(templateIdParam) : null;
+    if (templateIdParam && templateIdFilter === null) return c.text('invalid templateId', 400);
+
+    const requestedCwd = c.req.query('cwd') || '';
+    const legacyProjectFilter = requestedCwd === LEGACY_PROJECT_FILTER;
+    const cwdFilter = legacyProjectFilter ? '' : requestedCwd;
+    const projectFilter = legacyProjectFilter ? LEGACY_PROJECT_FILTER : cwdFilter;
+    const search = c.req.query('search')?.trim() || '';
+    const agentFilter = c.req.query('agent')?.trim() || '';
+    const batchFilter = c.req.query('batchId')?.trim() || '';
+
+    const limit = 50;
+    const offset = (page - 1) * limit;
+    const listOptions: TaskListOptions = {
+        limit,
+        offset,
+        ...(parsedStatus === 'running'
+            ? { activeExecution: true }
+            : parsedStatus ? { status: parsedStatus } : {}),
+        ...(legacyProjectFilter ? { legacyCwd: true } : cwdFilter ? { cwd: cwdFilter } : {}),
+        ...(search ? { search } : {}),
+        ...(agentFilter ? { agent: agentFilter } : {}),
+        ...(batchFilter ? { batchId: batchFilter } : {}),
+        ...(templateIdFilter ? { templateId: templateIdFilter } : {}),
+    };
+
+    const hasExtraFilters = Boolean(search || agentFilter || batchFilter || templateIdFilter);
+
+    const [tasks, sidebar, extraFilteredTotal] = await Promise.all([
+        TaskService.listCompact(listOptions),
+        loadSidebarContext(projectFilter),
+        hasExtraFilters ? countFilteredTasks(listOptions) : Promise.resolve<number | null>(null),
+    ]);
+
+    const scoped = sidebar.overview.scoped;
+    const filteredTotal = extraFilteredTotal !== null
+        ? extraFilteredTotal
+        : parsedStatus === 'running'
+            ? scoped.activeExecution
+            : parsedStatus
+                ? Number(scoped[parsedStatus] ?? 0)
+                : scoped.total;
+
+    const totalPages = Math.max(1, Math.ceil(filteredTotal / limit));
+    if (page > totalPages) {
+        const params = new URLSearchParams({ page: String(totalPages) });
+        if (statusFilter) params.set('status', statusFilter);
+        if (projectFilter) params.set('cwd', projectFilter);
+        if (search) params.set('search', search);
+        if (agentFilter) params.set('agent', agentFilter);
+        if (batchFilter) params.set('batchId', batchFilter);
+        if (templateIdFilter) params.set('templateId', String(templateIdFilter));
+        return c.redirect(`/?${params.toString()}`);
+    }
+
+    const depIds = [...new Set(
+        tasks
+            .map((task) => task.dependsOn)
+            .filter((dep): dep is number => typeof dep === 'number' && dep > 0),
+    )];
+    const { tasks: tasksTable, taskRuns } = schema;
+
+    const [latestRuns, depRows, activeBatchRows, filterFacetRows] = await Promise.all([
+        TaskRunService.getLatestMetaByTaskIds(tasks.map((task) => task.id)),
+        depIds.length > 0
+            ? db.select({ id: tasksTable.id, status: tasksTable.status })
+                .from(tasksTable)
+                .where(inArray(tasksTable.id, depIds))
+            : Promise.resolve([]),
+        db.select({ batchId: tasksTable.batchId })
+            .from(tasksTable)
+            .where(sql`(
+                ${tasksTable.status} = 'running'
+                OR EXISTS (
+                    SELECT 1 FROM ${taskRuns}
+                    WHERE ${taskRuns.taskId} = ${tasksTable.id}
+                      AND ${taskRuns.status} = 'running'
+                )
+            ) AND ${tasksTable.batchId} IS NOT NULL`)
+            .limit(100),
+        db.select({ agent: tasksTable.agent, batchId: tasksTable.batchId })
+            .from(tasksTable)
+            .limit(200),
+    ]);
+
+    const dependencyStatuses = new Map<number, string | null>(
+        depRows.map((row) => [row.id, row.status]),
+    );
+    const activeBatchIds = new Set<string>();
+    for (const row of activeBatchRows) {
+        const b = row.batchId?.trim();
+        if (b) activeBatchIds.add(b);
+    }
+
+    const agentSet = new Set<string>();
+    const batchSet = new Set<string>();
+    for (const row of filterFacetRows) {
+        if (row.agent?.trim()) agentSet.add(row.agent.trim());
+        if (row.batchId?.trim()) batchSet.add(row.batchId.trim());
+    }
+    if (agentFilter) agentSet.add(agentFilter);
+    if (batchFilter) batchSet.add(batchFilter);
+
+    const view = renderTasksView({
+        locale,
+        tasks,
+        latestRuns,
+        activeBatchIds,
+        dependencyStatuses,
+        overview: sidebar.overview,
+        statusFilter,
+        projectFilter,
+        cwdFilter,
+        legacyProjectFilter,
+        search,
+        agentFilter,
+        batchFilter,
+        templateIdFilter,
+        availableAgents: [...agentSet].sort(),
+        availableBatches: [...batchSet].sort(),
+        page,
+        totalPages,
+        filteredTotal,
+    });
+
+    return c.html(renderLayout({
+        locale,
+        activeTab: 'tasks',
+        title: view.title,
+        topbar: view.topbar,
+        body: view.body,
+        sidebar,
+    }));
+});
+
+// SSR: Scheduled templates (/templates)
+app.get('/templates', async (c) => {
+    const locale = resolveLocale(c);
+    const page = parsePositiveInteger(c.req.query('page') || '1');
+    if (page === null) return c.text('invalid page', 400);
+    const cwdFilter = c.req.query('cwd') || '';
+    const limit = 50;
+    const offset = (page - 1) * limit;
+
+    const [templates, templateStats, sidebar] = await Promise.all([
+        TaskTemplateService.list(limit, offset),
+        TaskTemplateService.stats(),
+        loadSidebarContext(cwdFilter),
+    ]);
+    const totalPages = Math.max(1, Math.ceil(templateStats.total / limit));
+    if (page > totalPages) return c.redirect(`/templates?page=${totalPages}`);
+
+    const view = renderTemplatesView({
+        locale,
+        templates,
+        templateStats,
+        overview: sidebar.overview,
+        cwdFilter: cwdFilter === LEGACY_PROJECT_FILTER ? '' : cwdFilter,
+        page,
+        totalPages,
+    });
+
+    return c.html(renderLayout({
+        locale,
+        activeTab: 'templates',
+        topbar: view.topbar,
+        body: view.body,
+        sidebar,
+    }));
+});
+
+// SSR: Execution runs (/runs) - zero inline logs!
+app.get('/runs', async (c) => {
+    const locale = resolveLocale(c);
+    const page = parsePositiveInteger(c.req.query('page') || '1');
+    if (page === null) return c.text('invalid page', 400);
+    const statusParam = c.req.query('status') || '';
+    const parsedStatus = statusParam ? parseRunStatus(statusParam) : null;
+    if (statusParam && !parsedStatus) return c.text('invalid status', 400);
+    const requestedCwd = c.req.query('cwd') || '';
+    const cwdFilter = requestedCwd === LEGACY_PROJECT_FILTER ? '' : requestedCwd;
+
+    const limit = 50;
+    const offset = (page - 1) * limit;
+    const { taskRuns, tasks } = schema;
+
+    const countConditions: SQL[] = [];
+    if (parsedStatus) countConditions.push(eq(taskRuns.status, parsedStatus));
+    if (cwdFilter) countConditions.push(eq(tasks.cwd, cwdFilter));
+
+    const countQuery = cwdFilter
+        ? db.select({ count: sql<number>`count(*)` }).from(taskRuns).innerJoin(tasks, eq(taskRuns.taskId, tasks.id)).$dynamic()
+        : db.select({ count: sql<number>`count(*)` }).from(taskRuns).$dynamic();
+
+    const [runMetas, totalRow, sidebar] = await Promise.all([
+        TaskRunService.listMeta({
+            limit,
+            offset,
+            includePreview: false,
+            ...(parsedStatus ? { status: parsedStatus } : {}),
+            ...(cwdFilter ? { cwd: cwdFilter } : {}),
+        }),
+        countConditions.length > 0 ? countQuery.where(and(...countConditions)).get() : countQuery.get(),
+        loadSidebarContext(cwdFilter),
+    ]);
+
+    const total = Number(totalRow?.count ?? 0);
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    if (page > totalPages) {
+        const params = new URLSearchParams({ page: String(totalPages) });
+        if (statusParam) params.set('status', statusParam);
+        if (cwdFilter) params.set('cwd', cwdFilter);
+        return c.redirect(`/runs?${params.toString()}`);
+    }
+
+    const taskIds = [...new Set(runMetas.map((r) => r.taskId))];
+    const taskInfoRows = taskIds.length > 0
+        ? await db.select({ id: tasks.id, name: tasks.name, agent: tasks.agent, cwd: tasks.cwd })
+            .from(tasks)
+            .where(inArray(tasks.id, taskIds))
+        : [];
+    const taskInfoMap = new Map(taskInfoRows.map((row) => [row.id, row]));
+
+    const runs: RunListRow[] = runMetas.map((meta) => {
+        const info = taskInfoMap.get(meta.taskId);
+        return {
+            ...meta,
+            taskName: info?.name ?? `#${meta.taskId}`,
+            taskAgent: info?.agent ?? '—',
+            taskCwd: info?.cwd ?? null,
+        };
+    });
+
+    const view = renderRunsView({
+        locale,
+        runs,
+        cwdFilter,
+        statusFilter: statusParam,
+        page,
+        totalPages,
+        total,
+    });
+
+    return c.html(renderLayout({
+        locale,
+        activeTab: 'runs',
+        topbar: view.topbar,
+        body: view.body,
+        sidebar,
+    }));
+});
+
+// SSR: System & Health (/system)
+app.get('/system', async (c) => {
+    const locale = resolveLocale(c);
+    const config = safeReadConfigForDisplay();
+    const activeConfig = runtimeConfig ?? config;
+    const restartRequired = runtimeConfig !== null && !configsEqual(config, runtimeConfig);
+    const managedRestart = await canRestartCurrentGateway();
+    const configState = resolveDashboardConfigState(
+        runtimeConfig !== null,
+        restartRequired,
+        managedRestart,
+    );
+    const configStateKey = ({
+        foreground: 'system.configForeground',
+        applied: 'system.configApplied',
+        pending: 'system.configPending',
+        manual: 'system.configRestartManually',
+    } as const)[configState];
+    const configStateText = t(locale, configStateKey);
+    const configPath = getConfigPath();
+    const configExists = existsSync(configPath);
+
+    const [runningRuns, templateStats, sidebar] = await Promise.all([
+        TaskRunService.getAllRunningRuns(),
+        TaskTemplateService.stats(),
+        loadSidebarContext(''),
+    ]);
+
+    const view = renderSystemView({
+        locale,
+        config,
+        runtimeConfig,
+        activeConfig,
+        configStateText,
+        managedRestart,
+        configPath,
+        configExists,
+        health: sidebar.health,
+        runningRuns,
+        templateStats,
+    });
+
+    return c.html(renderLayout({
+        locale,
+        activeTab: 'system',
+        topbar: view.topbar,
+        body: view.body,
+        sidebar,
+    }));
+});
+
 export const dashboardApp = app;
 
 export default {
     hostname: '127.0.0.1',
     port: 4680,
+    idleTimeout: 60,
     fetch: app.fetch,
 };

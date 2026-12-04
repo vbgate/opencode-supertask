@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { eq } from 'drizzle-orm';
@@ -21,6 +21,7 @@ import {
     resetGatewayHealth,
 } from '../src/gateway/health';
 import { clearDashboardGatewayDiagnosticCache } from '../src/web/gateway-diagnostic';
+import { gatewayEvents } from '../src/gateway/events';
 
 describe('Dashboard 安全边界', () => {
     let testDb: ReturnType<typeof setupTestDb>;
@@ -53,7 +54,7 @@ describe('Dashboard 安全边界', () => {
         })).text();
         expect(englishCookie).toContain('<html lang="en">');
         expect(englishCookie).toContain('Task queue');
-        expect(englishCookie).toContain('<span>System</span>');
+        expect(englishCookie).toContain('<span class="nav-label">System</span>');
 
         const englishHeader = await (await dashboardApp.request('http://localhost/templates', {
             headers: { 'Accept-Language': 'en-US,en;q=0.9' },
@@ -159,24 +160,25 @@ describe('Dashboard 安全边界', () => {
         await TaskService.start(otherProject.id);
 
         const html = await (await dashboardApp.request('http://localhost/')).text();
-        expect(html).toContain('项目分组');
+        const js = await (await dashboardApp.request('http://localhost/assets/app.js')).text();
+        expect(html).toContain('id="sidebar-projects"');
         expect(html).toContain('id="task-dialog"');
         expect(html).toContain('id="task-project-status"');
         expect(html).toContain('id="task-cwd-picker"');
+        expect(html).toContain('id="task-depends-on"');
         expect(html).toContain('id="task-agent" required><option');
         expect(html).toContain('id="task-model-provider"');
         expect(html).toContain('id="task-model" required');
         expect(html).toContain('id="task-variant" onchange="handleVariantChange(\'task\')" disabled');
-        expect(html).toContain('跟随 Agent / OpenCode 默认模型');
-        expect(html).toContain('跟随 Agent / 模型默认设置');
-        expect(html).toContain("fetch('/api/opencode/catalog?cwd='");
+        expect(html).toContain('默认模型');
         expect(html).toContain('id="task-timeout-preset"');
-        expect(html).toContain('使用 Gateway 默认超时');
+        expect(html).toContain('默认超时');
         expect(html).not.toContain('id="task-timeout" autocomplete="off"');
-        expect(html).toContain('function updateTaskProjectStatus()');
         expect(html).toContain(`openTaskEditor(${createdBody.task.id})`);
-        expect(html).toContain('taskField(\'cwd\').readOnly=true');
-        expect(html).toContain('运行 1 · 排队 0 · 异常 0');
+        expect(js).toContain("fetch('/api/opencode/catalog?cwd='");
+        expect(js).toContain('function updateTaskProjectStatus()');
+        expect(js).toContain("taskField('cwd').readOnly = true");
+        expect(js).toContain('catalogCache[cwd]');
         expect(html).toContain(encodeURIComponent(process.cwd()));
         const projectDataMatch = html.match(/<script type="application\/json" id="task-project-data">([^<]+)<\/script>/);
         expect(projectDataMatch).not.toBeNull();
@@ -188,8 +190,7 @@ describe('Dashboard 安全边界', () => {
         }>;
         expect(projectData[process.cwd()]).toMatchObject({ pending: 1, running: 0, failed: 0 });
         expect(projectData['/tmp']).toMatchObject({ pending: 0, running: 1, failed: 0 });
-        expect(html).toContain('相同非空批次 ID 的任务严格串行');
-        expect(html).toContain("encodeURIComponent(data.task.cwd||'')");
+        expect(js).toContain("encodeURIComponent(data.task.cwd || '')");
 
         const invalidDirectory = await dashboardApp.request('http://localhost/api/tasks', {
             method: 'POST',
@@ -243,7 +244,7 @@ describe('Dashboard 安全边界', () => {
         expect(Object.keys(projectData)).toHaveLength(101);
         expect(projectData['/tmp/supertask-project-0']).toBeDefined();
         expect(html).toContain('未分组');
-        expect(html).toContain('旧版本中没有项目目录的任务');
+        expect(html).toContain('__supertask_legacy__');
 
         const legacyHtml = await (await dashboardApp.request(
             'http://localhost/?cwd=__supertask_legacy__',
@@ -268,21 +269,22 @@ describe('Dashboard 安全边界', () => {
         const url = `http://localhost/?status=running&cwd=${encodeURIComponent(process.cwd())}`;
         const activeHtml = await (await dashboardApp.request(url)).text();
         expect(activeHtml).toContain('正在停止的网页任务');
-        expect(activeHtml).toContain('执行进程仍在退出，暂时占用并发');
-        expect(activeHtml).toContain('<div class="stat-value">1</div><div class="stat-label">运行中</div>');
-        expect(activeHtml).toContain('第 1 页，共 1 页 · 1 条');
+        expect(activeHtml).toContain('进程退出中');
+        expect(activeHtml).toContain('<span>运行中</span><span class="kpi-count">1</span>');
+        expect(activeHtml).toContain('1 / 1 · 共 1 条');
 
         await TaskRunService.fail(run.id, '进程树已退出');
         const stoppedHtml = await (await dashboardApp.request(url)).text();
         expect(stoppedHtml).not.toContain('正在停止的网页任务');
-        expect(stoppedHtml).toContain('<div class="stat-value">0</div><div class="stat-label">运行中</div>');
-        expect(stoppedHtml).toContain('第 1 页，共 1 页 · 0 条');
+        expect(stoppedHtml).toContain('<span>运行中</span><span class="kpi-count">0</span>');
+        expect(stoppedHtml).toContain('1 / 1 · 共 0 条');
     });
 
     test('定时任务页面可创建和编辑完整执行配置', async () => {
         const html = await (await dashboardApp.request('http://localhost/templates')).text();
+        const js = await (await dashboardApp.request('http://localhost/assets/app.js')).text();
         expect(html).toContain('定时任务');
-        expect(html).toContain('新建定时任务');
+        expect(html).toContain('新建定时');
         expect(html).toContain('id="template-dialog"');
         expect(html).toContain('id="template-model"');
         expect(html).toContain('id="template-variant" onchange="handleVariantChange(\'template\')" disabled');
@@ -292,12 +294,13 @@ describe('Dashboard 安全边界', () => {
         expect(html).toContain("openDirectoryPicker('template-cwd')");
         expect(html).toContain('id="template-prompt"');
         expect(html).toContain('type="datetime-local" step="0.001"');
-        expect(html).toContain("toISOString().slice(0,23)");
-        expect(html).toContain('resolveEditedRunAt(input.dataset.originalEpoch?Number(input.dataset.originalEpoch):null');
-        expect(html).toContain("status.pid!==data.previousPid&&status.managed&&status.ready&&!status.restartRequired");
-        expect(html).toContain('if(restartAfterSave&&!await confirmGatewayRestart(runningCount))return');
-        expect(html).toContain("location.assign(id?location.href:'/templates')");
+        expect(js).toContain('toISOString().slice(0, 23)');
+        expect(js).toContain('resolveEditedRunAt(');
+        expect(js).toContain('status.pid !== data.previousPid && status.managed && status.ready && !status.restartRequired');
+        expect(js).toContain('if (restartAfterSave && !await confirmGatewayRestart(runningCount || 0)) return');
         expect(html).not.toContain('supertask template add');
+        expect(html).not.toContain('opencode models --verbose');
+        expect(html).not.toContain('opencode agent list');
 
         const input = {
             name: '网页定时任务',
@@ -553,15 +556,15 @@ describe('Dashboard 安全边界', () => {
             _resultPresentation: { text: string };
         };
         const html = await (await dashboardApp.request('http://localhost/')).text();
-        const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+        const js = await (await dashboardApp.request('http://localhost/assets/app.js')).text();
         expect(detail._resultPresentation.text).toBe('人类可读结果');
-        expect(() => new Function(scripts.at(-1)?.[1] ?? '')).not.toThrow();
-        expect(html).toContain('id="detail-content" class="detail-view"');
-        expect(html).toContain('class="detail-raw"');
-        expect(html).toContain('id="detail-raw" class="json-view"');
-        expect(html).toContain("detailFields(type,data)");
+        expect(() => new Function(js)).not.toThrow();
+        expect(html).toContain('id="inspector-drawer"');
+        expect(html).toContain('id="inspector-body"');
+        expect(js).toContain('detail-raw');
+        expect(js).toContain('buildLogPresentationDom');
         expect(html).not.toContain('<pre id="detail-content"');
-        expect(html).toContain('重点信息已整理；原始数据仅用于排障。');
+        expect(html).not.toContain('重点信息已整理；原始数据仅用于排障。');
     });
 
     test('执行日志提取模型文本、失败原因和实际命令，同时保留原始日志', () => {
@@ -604,6 +607,7 @@ describe('Dashboard 安全边界', () => {
         expect(presented.errors).toEqual([
             'aborted: Session interrupted: shutdown',
             'ProviderAuthError: API key missing',
+            'read: The user declined this tool call',
         ]);
         expect(presented.command?.command).toContain('/real/opencode');
         expect(presented.command?.command).not.toContain('/forged/opencode');
@@ -658,7 +662,6 @@ describe('Dashboard 安全边界', () => {
         const runsHtml = await (await dashboardApp.request('http://localhost/runs')).text();
         expect(html).toContain('等待重试');
         expect(html).toContain('已停止');
-        expect(html).toContain('系统不会再自动运行');
         expect(html).not.toContain('>死信<');
         expect(runsHtml).toContain('<span class="badge b-failed">失败</span>');
     });
@@ -830,7 +833,12 @@ describe('Dashboard 安全边界', () => {
         expect(runsHtml).not.toContain('<script>alert("日志")</script>');
         expect(runsHtml).not.toContain('<svg onload=alert(3)>');
         expect(runsHtml).toContain('&lt;svg onload=alert(3)&gt;');
-        expect(runsHtml).toContain('&lt;script&gt;alert(&quot;日志&quot;)&lt;/script&gt; &amp;');
+        // /runs 首屏不内联大日志，按需通过 /api/runs/:id/log 拉取
+        const logRes = await dashboardApp.request(`http://localhost/api/runs/${run.id}/log`);
+        expect(logRes.status).toBe(200);
+        const logBody = await logRes.json() as { raw: string; presentation: { errors: string[] } };
+        expect(logBody.raw).toContain('<script>alert("日志")</script> &');
+        expect(logBody.presentation.errors).toContain('<script>alert("日志")</script> &');
         expect(templatesHtml).not.toContain('<svg onload=alert(2)>');
         expect(templatesHtml).toContain('&lt;svg onload=alert(2)&gt;');
         expect(templatesHtml).not.toContain('<img src=x onerror=alert(4)>');
@@ -1025,5 +1033,230 @@ describe('Dashboard 安全边界', () => {
         markGatewaySuccess('watchdogCleanup');
         const recovered = await dashboardApp.request('http://localhost/health');
         expect(recovered.status).toBe(200);
+    });
+
+    test('PUT /api/config 正确迁移 v1 配置、深度合并并拒绝覆盖盘上损坏 JSON', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'supertask-cfg-'));
+        const cfgPath = join(dir, 'supertask.json');
+        const previous = process.env.SUPERTASK_CONFIG_PATH;
+        process.env.SUPERTASK_CONFIG_PATH = cfgPath;
+        try {
+            // 合法 v1 配置：watchdog.cleanupIntervalMs=30000 应迁移为 checkIntervalMs=30000, cleanupIntervalMs=86400000
+            writeFileSync(cfgPath, JSON.stringify({
+                watchdog: { cleanupIntervalMs: 30_000 },
+                dashboard: { enabled: true, port: 4799 },
+            }));
+            const migratedRes = await dashboardApp.request('http://localhost/api/config', {
+                method: 'PUT',
+                headers: { Origin: 'http://localhost', 'Content-Type': 'application/json' },
+                body: JSON.stringify({ worker: { maxConcurrency: 4 } }),
+            });
+            expect(migratedRes.status).toBe(200);
+            const saved = JSON.parse(readFileSync(cfgPath, 'utf-8')) as {
+                configVersion: number;
+                worker: { maxConcurrency: number };
+                watchdog: { checkIntervalMs: number; cleanupIntervalMs: number };
+                dashboard: { port: number };
+            };
+            expect(saved.configVersion).toBe(2);
+            expect(saved.worker.maxConcurrency).toBe(4);
+            expect(saved.watchdog.checkIntervalMs).toBe(30_000);
+            expect(saved.watchdog.cleanupIntervalMs).toBe(86_400_000);
+            expect(saved.dashboard.port).toBe(4799);
+
+            // 损坏的 JSON 必须 fail-closed 返回 400 且原文件内容保持不变
+            const corrupt = '{ invalid json !!!';
+            writeFileSync(cfgPath, corrupt);
+            const corruptRes = await dashboardApp.request('http://localhost/api/config', {
+                method: 'PUT',
+                headers: { Origin: 'http://localhost', 'Content-Type': 'application/json' },
+                body: JSON.stringify({ worker: { maxConcurrency: 2 } }),
+            });
+            expect(corruptRes.status).toBe(400);
+            expect(readFileSync(cfgPath, 'utf-8')).toBe(corrupt);
+        } finally {
+            if (previous === undefined) delete process.env.SUPERTASK_CONFIG_PATH;
+            else process.env.SUPERTASK_CONFIG_PATH = previous;
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    test('静态资源路由提供 ETag 与 304 协商缓存', async () => {
+        const cssRes = await dashboardApp.request('http://localhost/assets/app.css');
+        expect(cssRes.status).toBe(200);
+        const etag = cssRes.headers.get('ETag');
+        expect(etag).toBeTruthy();
+
+        const notModified = await dashboardApp.request('http://localhost/assets/app.css', {
+            headers: { 'If-None-Match': etag! },
+        });
+        expect(notModified.status).toBe(304);
+
+        const jsRes = await dashboardApp.request('http://localhost/assets/app.js');
+        expect(jsRes.status).toBe(200);
+        expect(jsRes.headers.get('Content-Type')).toContain('application/javascript');
+    });
+
+    test('POST /api/internal/wake 支持无 Origin 本机唤醒并拒绝跨站请求', async () => {
+        const reasons: string[] = [];
+        const unregister = gatewayEvents.registerWakeHandler((reason) => {
+            reasons.push(reason ?? '');
+        });
+        try {
+            const wakeRes = await dashboardApp.request('http://localhost/api/internal/wake', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ reason: 'cli-add' }),
+            });
+            expect(wakeRes.status).toBe(204);
+            expect(reasons).toEqual(['cli-add']);
+
+            const crossSite = await dashboardApp.request('http://localhost/api/internal/wake', {
+                method: 'POST',
+                headers: { Origin: 'https://evil.example' },
+            });
+            expect(crossSite.status).toBe(403);
+        } finally {
+            unregister();
+        }
+    });
+
+    test('SSE /api/events 与 /api/runs/:id/stream 实时推送并正确闭合', async () => {
+        const task = await TaskService.add({ name: 'SSE 任务', agent: 'build', prompt: 'run', cwd: process.cwd() });
+        await TaskService.start(task.id);
+        const run = await TaskRunService.create({ taskId: task.id, status: 'running' });
+
+        // 1. 全局事件流
+        const controller = new AbortController();
+        const eventsRes = await dashboardApp.request('http://localhost/api/events', {
+            signal: controller.signal,
+        });
+        expect(eventsRes.status).toBe(200);
+        expect(eventsRes.headers.get('Content-Type')).toContain('text/event-stream');
+        const reader = eventsRes.body!.getReader();
+        const decoder = new TextDecoder();
+        const firstChunk = decoder.decode((await reader.read()).value);
+        expect(firstChunk).toContain('event: connected');
+        gatewayEvents.emitTaskChanged({ taskId: task.id, reason: 'test-sse' });
+        const secondChunk = decoder.decode((await reader.read()).value);
+        expect(secondChunk).toContain('event: task:changed');
+        expect(secondChunk).toContain('test-sse');
+        controller.abort();
+        await reader.cancel();
+
+        // 2. 活跃 run 实时流：先缓冲一行，再订阅，再推增量，最后结束自动闭合
+        gatewayEvents.emitRunStarted({ runId: run.id, taskId: task.id });
+        gatewayEvents.emitRunLog(run.id, task.id, 'stdout', '{"type":"text","part":{"type":"text","text":"line-1"}}');
+
+        const runStreamRes = await dashboardApp.request(`http://localhost/api/runs/${run.id}/stream`);
+        expect(runStreamRes.status).toBe(200);
+        const runReader = runStreamRes.body!.getReader();
+
+        const chunk1 = decoder.decode((await runReader.read()).value);
+        expect(chunk1).toContain('event: log');
+        expect(chunk1).toContain('line-1');
+
+        gatewayEvents.emitRunLog(run.id, task.id, 'stdout', '{"type":"text","part":{"type":"text","text":"line-2"}}');
+        const chunk2 = decoder.decode((await runReader.read()).value);
+        expect(chunk2).toContain('line-2');
+
+        await TaskRunService.done(run.id, '{"type":"text","part":{"type":"text","text":"done-text"}}');
+        gatewayEvents.emitRunFinished({ runId: run.id, taskId: task.id, status: 'done' });
+        let finalText = '';
+        while (true) {
+            const next = await runReader.read();
+            if (next.done) break;
+            finalText += decoder.decode(next.value);
+        }
+        expect(finalText).toContain('event: done');
+        expect(finalText).toContain('done-text');
+
+        // 3. 已完成 run 再次连接立即可闭合
+        const finishedRes = await dashboardApp.request(`http://localhost/api/runs/${run.id}/stream`);
+        expect(finishedRes.status).toBe(200);
+        const finishedBody = await finishedRes.text();
+        expect(finishedBody).toContain('event: snapshot');
+        expect(finishedBody).toContain('event: done');
+    });
+
+    test('闭环 REST 接口支持克隆、批量重试/取消/删除、依赖创建、服务端搜索与概览', async () => {
+        const parent = await TaskService.add({
+            name: '前置任务 Alpha',
+            agent: 'build',
+            prompt: 'build alpha',
+            cwd: process.cwd(),
+            batchId: 'release-1',
+        });
+        const childRes = await dashboardApp.request('http://localhost/api/tasks', {
+            method: 'POST',
+            headers: { Origin: 'http://localhost', 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                name: '下游任务 Beta',
+                cwd: process.cwd(),
+                agent: 'plan',
+                prompt: 'verify beta',
+                dependsOn: parent.id,
+                batchId: 'release-1',
+            }),
+        });
+        expect(childRes.status).toBe(201);
+        const child = (await childRes.json() as { task: { id: number; dependsOn: number } }).task;
+        expect(child.dependsOn).toBe(parent.id);
+
+        // GET /api/tasks/:id 返回依赖拓扑
+        const childDetail = await (await dashboardApp.request(`http://localhost/api/tasks/${child.id}`)).json() as {
+            _dependency: { upstream: { id: number } | null; downstream: Array<{ id: number }> };
+        };
+        expect(childDetail._dependency.upstream?.id).toBe(parent.id);
+
+        // 服务端搜索与 agent 筛选
+        const searchRes = await (await dashboardApp.request(
+            'http://localhost/api/tasks?search=Beta&agent=plan',
+        )).json() as { tasks: Array<{ id: number }>; total: number };
+        expect(searchRes.total).toBe(1);
+        expect(searchRes.tasks[0]?.id).toBe(child.id);
+
+        // 克隆任务
+        const cloneRes = await dashboardApp.request(`http://localhost/api/tasks/${parent.id}/clone`, {
+            method: 'POST',
+            headers: { Origin: 'http://localhost', 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: '前置任务 Alpha (克隆)' }),
+        });
+        expect(cloneRes.status).toBe(201);
+        const cloned = (await cloneRes.json() as { task: { id: number; name: string } }).task;
+        expect(cloned.name).toBe('前置任务 Alpha (克隆)');
+
+        // 批量取消 + 批量重试 + 批量删除
+        await TaskService.start(cloned.id);
+        await TaskService.fail(cloned.id, 'err');
+        const batchRetryRes = await dashboardApp.request('http://localhost/api/tasks/batch/retry', {
+            method: 'POST',
+            headers: { Origin: 'http://localhost', 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ids: [cloned.id] }),
+        });
+        expect(batchRetryRes.status).toBe(200);
+        expect((await batchRetryRes.json() as { retriedCount: number }).retriedCount).toBe(1);
+
+        const batchCancelRes = await dashboardApp.request('http://localhost/api/tasks/batch/cancel', {
+            method: 'POST',
+            headers: { Origin: 'http://localhost', 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ids: [cloned.id] }),
+        });
+        expect(batchCancelRes.status).toBe(200);
+        expect((await batchCancelRes.json() as { cancelledCount: number }).cancelledCount).toBe(1);
+
+        const batchDeleteRes = await dashboardApp.request('http://localhost/api/tasks/batch/delete', {
+            method: 'POST',
+            headers: { Origin: 'http://localhost', 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ids: [cloned.id] }),
+        });
+        expect(batchDeleteRes.status).toBe(200);
+        expect((await batchDeleteRes.json() as { deletedCount: number }).deletedCount).toBe(1);
+
+        // GET /api/overview
+        const overviewRes = await dashboardApp.request('http://localhost/api/overview');
+        expect(overviewRes.status).toBe(200);
+        const overviewBody = await overviewRes.json() as { overview: { global: { total: number } } };
+        expect(overviewBody.overview.global.total).toBe(2);
     });
 });

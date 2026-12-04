@@ -47,8 +47,9 @@ test('剪贴板被拒绝时回退到手动复制对话框', async ({ page }) => 
     await expect(page.locator('#copy-manual')).toBeFocused();
 });
 
-test('系统设置可保存单位换算后为小数的合法配置', async ({ page }) => {
+test('系统设置可保存单位换算后为小数的合法配置并展示 4 组件健康度', async ({ page }) => {
     await page.goto('/system');
+    await expect(page.locator('.health-card')).toHaveCount(4);
     await expect(page.locator('#to')).toHaveValue('1.5');
     await expect(page.locator('#wcl')).toHaveValue('0.5');
     const saved = page.waitForRequest((request) => request.url().endsWith('/api/config') && request.method() === 'PUT');
@@ -71,4 +72,52 @@ test('编辑非整 0.1 秒时长的任务可以直接保存', async ({ page }) =
     expect(JSON.parse(response.request().postData() ?? '{}')).toMatchObject({
         agent: 'build', retryBackoff: '12.345s', timeout: '1.25s',
     });
+});
+
+test('右侧 Inspector 抽屉展示依赖拓扑、2.4.3 步骤/Token/工具轨迹与错误摘要', async ({ page }) => {
+    await page.goto('/');
+    // 失败任务在列表中直接显示首行真实工具错误
+    await expect(page.locator('.task-error-line')).toContainText('bash: Missing STAGING_TOKEN environment variable');
+
+    // 点击已完成任务打开右侧 Inspector
+    await page.locator('tr[data-task-row]', { hasText: 'Resumable run' }).click();
+    await expect(page.locator('#inspector-drawer')).toHaveClass(/open/);
+    await expect(page.locator('.dep-strip')).toContainText('Odd durations');
+
+    // 切换到实时输出 Tab 按需拉取日志与 2.4.3 指标
+    await page.locator('#inspector-tabs button').nth(1).click();
+    await expect(page.locator('.log-metrics')).toContainText('640');
+    await expect(page.locator('.tool-timeline')).toContainText('src/auth/session.ts');
+    await expect(page.locator('.log-pre').last()).toContainText('All authentication checks passed');
+
+    // Esc 关闭抽屉
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#inspector-drawer')).not.toHaveClass(/open/);
+});
+
+test('服务端搜索、多选批量操作条与 /runs 按需行内日志展开正常工作', async ({ page }) => {
+    await page.goto('/');
+
+    // 快捷键 `/` 聚焦搜索并触发服务端检索
+    await page.keyboard.press('/');
+    await expect(page.locator('#task-search-input')).toBeFocused();
+    await page.locator('#task-search-input').fill('staging');
+    await expect(page.locator('tr[data-task-row]')).toHaveCount(1);
+    await expect(page.locator('tr[data-task-row]').first()).toContainText('Deploy staging preview');
+
+    // 清除搜索后测试多选浮动条
+    await page.locator('#task-search-input').fill('');
+    await expect(page.locator('tr[data-task-row]')).toHaveCount(3);
+    await page.locator('input[data-task-check]').first().check();
+    await expect(page.locator('#batch-bar')).toBeVisible();
+    await page.locator('#batch-bar button', { hasText: 'Clear' }).click();
+    await expect(page.locator('#batch-bar')).toBeHidden();
+
+    // /runs 页首屏不内联日志，点击后在对应 run 下方按需展开
+    await page.goto('/runs');
+    const firstLogRow = page.locator('tr.run-log-row').first();
+    await expect(firstLogRow).toBeHidden();
+    await page.locator('button[onclick^="toggleRunLog("]').first().click();
+    await expect(firstLogRow).toBeVisible();
+    await expect(firstLogRow).toContainText('Missing STAGING_TOKEN');
 });
