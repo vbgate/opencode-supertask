@@ -1,0 +1,111 @@
+import { basename } from 'path';
+import type { TaskRunMeta } from '@core/services/task-run.service';
+import {
+    esc,
+    formatDuration,
+    formatRelative,
+    runStatusText,
+    t,
+    type Locale,
+} from '../i18n';
+import { icon } from '../icons';
+import { emptyState, pagination } from '../layout';
+import { isValidSessionId, maskSessionId } from '../log-presenter';
+
+export interface RunListRow extends TaskRunMeta {
+    taskName: string;
+    taskAgent: string;
+    taskCwd: string | null;
+}
+
+export interface RunsViewParams {
+    locale: Locale;
+    runs: RunListRow[];
+    cwdFilter: string;
+    statusFilter: string;
+    page: number;
+    totalPages: number;
+    total: number;
+}
+
+function buildRunsUrl(status: string, cwd: string): string {
+    const qs = new URLSearchParams();
+    if (status) qs.set('status', status);
+    if (cwd) qs.set('cwd', cwd);
+    const q = qs.toString();
+    return q ? `/runs?${q}` : '/runs';
+}
+
+export function renderRunsView(params: RunsViewParams): { topbar: string; body: string } {
+    const { locale, runs, cwdFilter, statusFilter, page, totalPages, total } = params;
+    const viewTitle = cwdFilter ? `${t(locale, 'page.runs.title')} · ${basename(cwdFilter) || cwdFilter}` : t(locale, 'page.runs.title');
+
+    const kpis: Array<{ status: string; label: string; dot?: string }> = [
+        { status: '', label: t(locale, 'filter.all') },
+        { status: 'running', label: t(locale, 'stats.pageRunning'), dot: 'blue' },
+        { status: 'done', label: t(locale, 'stats.pageDone'), dot: 'green' },
+        { status: 'failed', label: t(locale, 'stats.pageFailed'), dot: 'red' },
+    ];
+
+    const topbar = `
+      <h1 class="view-title">${esc(viewTitle)}</h1>
+      <div class="kpi-strip">
+        <span class="kpi-pill"><span>${t(locale, 'stats.records')}</span><span class="kpi-count">${total}</span></span>
+        ${kpis.map((item) => `<a href="${esc(buildRunsUrl(item.status, cwdFilter))}" class="kpi-pill ${statusFilter === item.status ? 'active' : ''}">${item.dot ? `<span class="kpi-dot ${item.dot}"></span>` : ''}<span>${item.label}</span></a>`).join('')}
+      </div>
+    </div>
+    <div class="topbar-right">`;
+
+    const rows = runs.map((run) => {
+        const status = ['running', 'done', 'failed'].includes(run.status ?? '') ? run.status! : 'unknown';
+        const resumable = isValidSessionId(run.sessionId);
+        const showLogButton = run.hasLog || run.status === 'running';
+        return `<tr class="run-summary-row" data-run-row onclick="openRunInspector(${run.id})">
+          <td class="col-id">#${run.id}</td>
+          <td>
+            <div class="task-name">${esc(run.taskName)} <span class="faint">#${run.taskId}</span></div>
+            ${run.model || run.variant ? `<div class="task-meta">${run.model ? `<span class="tag">${esc(run.model)}</span>` : ''}${run.variant ? `<span class="tag">${esc(run.variant)}</span>` : ''}</div>` : ''}
+          </td>
+          <td><span class="tag">${esc(run.taskAgent)}</span></td>
+          <td class="mono small muted">${esc(maskSessionId(run.sessionId))}</td>
+          <td><span class="badge b-${status}">${runStatusText(locale, status)}</span></td>
+          <td data-num class="small">${formatDuration(run.startedAt, run.finishedAt)}</td>
+          <td class="small muted">${formatRelative(run.heartbeatAt, locale)}</td>
+          <td class="col-actions" onclick="event.stopPropagation()">
+            <div class="row-actions">
+              ${showLogButton ? `<button type="button" class="btn btn-xs" aria-expanded="false" onclick="toggleRunLog(${run.id},this)">${t(locale, 'action.logs')}</button>` : ''}
+              ${resumable ? `<button type="button" class="btn btn-xs" onclick="copySessionCommand(${run.id})">${icon('copy')}${t(locale, 'action.continueSession')}</button>` : ''}
+              <button type="button" class="btn btn-xs" onclick="openRunInspector(${run.id})">${t(locale, 'action.details')}</button>
+            </div>
+          </td>
+        </tr>
+        ${showLogButton ? `<tr id="log-${run.id}" class="run-log-row" hidden><td class="run-log-cell" colspan="8"><div id="log-body-${run.id}" class="inline-log-panel"></div></td></tr>` : ''}`;
+    }).join('');
+
+    const paginationParts: string[] = [];
+    if (statusFilter) paginationParts.push(`status=${encodeURIComponent(statusFilter)}`);
+    if (cwdFilter) paginationParts.push(`cwd=${encodeURIComponent(cwdFilter)}`);
+    const suffix = paginationParts.length > 0 ? `&${paginationParts.join('&')}` : '';
+
+    const body = `
+      <section class="panel">
+        ${runs.length === 0
+            ? emptyState(t(locale, 'empty.runs'))
+            : `<div class="table-wrap"><table>
+                <thead><tr>
+                  <th>${t(locale, 'table.run')}</th>
+                  <th>${t(locale, 'table.task')}</th>
+                  <th>${t(locale, 'table.agent')}</th>
+                  <th>${t(locale, 'table.session')}</th>
+                  <th>${t(locale, 'table.status')}</th>
+                  <th>${t(locale, 'table.duration')}</th>
+                  <th>${t(locale, 'table.heartbeat')}</th>
+                  <th class="col-actions">${t(locale, 'table.actions')}</th>
+                </tr></thead>
+                <tbody>${rows}</tbody>
+              </table></div>`}
+      </section>
+      ${pagination(locale, '/runs', page, totalPages, total, suffix)}`;
+
+    return { topbar, body };
+}
