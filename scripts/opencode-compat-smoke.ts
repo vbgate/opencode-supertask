@@ -6,7 +6,7 @@ import { Database } from 'bun:sqlite';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join, resolve } from 'path';
-import { parseOpenCodeVersion } from '../src/core/opencode-cli';
+import { buildOpenCodeRunArgs, parseOpenCodeVersion } from '../src/core/opencode-cli';
 
 const root = resolve(import.meta.dir, '..');
 const pluginEntry = join(root, 'dist/plugin/supertask.js');
@@ -145,7 +145,15 @@ async function smoke(executable: string): Promise<void> {
         };
 
         // 1. 插件：模型调用 supertask_add，任务写入隔离数据库并使用 OpenCode 提供的项目目录。
-        const runArgs = ['run', ...(version.major === 2 ? ['--standalone'] : []), '--format', 'json', '-m', 'fake/echo', '--agent', 'build', ADD_TASK_MARKER];
+        // 2.x 同时验证 --title 与 --archived 参数能被真实 OpenCode 2.4.x 正常接受且不影响插件执行。
+        const runArgs = buildOpenCodeRunArgs(version.major, {
+            agent: 'build',
+            model: 'fake/echo',
+            variant: null,
+            prompt: ADD_TASK_MARKER,
+            title: 'supertask compat smoke',
+            archived: true,
+        });
         // 假模型与本脚本同进程，必须异步等待子进程，不能用 spawnSync 阻塞事件循环。
         const pluginRun = await runToExit(executable, runArgs, { cwd: project, env: { ...env, PWD: project } });
         assert(pluginRun.status === 0, `插件会话失败（退出码 ${pluginRun.status}）：${pluginRun.output.slice(-800)}`);

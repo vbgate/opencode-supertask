@@ -79,4 +79,70 @@ describe('doctor real smoke task', () => {
             error: 'OpenCode 已退出成功，但模型文本不是预期的精确标记',
         });
     });
+
+    test('进入 dead_letter 时立即失败并附带日志尾部', async () => {
+        const pendingResult = runDoctorSmoke({
+            agent: 'build',
+            cwd: process.cwd(),
+            timeoutMs: 2_000,
+            marker: 'DEAD_MARKER',
+            pollIntervalMs: 10,
+        });
+
+        let task = (await TaskService.list({ category: 'diagnostic' }))[0];
+        while (!task) {
+            await Bun.sleep(5);
+            task = (await TaskService.list({ category: 'diagnostic' }))[0];
+        }
+        await TaskService.start(task.id);
+        const run = await TaskRunService.create({ taskId: task.id, status: 'running' });
+        await TaskService.failRun(task.id, run.id, '模型配置无效', { setDeadLetter: true });
+
+        expect(await pendingResult).toMatchObject({
+            ok: false,
+            taskId: task.id,
+            runId: run.id,
+            status: 'dead_letter',
+            error: '模型配置无效',
+        });
+    });
+
+    test('冒烟任务在完成前被删除时返回 missing 失败', async () => {
+        const pendingResult = runDoctorSmoke({
+            agent: 'build',
+            cwd: process.cwd(),
+            timeoutMs: 2_000,
+            marker: 'DEL_MARKER',
+            pollIntervalMs: 10,
+        });
+
+        let task = (await TaskService.list({ category: 'diagnostic' }))[0];
+        while (!task) {
+            await Bun.sleep(5);
+            task = (await TaskService.list({ category: 'diagnostic' }))[0];
+        }
+        await TaskService.delete(task.id);
+
+        expect(await pendingResult).toMatchObject({
+            ok: false,
+            taskId: task.id,
+            status: 'missing',
+            error: '冒烟任务在完成前被删除',
+        });
+    });
+
+    test('超时未完成时自动请求取消并返回失败', async () => {
+        const result = await runDoctorSmoke({
+            agent: 'build',
+            cwd: process.cwd(),
+            timeoutMs: 1_000,
+            marker: 'TIMEOUT_MARKER',
+            pollIntervalMs: 20,
+        });
+
+        expect(result.ok).toBe(false);
+        expect(result.error).toContain('超过 1000ms');
+        const task = await TaskService.getById(result.taskId);
+        expect(task?.status).toBe('cancelled');
+    });
 });
