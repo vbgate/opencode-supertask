@@ -25,10 +25,12 @@ export interface OpenCodeCatalog {
     agents: OpenCodeAgentOption[];
 }
 
-interface CatalogOptions {
+export interface CatalogOptions {
     executable?: string;
     timeoutMs?: number;
     useCache?: boolean;
+    forceRefresh?: boolean;
+    ttlMs?: number;
 }
 
 interface CatalogCacheEntry {
@@ -256,6 +258,7 @@ export function parseOpenCodeV2Models(output: string): {
     const variantsByModel: Record<string, string[]> = {};
     for (const item of apiData(output, 'model.list')) {
         if (!isRecord(item) || typeof item.providerID !== 'string' || typeof item.id !== 'string') continue;
+        if (item.enabled === false) continue;
         const model = `${item.providerID}/${item.id}`;
         models.add(model);
         const variants = Array.isArray(item.variants)
@@ -334,9 +337,10 @@ export async function loadOpenCodeCatalog(
     validateTaskWorkingDirectory(cwd);
     const executable = options.executable ?? openCodeExecutable();
     const timeoutMs = options.timeoutMs ?? COMMAND_TIMEOUT_MS;
+    const ttlMs = options.ttlMs ?? CATALOG_CACHE_MS;
     const cacheKey = `${executable}\0${cwd}`;
     const cached = catalogCache.get(cacheKey);
-    if (options.useCache !== false && cached && cached.expiresAt > Date.now()) {
+    if (options.useCache !== false && options.forceRefresh !== true && cached && cached.expiresAt > Date.now()) {
         return cached.result;
     }
 
@@ -351,8 +355,8 @@ export async function loadOpenCodeCatalog(
             return { cwd, models, variantsByModel, agents };
         });
 
-    if (options.useCache !== false) {
-        catalogCache.set(cacheKey, { expiresAt: Date.now() + CATALOG_CACHE_MS, result });
+    if (options.useCache !== false && ttlMs > 0) {
+        catalogCache.set(cacheKey, { expiresAt: Date.now() + ttlMs, result });
         result.catch(() => {
             if (catalogCache.get(cacheKey)?.result === result) catalogCache.delete(cacheKey);
         });

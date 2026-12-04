@@ -39,4 +39,35 @@ describe('OpenCode CLI 版本适配', () => {
             'run', '--agent', 'build', '--format', 'json', '--variant', 'high', 'hi',
         ]);
     });
+
+    test('2.x 支持可选 --title 与 --archived，1.x 忽略且永远不默认开启 --auto', () => {
+        const v2 = buildOpenCodeRunArgs(2, {
+            ...target,
+            title: '  构建   发布包 \n ',
+            archived: true,
+        });
+        expect(v2).toEqual([
+            'run', '--standalone', '--agent', 'build', '--format', 'json',
+            '-m', 'openai/gpt-5#high', '--title', '构建 发布包', '--archived', 'hi',
+        ]);
+        expect(v2).not.toContain('--auto');
+
+        expect(buildOpenCodeRunArgs(2, {
+            ...target,
+            title: '   ',
+            archived: false,
+        })).toEqual([
+            'run', '--standalone', '--agent', 'build', '--format', 'json',
+            '-m', 'openai/gpt-5#high', 'hi',
+        ]);
+
+        expect(buildOpenCodeRunArgs(1, {
+            ...target,
+            title: 'ignored on v1',
+            archived: true,
+        })).toEqual([
+            'run', '--agent', 'build', '--format', 'json',
+            '-m', 'openai/gpt-5', '--variant', 'high', 'hi',
+        ]);
+    });
 });

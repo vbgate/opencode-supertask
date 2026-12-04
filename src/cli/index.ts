@@ -1,31 +1,15 @@
 import { Command, Option } from 'commander';
-import { TaskService, type EditableTaskUpdate } from '@core/services/task.service';
-import { TaskRunService } from '@core/services/task-run.service';
-import { TaskTemplateService } from '@core/services/task-template.service';
-import { DatabaseMaintenanceService } from '@core/services/database-maintenance.service';
-import { closeDb } from '@core/db';
-import { parseDuration } from '@core/duration';
+import { getPackageVersion } from '@core/package-version';
 import type { ScheduleType } from '@core/db/schema';
-import {
-    diagnoseOpenCodeRuntime,
-    getGatewayDiagnostic,
-    getPackageVersion,
-    withGatewayMaintenance,
-} from '../daemon/pm2';
-import { getConfigPath, loadConfig } from '@gateway/config';
-import {
-    renderDatabaseError,
-    renderDatabaseResult,
-    type GatewayMaintenanceReport,
-} from './database-output';
+import type { EditableTaskUpdate, TaskCloneOverrides } from '@core/services/task.service';
+import type { GatewayMaintenanceReport } from './database-output';
+import type { DoctorSmokeResult } from './doctor-smoke';
+import { cliText, resolveCliLocale } from './i18n';
 import {
     parseBoundedInteger,
     parsePositiveInteger,
     parseTaskStatus,
 } from './validation';
-import { getOpenCodePluginDiagnostic } from '../daemon/update';
-import { cliText, resolveCliLocale } from './i18n';
-import { runDoctorSmoke, type DoctorSmokeResult } from './doctor-smoke';
 
 const cliLocale = resolveCliLocale();
 const t = (zh: string, en: string): string => cliText(cliLocale, zh, en);
@@ -36,6 +20,7 @@ async function withDb<T>(
         error: error instanceof Error ? error.message : String(error),
     }),
 ): Promise<T> {
+    const { closeDb } = await import('@core/db');
     try {
         return await fn();
     } catch (error) {
@@ -47,10 +32,38 @@ async function withDb<T>(
     }
 }
 
-function runDestructiveDatabaseMaintenance<T extends object>(
+async function resolvePromptInput(options: {
+    prompt?: string;
+    promptFile?: string;
+    required: boolean;
+}): Promise<string | undefined> {
+    if (options.prompt !== undefined && options.promptFile !== undefined) {
+        throw new Error('--prompt 和 --prompt-file 不能同时使用');
+    }
+    if (options.promptFile !== undefined) {
+        const { readFileSync } = await import('fs');
+        const content = readFileSync(options.promptFile, 'utf8');
+        if (!content.trim()) throw new Error('prompt-file 内容不能为空');
+        return content;
+    }
+    if (options.prompt !== undefined) return options.prompt;
+    if (options.required) throw new Error('必须提供 --prompt 或 --prompt-file');
+    return undefined;
+}
+
+async function notifyGateway(reason: string): Promise<void> {
+    const { wakeGateway } = await import('./gateway-wake');
+    await wakeGateway(reason);
+}
+
+async function runDestructiveDatabaseMaintenance<T extends object>(
     keepStopped: boolean,
     operation: () => T,
-): T & { gateway: GatewayMaintenanceReport } {
+): Promise<T & { gateway: GatewayMaintenanceReport }> {
+    const [{ DatabaseMaintenanceService }, { withGatewayMaintenance }] = await Promise.all([
+        import('@core/services/database-maintenance.service'),
+        import('../daemon/pm2'),
+    ]);
     const maintenance = withGatewayMaintenance(keepStopped, operation, {
         assertIdleBeforeStop: () => DatabaseMaintenanceService.assertIdleBeforeGatewayStop(),
         assertNoRunsStartedSince: (baseline) => DatabaseMaintenanceService.assertNoRunsStartedSince(baseline),
@@ -93,7 +106,8 @@ program
     .description(t('创建新任务', 'create a queued task'))
     .requiredOption('-n, --name <name>', t('任务名称', 'task name'))
     .requiredOption('-a, --agent <agent>', t('主 Agent 名称', 'primary agent name'))
-    .requiredOption('-p, --prompt <prompt>', t('提示词', 'prompt'))
+    .option('-p, --prompt <prompt>', t('提示词（与 --prompt-file 二选一）', 'prompt (mutually exclusive with --prompt-file)'))
+    .option('--prompt-file <path>', t('从文件读取提示词（与 --prompt 二选一）', 'read prompt from a file (mutually exclusive with --prompt)'))
     .option('-m, --model <model>', t('模型', 'model'))
     .option('--variant <variant>', t('模型 variant，如 high / xhigh', 'model variant, e.g. high / xhigh'))
     .option('-c, --category <category>', t('分类', 'category'), 'general')
@@ -106,6 +120,15 @@ program
     .option('--timeout <duration>', t('任务硬超时，如 30min / 2h', 'hard timeout, e.g. 30min / 2h'))
     .option('-w, --cwd <path>', t('(已废弃) 系统会自动记录提交时的当前目录', '(deprecated) the submission directory is recorded automatically'))
     .action(async (options) => withDb(async () => {
+        const [{ TaskService }, { parseDuration }] = await Promise.all([
+            import('@core/services/task.service'),
+            import('@core/duration'),
+        ]);
+        const prompt = await resolvePromptInput({
+            prompt: options.prompt,
+            promptFile: options.promptFile,
+            required: true,
+        });
         const submitCwd = process.cwd();
         const retryBackoffMs = parseDuration(options.retryBackoff);
         const timeoutMs = options.timeout ? parseDuration(options.timeout) : null;
@@ -115,7 +138,7 @@ program
         const task = await TaskService.add({
             name: options.name,
             agent: options.agent,
-            prompt: options.prompt,
+            prompt: prompt!,
             model: options.model,
             variant: options.variant,
             category: options.category,
@@ -128,6 +151,7 @@ program
             retryBackoffMs,
             timeoutMs,
         });
+        await notifyGateway('cli:add');
         console.log(JSON.stringify({ id: task.id, status: 'created' }, null, 2));
     }));
 
@@ -141,6 +165,7 @@ program
     .option('--variant <variant>', t('模型 variant，如 high / xhigh', 'model variant, e.g. high / xhigh'))
     .option('--clear-variant', t('清空任务级 variant，跟随 Agent / 模型默认值', 'clear the task variant and use the Agent / model default'))
     .option('-p, --prompt <prompt>', t('提示词', 'prompt'))
+    .option('--prompt-file <path>', t('从文件读取提示词', 'read prompt from a file'))
     .option('-c, --category <category>', t('分类', 'category'))
     .option('-i, --importance <number>', t('重要程度 (1-5)', 'importance (1-5)'))
     .option('-u, --urgency <number>', t('紧急程度 (1-5)', 'urgency (1-5)'))
@@ -160,10 +185,20 @@ program
         if (options.variant !== undefined && options.clearVariant) {
             throw new Error('variant 和 clear-variant 不能同时使用');
         }
+        const [{ TaskService }, { parseDuration }] = await Promise.all([
+            import('@core/services/task.service'),
+            import('@core/duration'),
+        ]);
+        const prompt = await resolvePromptInput({
+            prompt: options.prompt,
+            promptFile: options.promptFile,
+            required: false,
+        });
         const update: EditableTaskUpdate = {};
-        for (const field of ['name', 'agent', 'model', 'prompt', 'category'] as const) {
+        for (const field of ['name', 'agent', 'model', 'category'] as const) {
             if (options[field] !== undefined) update[field] = options[field];
         }
+        if (prompt !== undefined) update.prompt = prompt;
         if (options.variant !== undefined || options.clearVariant) {
             update.variant = options.clearVariant ? null : options.variant;
         }
@@ -192,13 +227,105 @@ program
         const id = parsePositiveInteger(options.id, 'id');
         const task = await TaskService.update(id, update, { cwd: process.cwd() });
         if (!task) throw new Error(`任务 #${id} 不存在于当前项目，或其状态不允许编辑`);
+        await notifyGateway('cli:edit');
         console.log(JSON.stringify({ id: task.id, status: task.status, updated: true }, null, 2));
+    }));
+
+program
+    .command('clone')
+    .description(t('克隆当前项目中的任务为新的待执行任务', 'clone a task in the current project as a new pending task'))
+    .requiredOption('--id <id>', t('源任务 ID', 'source task ID'))
+    .option('-n, --name <name>', t('新任务名称', 'new task name'))
+    .option('--title <title>', t('新任务名称（--name 别名）', 'new task title (alias of --name)'))
+    .option('-a, --agent <agent>', t('覆盖 Agent 名称', 'override agent name'))
+    .option('-m, --model <model>', t('覆盖模型', 'override model'))
+    .option('--variant <variant>', t('覆盖模型 variant，如 high / xhigh', 'override model variant, e.g. high / xhigh'))
+    .option('--clear-variant', t('清空任务级 variant', 'clear the task variant'))
+    .option('-p, --prompt <prompt>', t('覆盖提示词', 'override prompt'))
+    .option('--prompt-file <path>', t('从文件读取覆盖提示词', 'read override prompt from a file'))
+    .option('-c, --category <category>', t('覆盖分类', 'override category'))
+    .option('-i, --importance <number>', t('覆盖重要程度 (1-5)', 'override importance (1-5)'))
+    .option('-u, --urgency <number>', t('覆盖紧急程度 (1-5)', 'override urgency (1-5)'))
+    .option('-b, --batch <batchId>', t('覆盖批次 ID', 'override batch ID'))
+    .option('--clear-batch', t('清空批次 ID', 'clear the batch ID'))
+    .option('-d, --depends <taskId>', t('设置依赖任务 ID', 'set dependency task ID'))
+    .option('--max-retries <number>', t('覆盖首次执行之外允许的重试次数', 'override retries allowed after the first attempt'))
+    .option('--retry-backoff <duration>', t('覆盖重试退避基础间隔', 'override retry backoff base'))
+    .option('--timeout <duration>', t('覆盖任务硬超时', 'override hard timeout'))
+    .option('--clear-timeout', t('清空任务级超时', 'clear the task timeout'))
+    .action(async (options) => withDb(async () => {
+        if (options.name !== undefined && options.title !== undefined) {
+            throw new Error('--name 和 --title 不能同时使用');
+        }
+        if (options.batch !== undefined && options.clearBatch) {
+            throw new Error('batch 和 clear-batch 不能同时使用');
+        }
+        if (options.timeout !== undefined && options.clearTimeout) {
+            throw new Error('timeout 和 clear-timeout 不能同时使用');
+        }
+        if (options.variant !== undefined && options.clearVariant) {
+            throw new Error('variant 和 clear-variant 不能同时使用');
+        }
+        const [{ TaskService }, { parseDuration }] = await Promise.all([
+            import('@core/services/task.service'),
+            import('@core/duration'),
+        ]);
+        const prompt = await resolvePromptInput({
+            prompt: options.prompt,
+            promptFile: options.promptFile,
+            required: false,
+        });
+        const overrides: TaskCloneOverrides = {};
+        const name = options.name ?? options.title;
+        if (name !== undefined) overrides.name = name;
+        for (const field of ['agent', 'model', 'category'] as const) {
+            if (options[field] !== undefined) overrides[field] = options[field];
+        }
+        if (prompt !== undefined) overrides.prompt = prompt;
+        if (options.variant !== undefined || options.clearVariant) {
+            overrides.variant = options.clearVariant ? null : options.variant;
+        }
+        if (options.importance !== undefined) {
+            overrides.importance = parseBoundedInteger(options.importance, 'importance', 1, 5);
+        }
+        if (options.urgency !== undefined) {
+            overrides.urgency = parseBoundedInteger(options.urgency, 'urgency', 1, 5);
+        }
+        if (options.batch !== undefined || options.clearBatch) {
+            overrides.batchId = options.clearBatch ? null : options.batch;
+        }
+        if (options.depends !== undefined) {
+            overrides.dependsOn = parsePositiveInteger(options.depends, 'depends');
+        }
+        if (options.maxRetries !== undefined) {
+            overrides.maxRetries = parseBoundedInteger(options.maxRetries, 'max-retries', 0, 1000);
+        }
+        if (options.retryBackoff !== undefined) {
+            const retryBackoffMs = parseDuration(options.retryBackoff);
+            if (retryBackoffMs === null) throw new Error('retry-backoff 格式无效');
+            overrides.retryBackoffMs = retryBackoffMs;
+        }
+        if (options.timeout !== undefined || options.clearTimeout) {
+            const timeoutMs = options.clearTimeout ? null : parseDuration(options.timeout);
+            if (timeoutMs === null && !options.clearTimeout) throw new Error('timeout 格式无效');
+            overrides.timeoutMs = timeoutMs;
+        }
+
+        const id = parsePositiveInteger(options.id, 'id');
+        const cloned = await TaskService.clone(id, overrides, { cwd: process.cwd() });
+        if (!cloned) {
+            console.log(JSON.stringify({ error: 'Task not found' }));
+            process.exit(1);
+        }
+        await notifyGateway('cli:clone');
+        console.log(JSON.stringify({ id: cloned.id, clonedFrom: id, status: cloned.status }, null, 2));
     }));
 
 program
     .command('next')
     .description(t('获取下一个待执行的任务', 'show the next runnable task'))
     .action(async () => withDb(async () => {
+        const { TaskService } = await import('@core/services/task.service');
         const task = await TaskService.next({ cwd: process.cwd() });
         if (task) {
             console.log(JSON.stringify({
@@ -223,8 +350,10 @@ program
     .description(t('取消任务', 'cancel a task'))
     .requiredOption('--id <id>', t('任务 ID', 'task ID'))
     .action(async (options) => withDb(async () => {
+        const { TaskService } = await import('@core/services/task.service');
         const task = await TaskService.cancel(parsePositiveInteger(options.id, 'id'), { cwd: process.cwd() });
         if (task) {
+            await notifyGateway('cli:cancel');
             console.log(JSON.stringify({ id: task.id, status: task.status }));
         } else {
             console.log(JSON.stringify({ error: 'Task not found' }));
@@ -244,6 +373,7 @@ runCommand
         if (options.confirm !== 'ABANDON') {
             throw new Error('关闭旧版隔离 run 必须显式传入 --confirm ABANDON');
         }
+        const { TaskRunService } = await import('@core/services/task-run.service');
         const runId = parsePositiveInteger(options.id, 'id');
         const result = await TaskRunService.abandonLegacyRun(runId);
         if (!result) throw new Error(`run #${runId} 不存在`);
@@ -258,9 +388,11 @@ program
     .option('--id <id>', t('任务 ID', 'task ID'))
     .option('-b, --batch <batchId>', t('批次 ID（批量重试）', 'batch ID for bulk retry'))
     .action(async (options) => withDb(async () => {
+        const { TaskService } = await import('@core/services/task.service');
         if (options.id) {
             const task = await TaskService.retry(parsePositiveInteger(options.id, 'id'), { cwd: process.cwd() });
             if (task) {
+                await notifyGateway('cli:retry');
                 console.log(JSON.stringify({ id: task.id, status: task.status }));
             } else {
                 console.log(JSON.stringify({ error: 'Task not found or not failed' }));
@@ -268,6 +400,7 @@ program
             }
         } else if (options.batch) {
             const count = await TaskService.retryBatch(options.batch, { cwd: process.cwd() });
+            if (count > 0) await notifyGateway('cli:retry-batch');
             console.log(JSON.stringify({ retried: count, batchId: options.batch }));
         } else {
             console.log(JSON.stringify({ error: 'Please specify --id or --batch' }));
@@ -279,9 +412,18 @@ program
     .command('status')
     .description(t('查看任务统计', 'show task counts'))
     .option('-b, --batch <batchId>', t('按批次统计', 'filter counts by batch'))
+    .option('--json', t('强制输出 JSON', 'force JSON output'))
     .action(async (options) => withDb(async () => {
+        const [{ TaskService }, { renderTaskStatus }] = await Promise.all([
+            import('@core/services/task.service'),
+            import('./output'),
+        ]);
         const stats = await TaskService.stats({ batchId: options.batch, cwd: process.cwd() });
-        console.log(JSON.stringify(stats, null, 2));
+        console.log(renderTaskStatus(stats, {
+            json: options.json,
+            locale: cliLocale,
+            batchId: options.batch,
+        }));
     }));
 
 program
@@ -290,26 +432,44 @@ program
     .option('-s, --status <status>', t('按状态筛选', 'filter by status'))
     .option('-b, --batch <batchId>', t('按批次筛选', 'filter by batch'))
     .option('-c, --category <category>', t('按分类筛选', 'filter by category'))
+    .option('-a, --agent <name>', t('按 Agent 筛选', 'filter by agent'))
+    .option('--template <id>', t('按定时模板 ID 筛选', 'filter by template ID'))
+    .option('--search <query>', t('按名称、提示词、批次或 ID 搜索', 'search by name, prompt, batch, or ID'))
+    .option('--all', t('列出所有项目的任务（默认仅当前目录）', 'list tasks across all projects'))
     .option('-l, --limit <number>', t('限制数量', 'maximum rows'), '20')
+    .option('--json', t('强制输出 JSON', 'force JSON output'))
     .action(async (options) => withDb(async () => {
+        const [{ TaskService }, { renderTaskList }] = await Promise.all([
+            import('@core/services/task.service'),
+            import('./output'),
+        ]);
         const tasks = await TaskService.list({
             status: parseTaskStatus(options.status),
             batchId: options.batch,
             category: options.category,
-            cwd: process.cwd(),
+            agent: options.agent,
+            templateId: options.template !== undefined ? parsePositiveInteger(options.template, 'template') : undefined,
+            search: options.search,
+            cwd: options.all ? undefined : process.cwd(),
+            excludeResultLog: true,
             limit: parsePositiveInteger(options.limit, 'limit'),
         });
-        console.log(JSON.stringify(tasks, null, 2));
+        console.log(renderTaskList(tasks, { json: options.json, locale: cliLocale }));
     }));
 
 program
     .command('get')
     .description(t('获取单个任务详情', 'show one task'))
     .requiredOption('--id <id>', t('任务 ID', 'task ID'))
+    .option('--json', t('强制输出 JSON', 'force JSON output'))
     .action(async (options) => withDb(async () => {
+        const [{ TaskService }, { renderTaskDetail }] = await Promise.all([
+            import('@core/services/task.service'),
+            import('./output'),
+        ]);
         const task = await TaskService.getById(parsePositiveInteger(options.id, 'id'), { cwd: process.cwd() });
         if (task) {
-            console.log(JSON.stringify(task, null, 2));
+            console.log(renderTaskDetail(task, { json: options.json, locale: cliLocale }));
         } else {
             console.log(JSON.stringify({ error: 'Task not found' }));
             process.exit(1);
@@ -317,10 +477,32 @@ program
     }));
 
 program
+    .command('logs')
+    .description(t('查看任务最新或指定执行记录的日志', 'show or follow task run logs'))
+    .option('--id <id>', t('任务 ID（默认读取最新一次执行记录）', 'task ID (uses the latest run by default)'))
+    .option('--run-id <runId>', t('执行记录 run ID', 'run ID'))
+    .option('-n, --tail <lines>', t('显示尾部行数', 'number of trailing lines'), '100')
+    .option('-f, --follow', t('实时尾随运行中的日志输出', 'follow live log output while running'))
+    .option('--json', t('强制输出 JSON', 'force JSON output'))
+    .action(async (options) => withDb(async () => {
+        const { runLogsCommand } = await import('./logs');
+        await runLogsCommand({
+            taskId: options.id !== undefined ? parsePositiveInteger(options.id, 'id') : undefined,
+            runId: options.runId !== undefined ? parsePositiveInteger(options.runId, 'run-id') : undefined,
+            tailLines: parsePositiveInteger(options.tail, 'tail'),
+            follow: options.follow === true,
+            json: options.json === true,
+            cwd: process.cwd(),
+            locale: cliLocale,
+        });
+    }));
+
+program
     .command('delete')
     .description(t('删除任务', 'delete a task'))
     .requiredOption('--id <id>', t('任务 ID', 'task ID'))
     .action(async (options) => withDb(async () => {
+        const { TaskService } = await import('@core/services/task.service');
         const id = parsePositiveInteger(options.id, 'id');
         const deleted = await TaskService.delete(id, { cwd: process.cwd() });
         console.log(JSON.stringify({ deleted, id }));
@@ -335,7 +517,8 @@ program
             .description(t('创建定时任务模板', 'create a scheduled task template'))
             .requiredOption('-n, --name <name>', t('模板名称', 'template name'))
             .requiredOption('-a, --agent <agent>', t('Agent 名称', 'agent name'))
-            .requiredOption('-p, --prompt <prompt>', t('提示词', 'prompt'))
+            .option('-p, --prompt <prompt>', t('提示词（与 --prompt-file 二选一）', 'prompt (mutually exclusive with --prompt-file)'))
+            .option('--prompt-file <path>', t('从文件读取提示词（与 --prompt 二选一）', 'read prompt from a file (mutually exclusive with --prompt)'))
             .requiredOption('-t, --type <type>', t('定时类型：cron/delayed/recurring', 'schedule type: cron/delayed/recurring'))
             .option('--cron <expr>', t('cron 表达式（cron 类型必填）', 'cron expression (required for cron)'))
             .option('--delay <duration>', t('延迟时间（delayed 必填），如 30s / 5min / 1h / 2d', 'delay (required for delayed), e.g. 30s / 5min / 1h / 2d'))
@@ -351,6 +534,15 @@ program
             .option('--retry-backoff <duration>', t('退避基础间隔，如 30s / 5min', 'retry backoff base, e.g. 30s / 5min'), '30s')
             .option('--timeout <duration>', t('每次任务硬超时，如 30min / 2h', 'hard timeout per task, e.g. 30min / 2h'))
             .action(async (options) => withDb(async () => {
+                const [{ TaskTemplateService }, { parseDuration }] = await Promise.all([
+                    import('@core/services/task-template.service'),
+                    import('@core/duration'),
+                ]);
+                const prompt = await resolvePromptInput({
+                    prompt: options.prompt,
+                    promptFile: options.promptFile,
+                    required: true,
+                });
                 let intervalMs: number | null = null;
                 let runAt: number | null = null;
                 const retryBackoffMs = parseDuration(options.retryBackoff);
@@ -379,7 +571,7 @@ program
                 const tmpl = await TaskTemplateService.create({
                     name: options.name,
                     agent: options.agent,
-                    prompt: options.prompt,
+                    prompt: prompt!,
                     model: options.model,
                     variant: options.variant,
                     category: options.category,
@@ -396,13 +588,166 @@ program
                     retryBackoffMs,
                     timeoutMs,
                 });
+                await notifyGateway('cli:template-add');
                 console.log(JSON.stringify({ id: tmpl.id, status: 'created', nextRunAt: tmpl.nextRunAt }, null, 2));
+            })),
+    )
+    .addCommand(
+        new Command('edit')
+            .description(t('编辑定时任务模板（重算下次触发时间）', 'edit a scheduled task template and recompute nextRunAt'))
+            .requiredOption('--id <id>', t('模板 ID', 'template ID'))
+            .option('-n, --name <name>', t('模板名称', 'template name'))
+            .option('-a, --agent <agent>', t('Agent 名称', 'agent name'))
+            .option('-p, --prompt <prompt>', t('提示词', 'prompt'))
+            .option('--prompt-file <path>', t('从文件读取提示词', 'read prompt from a file'))
+            .option('-t, --type <type>', t('定时类型：cron/delayed/recurring', 'schedule type: cron/delayed/recurring'))
+            .option('--cron <expr>', t('cron 表达式', 'cron expression'))
+            .option('--delay <duration>', t('延迟时间，如 30s / 5min / 1h / 2d', 'delay, e.g. 30s / 5min / 1h / 2d'))
+            .option('--interval <duration>', t('循环间隔，如 1h / 30min / 5s', 'interval, e.g. 1h / 30min / 5s'))
+            .option('-m, --model <model>', t('模型', 'model'))
+            .option('--variant <variant>', t('模型 variant', 'model variant'))
+            .option('--clear-variant', t('清空 variant', 'clear variant'))
+            .option('-c, --category <category>', t('分类', 'category'))
+            .option('-i, --importance <number>', t('重要程度 1-5', 'importance 1-5'))
+            .option('-u, --urgency <number>', t('紧急程度 1-5', 'urgency 1-5'))
+            .option('-b, --batch <batchId>', t('批次 ID', 'batch ID'))
+            .option('--clear-batch', t('清空批次 ID', 'clear batch ID'))
+            .option('--max-instances <number>', t('活跃实例上限', 'active instance limit'))
+            .option('--max-retries <number>', t('最大重试次数', 'maximum retries'))
+            .option('--retry-backoff <duration>', t('退避基础间隔', 'retry backoff base'))
+            .option('--timeout <duration>', t('任务硬超时', 'hard timeout per task'))
+            .option('--clear-timeout', t('清空任务硬超时', 'clear hard timeout'))
+            .action(async (options) => withDb(async () => {
+                if (options.batch !== undefined && options.clearBatch) {
+                    throw new Error('batch 和 clear-batch 不能同时使用');
+                }
+                if (options.timeout !== undefined && options.clearTimeout) {
+                    throw new Error('timeout 和 clear-timeout 不能同时使用');
+                }
+                if (options.variant !== undefined && options.clearVariant) {
+                    throw new Error('variant 和 clear-variant 不能同时使用');
+                }
+                const [{ TaskTemplateService }, { parseDuration }] = await Promise.all([
+                    import('@core/services/task-template.service'),
+                    import('@core/duration'),
+                ]);
+                const id = parsePositiveInteger(options.id, 'id');
+                const existing = await TaskTemplateService.getById(id);
+                if (!existing) {
+                    console.log(JSON.stringify({ error: 'Template not found' }));
+                    process.exit(1);
+                }
+                const prompt = await resolvePromptInput({
+                    prompt: options.prompt,
+                    promptFile: options.promptFile,
+                    required: false,
+                });
+
+                const scheduleType = (options.type ?? existing.scheduleType) as ScheduleType;
+                let cronExpr = options.cron !== undefined ? options.cron : existing.cronExpr;
+                let intervalMs = existing.intervalMs;
+                let runAt = existing.runAt;
+
+                if (options.interval !== undefined) {
+                    intervalMs = parseDuration(options.interval);
+                    if (intervalMs === null) throw new Error(`Invalid interval: "${options.interval}"`);
+                }
+                if (options.delay !== undefined) {
+                    const delayMs = parseDuration(options.delay);
+                    if (delayMs === null) throw new Error(`Invalid delay: "${options.delay}"`);
+                    runAt = Date.now() + delayMs;
+                }
+                if (scheduleType === 'cron') {
+                    intervalMs = null;
+                    runAt = null;
+                } else if (scheduleType === 'recurring') {
+                    cronExpr = null;
+                    runAt = null;
+                } else if (scheduleType === 'delayed') {
+                    cronExpr = null;
+                    intervalMs = null;
+                }
+
+                let retryBackoffMs = existing.retryBackoffMs ?? 30_000;
+                if (options.retryBackoff !== undefined) {
+                    const parsed = parseDuration(options.retryBackoff);
+                    if (parsed === null) throw new Error('retry-backoff 格式无效');
+                    retryBackoffMs = parsed;
+                }
+                let timeoutMs = existing.timeoutMs;
+                if (options.timeout !== undefined || options.clearTimeout) {
+                    const parsed = options.clearTimeout ? null : parseDuration(options.timeout);
+                    if (parsed === null && !options.clearTimeout) throw new Error('timeout 格式无效');
+                    timeoutMs = parsed;
+                }
+
+                const updated = await TaskTemplateService.update(id, {
+                    name: options.name ?? existing.name,
+                    agent: options.agent ?? existing.agent,
+                    model: options.model ?? existing.model,
+                    variant: options.clearVariant ? null : (options.variant !== undefined ? options.variant : existing.variant),
+                    prompt: prompt ?? existing.prompt,
+                    cwd: existing.cwd,
+                    category: options.category ?? existing.category,
+                    importance: options.importance !== undefined
+                        ? parseBoundedInteger(options.importance, 'importance', 1, 5)
+                        : existing.importance,
+                    urgency: options.urgency !== undefined
+                        ? parseBoundedInteger(options.urgency, 'urgency', 1, 5)
+                        : existing.urgency,
+                    batchId: options.clearBatch ? null : (options.batch !== undefined ? options.batch : existing.batchId),
+                    scheduleType,
+                    cronExpr,
+                    intervalMs,
+                    runAt,
+                    maxInstances: options.maxInstances !== undefined
+                        ? parseBoundedInteger(options.maxInstances, 'max-instances', 1, 1000)
+                        : existing.maxInstances,
+                    maxRetries: options.maxRetries !== undefined
+                        ? parseBoundedInteger(options.maxRetries, 'max-retries', 0, 1000)
+                        : existing.maxRetries,
+                    retryBackoffMs,
+                    timeoutMs,
+                });
+                if (!updated) {
+                    console.log(JSON.stringify({ error: 'Template not found' }));
+                    process.exit(1);
+                }
+                await notifyGateway('cli:template-edit');
+                console.log(JSON.stringify({
+                    id: updated.id,
+                    updated: true,
+                    scheduleType: updated.scheduleType,
+                    nextRunAt: updated.nextRunAt,
+                }, null, 2));
+            })),
+    )
+    .addCommand(
+        new Command('trigger')
+            .description(t('立即根据模板创建一条任务并入队', 'immediately enqueue one task from a template'))
+            .requiredOption('--id <id>', t('模板 ID', 'template ID'))
+            .action(async (options) => withDb(async () => {
+                const { triggerTaskFromTemplate } = await import('@gateway/scheduler/job-templates');
+                const id = parsePositiveInteger(options.id, 'id');
+                const task = await triggerTaskFromTemplate(id);
+                if (!task) {
+                    console.log(JSON.stringify({ error: 'Template not found' }));
+                    process.exit(1);
+                }
+                await notifyGateway('cli:template-trigger');
+                console.log(JSON.stringify({
+                    templateId: id,
+                    taskId: task.id,
+                    status: task.status,
+                    triggered: true,
+                }, null, 2));
             })),
     )
     .addCommand(
         new Command('list')
             .description(t('列出定时任务模板', 'list scheduled task templates'))
             .action(async () => withDb(async () => {
+                const { TaskTemplateService } = await import('@core/services/task-template.service');
                 const templates = await TaskTemplateService.list();
                 console.log(JSON.stringify(templates, null, 2));
             })),
@@ -412,8 +757,10 @@ program
             .description(t('启用模板', 'enable a template'))
             .requiredOption('--id <id>', t('模板 ID', 'template ID'))
             .action(async (options) => withDb(async () => {
+                const { TaskTemplateService } = await import('@core/services/task-template.service');
                 const tmpl = await TaskTemplateService.enable(parsePositiveInteger(options.id, 'id'));
                 if (tmpl) {
+                    await notifyGateway('cli:template-enable');
                     console.log(JSON.stringify({ id: tmpl.id, enabled: true }));
                 } else {
                     console.log(JSON.stringify({ error: 'Template not found' }));
@@ -426,6 +773,7 @@ program
             .description(t('禁用模板', 'disable a template'))
             .requiredOption('--id <id>', t('模板 ID', 'template ID'))
             .action(async (options) => withDb(async () => {
+                const { TaskTemplateService } = await import('@core/services/task-template.service');
                 const tmpl = await TaskTemplateService.disable(parsePositiveInteger(options.id, 'id'));
                 if (tmpl) {
                     console.log(JSON.stringify({ id: tmpl.id, enabled: false }));
@@ -440,6 +788,7 @@ program
             .description(t('删除模板', 'delete a template'))
             .requiredOption('--id <id>', t('模板 ID', 'template ID'))
             .action(async (options) => withDb(async () => {
+                const { TaskTemplateService } = await import('@core/services/task-template.service');
                 const id = parsePositiveInteger(options.id, 'id');
                 const deleted = await TaskTemplateService.delete(id);
                 console.log(JSON.stringify({ deleted, id }));
@@ -454,21 +803,33 @@ databaseCommand
     .command('check')
     .description(t('检查数据库完整性、外键和业务表统计', 'check integrity, foreign keys, and table counts'))
     .option('--json', t('强制输出 JSON（非交互调用默认已输出 JSON）', 'force JSON output (already the default when non-interactive)'))
-    .action(async (options: { json?: boolean }) => withDb(async () => {
-        const result = DatabaseMaintenanceService.check();
-        console.log(renderDatabaseResult('check', result, { forceJson: options.json, locale: cliLocale }));
-        if (!result.ok) process.exitCode = 1;
-    }, (error) => renderDatabaseError(error, { forceJson: options.json })));
+    .action(async (options: { json?: boolean }) => {
+        const [{ DatabaseMaintenanceService }, { renderDatabaseError, renderDatabaseResult }] = await Promise.all([
+            import('@core/services/database-maintenance.service'),
+            import('./database-output'),
+        ]);
+        await withDb(async () => {
+            const result = DatabaseMaintenanceService.check();
+            console.log(renderDatabaseResult('check', result, { forceJson: options.json, locale: cliLocale }));
+            if (!result.ok) process.exitCode = 1;
+        }, (error) => renderDatabaseError(error, { forceJson: options.json }));
+    });
 
 databaseCommand
     .command('backup')
     .description(t('创建经过完整性校验的一致性备份', 'create a consistent, integrity-checked backup'))
     .option('-o, --output <path>', t('备份文件路径（默认写入数据库目录）', 'backup path (defaults to the database directory)'))
     .option('--json', t('强制输出 JSON（非交互调用默认已输出 JSON）', 'force JSON output (already the default when non-interactive)'))
-    .action(async (options: { output?: string; json?: boolean }) => withDb(async () => {
-        const result = DatabaseMaintenanceService.backup(options.output);
-        console.log(renderDatabaseResult('backup', result, { forceJson: options.json, locale: cliLocale }));
-    }, (error) => renderDatabaseError(error, { forceJson: options.json })));
+    .action(async (options: { output?: string; json?: boolean }) => {
+        const [{ DatabaseMaintenanceService }, { renderDatabaseError, renderDatabaseResult }] = await Promise.all([
+            import('@core/services/database-maintenance.service'),
+            import('./database-output'),
+        ]);
+        await withDb(async () => {
+            const result = DatabaseMaintenanceService.backup(options.output);
+            console.log(renderDatabaseResult('backup', result, { forceJson: options.json, locale: cliLocale }));
+        }, (error) => renderDatabaseError(error, { forceJson: options.json }));
+    });
 
 databaseCommand
     .command('clear')
@@ -476,16 +837,22 @@ databaseCommand
     .option('--confirm <word>', t('危险操作确认，必须填写 CLEAR', 'confirmation word; must be CLEAR'))
     .option('--keep-stopped', t('维护结束后不重启原本由 PM2 管理的 Gateway', 'leave a previously managed Gateway stopped'))
     .option('--json', t('强制输出 JSON（非交互调用默认已输出 JSON）', 'force JSON output (already the default when non-interactive)'))
-    .action(async (options: { confirm?: string; keepStopped?: boolean; json?: boolean }) => withDb(async () => {
-        if (options.confirm !== 'CLEAR') {
-            throw new Error('清空数据库必须显式传入 --confirm CLEAR');
-        }
-        const result = runDestructiveDatabaseMaintenance(
-            options.keepStopped ?? false,
-            () => DatabaseMaintenanceService.clear(),
-        );
-        console.log(renderDatabaseResult('clear', result, { forceJson: options.json, locale: cliLocale }));
-    }, (error) => renderDatabaseError(error, { forceJson: options.json })));
+    .action(async (options: { confirm?: string; keepStopped?: boolean; json?: boolean }) => {
+        const [{ DatabaseMaintenanceService }, { renderDatabaseError, renderDatabaseResult }] = await Promise.all([
+            import('@core/services/database-maintenance.service'),
+            import('./database-output'),
+        ]);
+        await withDb(async () => {
+            if (options.confirm !== 'CLEAR') {
+                throw new Error('清空数据库必须显式传入 --confirm CLEAR');
+            }
+            const result = await runDestructiveDatabaseMaintenance(
+                options.keepStopped ?? false,
+                () => DatabaseMaintenanceService.clear(),
+            );
+            console.log(renderDatabaseResult('clear', result, { forceJson: options.json, locale: cliLocale }));
+        }, (error) => renderDatabaseError(error, { forceJson: options.json }));
+    });
 
 databaseCommand
     .command('restore')
@@ -494,16 +861,22 @@ databaseCommand
     .option('--confirm <word>', t('危险操作确认，必须填写 RESTORE', 'confirmation word; must be RESTORE'))
     .option('--keep-stopped', t('维护结束后不重启原本由 PM2 管理的 Gateway', 'leave a previously managed Gateway stopped'))
     .option('--json', t('强制输出 JSON（非交互调用默认已输出 JSON）', 'force JSON output (already the default when non-interactive)'))
-    .action(async (options: { from: string; confirm?: string; keepStopped?: boolean; json?: boolean }) => withDb(async () => {
-        if (options.confirm !== 'RESTORE') {
-            throw new Error('恢复数据库必须显式传入 --confirm RESTORE');
-        }
-        const result = runDestructiveDatabaseMaintenance(
-            options.keepStopped ?? false,
-            () => DatabaseMaintenanceService.restore(options.from),
-        );
-        console.log(renderDatabaseResult('restore', result, { forceJson: options.json, locale: cliLocale }));
-    }, (error) => renderDatabaseError(error, { forceJson: options.json })));
+    .action(async (options: { from: string; confirm?: string; keepStopped?: boolean; json?: boolean }) => {
+        const [{ DatabaseMaintenanceService }, { renderDatabaseError, renderDatabaseResult }] = await Promise.all([
+            import('@core/services/database-maintenance.service'),
+            import('./database-output'),
+        ]);
+        await withDb(async () => {
+            if (options.confirm !== 'RESTORE') {
+                throw new Error('恢复数据库必须显式传入 --confirm RESTORE');
+            }
+            const result = await runDestructiveDatabaseMaintenance(
+                options.keepStopped ?? false,
+                () => DatabaseMaintenanceService.restore(options.from),
+            );
+            console.log(renderDatabaseResult('restore', result, { forceJson: options.json, locale: cliLocale }));
+        }, (error) => renderDatabaseError(error, { forceJson: options.json }));
+    });
 
 program.addCommand(databaseCommand);
 
@@ -511,9 +884,12 @@ program
     .command('init')
     .description(t('初始化 SuperTask（创建配置并执行迁移）', 'initialize SuperTask (create config and run migrations)'))
     .action(async () => withDb(async () => {
-        const { existsSync, mkdirSync, writeFileSync } = await import('fs');
-        const { dirname } = await import('path');
-        const { getConfigPath } = await import('@gateway/config');
+        const [{ existsSync, mkdirSync, writeFileSync }, { dirname }, { getConfigPath }, { getDb }] = await Promise.all([
+            import('fs'),
+            import('path'),
+            import('@gateway/config'),
+            import('@core/db'),
+        ]);
         const configPath = getConfigPath();
 
         if (!existsSync(configPath)) {
@@ -529,7 +905,6 @@ program
             console.log(JSON.stringify({ exists: configPath }));
         }
 
-        const { getDb } = await import('@core/db');
         getDb();
         console.log(JSON.stringify({ migrated: true }));
     }));
@@ -594,6 +969,20 @@ program
         smokeCwd?: string;
         smokeTimeout: string;
     }) => withDb(async () => {
+        const [
+            { getConfigPath, loadConfig },
+            { DatabaseMaintenanceService },
+            { TaskRunService },
+            { diagnoseOpenCodeRuntime, getGatewayDiagnostic },
+            { getOpenCodePluginDiagnostic },
+        ] = await Promise.all([
+            import('@gateway/config'),
+            import('@core/services/database-maintenance.service'),
+            import('@core/services/task-run.service'),
+            import('../daemon/pm2'),
+            import('../daemon/update'),
+        ]);
+
         const config = loadConfig();
         const database = DatabaseMaintenanceService.check();
         const legacyQuarantinedRuns = await TaskRunService.listLegacyQuarantinedRuns(
@@ -723,6 +1112,10 @@ program
                     ),
                 };
             } else {
+                const [{ parseDuration }, { runDoctorSmoke }] = await Promise.all([
+                    import('@core/duration'),
+                    import('./doctor-smoke'),
+                ]);
                 const smokeTimeoutMs = parseDuration(options.smokeTimeout);
                 if (smokeTimeoutMs === null) throw new Error('smoke-timeout 格式无效');
                 smoke = await runDoctorSmoke({
@@ -821,93 +1214,80 @@ program
     .description(t('更新 OpenCode 插件、CLI 和 Gateway；已是最新版本时不重启', 'update the OpenCode plugin, CLI, and Gateway without restarting when already current'))
     .option('--force', t('即使已是最新版本也重新安装并重启 Gateway', 'reinstall and restart the Gateway even when already current'))
     .action(async (options: { force?: boolean }) => {
-        console.log(t('正在检查 opencode-supertask 更新...', 'Checking for opencode-supertask updates...'));
-        let installed: { gatewayEntry: string; version: string };
-        let previousVersion: string;
-        let targetVersion: string;
-        let updater: typeof import('../daemon/update');
-        try {
-            updater = await import('../daemon/update');
-            const { getGatewayDiagnostic } = await import('../daemon/pm2');
-            targetVersion = updater.getLatestVersion();
-            const plugin = updater.getOpenCodePluginDiagnostic();
-            const cli = updater.getGlobalCliDiagnostic();
-            const gateway = getGatewayDiagnostic();
-            if (!options.force && updater.isVersionConverged(targetVersion, {
-                packageVersion: getPackageVersion(),
-                plugin,
-                cli,
-                gateway,
-            })) {
+        const { executeUpgrade } = await import('../daemon/update');
+        const result = executeUpgrade({
+            force: options.force,
+            packageVersion: getPackageVersion(),
+            onStage: (stage) => {
+                if (stage === 'checking') {
+                    console.log(t('正在检查 opencode-supertask 更新...', 'Checking for opencode-supertask updates...'));
+                } else if (stage === 'installing-plugin') {
+                    console.log(t('正在更新 opencode-supertask...', 'Updating opencode-supertask...'));
+                }
+            },
+        });
+
+        switch (result.status) {
+            case 'blocked':
+                console.error(result.error);
+                process.exit(1);
+                break;
+            case 'up-to-date':
                 console.log(t(
-                    `SuperTask 已是最新版本 v${targetVersion}，无需升级；Gateway 未重启。`,
-                    `SuperTask is already up to date at v${targetVersion}; the Gateway was not restarted.`,
+                    `SuperTask 已是最新版本 v${result.targetVersion}，无需升级；Gateway 未重启。`,
+                    `SuperTask is already up to date at v${result.targetVersion}; the Gateway was not restarted.`,
                 ));
                 return;
-            }
-            previousVersion = plugin.version ?? updater.resolveInstalledPlugin().version;
-        } catch (error) {
-            console.error(t('无法检查当前版本，已取消升级：', 'Could not check the current version; upgrade cancelled: ')
-                + (error instanceof Error ? error.message : String(error)));
-            process.exit(1);
-        }
-        console.log(t('正在更新 opencode-supertask...', 'Updating opencode-supertask...'));
-        try {
-            installed = updater.installPluginVersion(targetVersion);
-        } catch (err) {
-            let detail = err instanceof Error ? err.message : String(err);
-            try {
-                updater.installPluginVersion(previousVersion);
-            } catch (rollbackError) {
-                detail += `; OpenCode 插件回滚失败: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`;
-            }
-            console.error(detail);
-            console.error(t(
-                '可人工查询 npm dist-tags.latest，再用 opencode plugin 安装该精确版本。',
-                'Try manually: query npm dist-tags.latest, then install that exact version with opencode plugin.',
-            ));
-            process.exit(1);
-        }
-
-        try {
-            const { upgrade: pm2Upgrade } = await import('../daemon/pm2');
-            const result = pm2Upgrade(installed);
-            console.log(t(
-                `\nSuperTask 已升级：${result.before ?? 'unknown'} → ${result.after}`,
-                `\nSuperTask upgraded: ${result.before ?? 'unknown'} → ${result.after}`,
-            ));
-            console.log(t('Gateway 已重启。请重启 OpenCode 加载新插件。', 'Gateway restarted. Restart OpenCode to load the new plugin.'));
-            try {
-                const { updateGlobalCli } = await import('../daemon/update');
-                const cli = updateGlobalCli(installed.version);
-                if (cli.action === 'updated') {
+            case 'upgraded':
+                console.log(t(
+                    `\nSuperTask 已升级：${result.before ?? 'unknown'} → ${result.after}`,
+                    `\nSuperTask upgraded: ${result.before ?? 'unknown'} → ${result.after}`,
+                ));
+                console.log(t('Gateway 已重启。请重启 OpenCode 加载新插件。', 'Gateway restarted. Restart OpenCode to load the new plugin.'));
+                if (result.cli.action === 'updated') {
                     console.log(t(
-                        `已使用 ${cli.packageManager} 将全局 CLI 更新到 v${installed.version}。`,
-                        `Global CLI updated to v${installed.version} with ${cli.packageManager}.`,
+                        `已使用 ${result.cli.packageManager} 将全局 CLI 更新到 v${result.after}。`,
+                        `Global CLI updated to v${result.after} with ${result.cli.packageManager}.`,
                     ));
-                } else if (cli.action === 'not-installed') {
+                } else if (result.cli.action === 'not-installed') {
                     console.log(t('未找到全局 CLI；插件和 Gateway 升级已完成。', 'No global CLI installation was found; plugin and Gateway upgrade is complete.'));
                 }
-            } catch (cliError) {
+                return;
+            case 'partial':
+                console.log(t(
+                    `\nSuperTask 已升级：${result.before ?? 'unknown'} → ${result.after}`,
+                    `\nSuperTask upgraded: ${result.before ?? 'unknown'} → ${result.after}`,
+                ));
+                console.log(t('Gateway 已重启。请重启 OpenCode 加载新插件。', 'Gateway restarted. Restart OpenCode to load the new plugin.'));
                 console.error(t('插件和 Gateway 已升级，但全局 CLI 未更新：', 'Plugin and Gateway were upgraded, but the global CLI was not: ')
-                    + (cliError instanceof Error ? cliError.message : String(cliError)));
+                    + result.cliError);
                 console.error(t(
-                    `执行 npm install -g opencode-supertask@${installed.version} 或 bun add -g opencode-supertask@${installed.version}，再运行 supertask doctor。`,
-                    `Run npm install -g opencode-supertask@${installed.version} or bun add -g opencode-supertask@${installed.version}, then run supertask doctor.`,
+                    `执行 npm install -g opencode-supertask@${result.after} 或 bun add -g opencode-supertask@${result.after}，再运行 supertask doctor。`,
+                    `Run npm install -g opencode-supertask@${result.after} or bun add -g opencode-supertask@${result.after}, then run supertask doctor.`,
                 ));
                 process.exit(1);
-            }
-        } catch (err) {
-            let detail = err instanceof Error ? err.message : String(err);
-            try {
-                if (previousVersion !== installed.version) {
-                    updater.installPluginVersion(previousVersion);
+                break;
+            case 'failed': {
+                let detail = result.error;
+                if (result.pluginRollbackError) {
+                    detail += result.phase === 'gateway-restart'
+                        ? `; Gateway 已回滚，但 OpenCode 插件回滚失败: ${result.pluginRollbackError}`
+                        : `; OpenCode 插件回滚失败: ${result.pluginRollbackError}`;
                 }
-            } catch (rollbackError) {
-                detail += `; Gateway 已回滚，但 OpenCode 插件回滚失败: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`;
+                if (result.phase === 'preflight') {
+                    console.error(t('无法检查当前版本，已取消升级：', 'Could not check the current version; upgrade cancelled: ') + detail);
+                } else if (result.phase === 'plugin-install') {
+                    console.error(detail);
+                    console.error(t(
+                        '可人工查询 npm dist-tags.latest，再用 opencode plugin 安装该精确版本。',
+                        'Try manually: query npm dist-tags.latest, then install that exact version with opencode plugin.',
+                    ));
+                } else {
+                    console.error(t('Gateway 重启失败：', 'Gateway restart failed:'), detail);
+                }
+                process.exit(1);
+                break;
             }
-            console.error(t('Gateway 重启失败：', 'Gateway restart failed:'), detail);
-            process.exit(1);
         }
     });
 

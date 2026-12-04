@@ -42,4 +42,14 @@ describe('CLI 语言', () => {
         expect(result.status).not.toBe(0);
         expect(result.stderr).toContain('Allowed choices');
     });
+
+    test('新增命令 logs 与 clone 支持中英文帮助', () => {
+        const logsEn = help(['logs', '--lang', 'en', '--help']);
+        expect(logsEn.status).toBe(0);
+        expect(logsEn.stdout).toContain('follow live log output');
+
+        const cloneZh = help(['clone', '--lang', 'zh-CN', '--help']);
+        expect(cloneZh.status).toBe(0);
+        expect(cloneZh.stdout).toContain('克隆当前项目中的任务');
+    });
 });

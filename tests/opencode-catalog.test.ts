@@ -64,11 +64,12 @@ local/plain
         });
     });
 
-    test('解析 OpenCode 2.x API 目录：数组 variants、hidden Agent', () => {
+    test('解析 OpenCode 2.x API 目录：数组 variants、禁用模型过滤与 hidden Agent', () => {
         expect(parseOpenCodeV2Models(JSON.stringify({
             location: { directory: '/tmp' },
             data: [
-                { providerID: 'openai', id: 'gpt-5', variants: [{ id: 'high' }, { id: 'low' }, { id: 'high' }] },
+                { providerID: 'openai', id: 'gpt-5', enabled: true, variants: [{ id: 'high' }, { id: 'low' }, { id: 'high' }] },
+                { providerID: 'openai', id: 'disabled-model', enabled: false, variants: [{ id: 'high' }] },
                 { providerID: 'local', id: 'plain' },
             ],
         }))).toEqual({
@@ -220,5 +221,47 @@ while true; do sleep 1; done
             executable: '/definitely/not/opencode',
             useCache: false,
         })).rejects.toThrow('不是目录');
+    });
+
+    test('TTL 缓存命中避免重复 spawn，forceRefresh 与 clearOpenCodeCatalogCache 可强制刷新', async () => {
+        const directory = mkdtempSync(join(tmpdir(), 'supertask-catalog-cache-'));
+        temporaryDirectories.push(directory);
+        const executable = join(directory, 'fake-opencode');
+        const counter = join(directory, 'api-calls');
+        writeFileSync(executable, `#!/bin/sh
+[ "$1" = "--version" ] && { echo "opencode v2.4.3"; exit 0; }
+echo 1 >> ${JSON.stringify(counter)}
+if [ "$1 $2" = "api model.list" ]; then
+  printf '{"data":[{"providerID":"openai","id":"gpt-5","enabled":true},{"providerID":"openai","id":"off","enabled":false}]}'
+elif [ "$1 $2" = "api agent.list" ]; then
+  printf '{"data":[{"id":"build","mode":"primary"}]}'
+else
+  exit 2
+fi
+`, { mode: 0o755 });
+        chmodSync(executable, 0o755);
+
+        const first = await loadOpenCodeCatalog(directory, { executable });
+        const second = await loadOpenCodeCatalog(directory, { executable });
+        expect(first).toEqual(second);
+        expect(first.models).toEqual(['openai/gpt-5']);
+        const callsAfterCacheHit = readFileSync(counter, 'utf8').trim().split('\n').length;
+        expect(callsAfterCacheHit).toBe(2); // model.list + agent.list once
+
+        await loadOpenCodeCatalog(directory, { executable, forceRefresh: true });
+        const callsAfterRefresh = readFileSync(counter, 'utf8').trim().split('\n').length;
+        expect(callsAfterRefresh).toBe(4);
+
+        // forceRefresh 更新了缓存，紧随其后的调用再次命中缓存
+        await loadOpenCodeCatalog(directory, { executable });
+        expect(readFileSync(counter, 'utf8').trim().split('\n').length).toBe(4);
+
+        clearOpenCodeCatalogCache();
+        await loadOpenCodeCatalog(directory, { executable, ttlMs: 25 });
+        expect(readFileSync(counter, 'utf8').trim().split('\n').length).toBe(6);
+
+        await Bun.sleep(40);
+        await loadOpenCodeCatalog(directory, { executable });
+        expect(readFileSync(counter, 'utf8').trim().split('\n').length).toBe(8);
     });
 });

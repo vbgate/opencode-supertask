@@ -18,6 +18,8 @@ export interface OpenCodeRunTarget {
     model: string | null;
     variant: string | null;
     prompt: string;
+    title?: string | null;
+    archived?: boolean;
 }
 
 /** 当前 OpenCode 版本无法表达的任务配置；重试不会改变结果。 */
@@ -136,6 +138,9 @@ export function buildOpenCodeRunArgs(major: OpenCodeMajor, input: OpenCodeRunTar
     }
     const args = ['run', '--standalone', '--agent', target.agent, '--format', 'json'];
     if (target.model) args.push('-m', target.variant ? `${target.model}#${target.variant}` : target.model);
+    const title = target.title?.replace(/\s+/g, ' ').trim();
+    if (title) args.push('--title', title);
+    if (target.archived === true) args.push('--archived');
     args.push(target.prompt);
     return args;
 }

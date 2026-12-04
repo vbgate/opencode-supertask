@@ -7,24 +7,30 @@
  */
 
 import { type Plugin, type ToolContext, tool } from "@opencode-ai/plugin";
-import { TaskService } from "@core/services/task.service";
+import { TaskService, type EditableTaskUpdate, type TaskCloneOverrides } from "@core/services/task.service";
+import { TaskRunService } from "@core/services/task-run.service";
 import { TaskTemplateService } from "@core/services/task-template.service";
-import { getDb, sqlite } from "@core/db";
+import { DB_FILE_PATH, getDb, sqlite } from "@core/db";
 import { parseDuration } from "@core/duration";
 import { compareSemanticVersions } from "@core/semver";
-import { MANAGED_RUN_ENV, MANAGED_RUN_ENV_VALUE } from "@core/launch-protocol";
-import { ensureGateway, getGatewayDiagnostic, getPackageVersion, upgrade as pm2Upgrade } from "../src/daemon/pm2";
-import {
-    getGlobalCliDiagnostic,
-    getLatestVersion,
-    getOpenCodePluginDiagnostic,
-    installPluginVersion,
-    isVersionConverged,
-    updateGlobalCli,
-} from "../src/daemon/update";
+import { getPackageVersion } from "@core/package-version";
+import { ensureGateway } from "../src/daemon/pm2";
+import { executeUpgrade } from "../src/daemon/update";
+import { wakeGateway } from "../src/cli/gateway-wake";
+
+const DEFAULT_PROMPT_PREVIEW_CHARS = 240;
+const DEFAULT_SUMMARY_CHARS = 240;
+const DEFAULT_GET_LOG_TAIL_CHARS = 2_000;
+const DEFAULT_LOGS_TAIL_LINES = 80;
+const DEFAULT_LOGS_TAIL_CHARS = 8_000;
 
 let _initialized = false;
 let _writeBlockedReason: string | null = null;
+
+export function resetPluginInitStateForTest(): void {
+    _initialized = false;
+    _writeBlockedReason = null;
+}
 
 function readyGatewayVersion(): { fresh: boolean; version: string | null } {
     const lockRow = sqlite.prepare(
@@ -46,12 +52,14 @@ export function shouldAttemptGatewayReplacement(
 }
 
 function ensureInit() {
-    if (_initialized) return;
+    if (_initialized && _writeBlockedReason === null) return;
 
     try {
         getDb();
     } catch (err) {
-        console.error("[supertask] DB init failed:", err instanceof Error ? err.message : String(err));
+        const message = err instanceof Error ? err.message : String(err);
+        _writeBlockedReason = `DB init failed: ${message}`;
+        console.error("[supertask] DB init failed:", message);
         return;
     }
 
@@ -60,14 +68,15 @@ function ensureInit() {
     try {
         initialReady = readyGatewayVersion();
         if (initialReady.fresh && initialReady.version === expectedVersion) {
+            _writeBlockedReason = null;
             _initialized = true;
             return;
         }
         // 锁中记录的是最近一次就绪的 Gateway 版本。即使它此刻不新鲜（崩溃重启或恢复窗口），
         // 旧插件也不得自动替换更新版本的 Gateway；显式 supertask install/upgrade 才能切换版本。
+        // 不永久锁死 _initialized，以便 Gateway 恢复到匹配版本后自愈。
         if (initialReady.version !== null && !shouldAttemptGatewayReplacement(expectedVersion, initialReady.version)) {
             _writeBlockedReason = `Gateway 版本 ${initialReady.version} 与当前插件 ${expectedVersion} 不一致；请重启 OpenCode 或显式执行 supertask upgrade`;
-            _initialized = true;
             return;
         }
     } catch {}
@@ -78,20 +87,25 @@ function ensureInit() {
             if (initialReady.fresh) {
                 _writeBlockedReason = `Gateway 版本 ${initialReady.version ?? "unknown"} 与插件 ${expectedVersion} 不一致，且未安装 pm2 无法安全替换`;
             } else {
+                _writeBlockedReason = null;
+                _initialized = true;
                 console.warn("[supertask] Gateway 未自动启动：未安装 pm2。运行 `supertask install` 启用常驻执行，或运行 `supertask gateway` 前台启动。");
             }
         } else {
             const current = readyGatewayVersion();
-            if (!current.fresh || current.version !== expectedVersion) {
+            if (current.fresh && current.version === expectedVersion) {
+                _writeBlockedReason = null;
+                _initialized = true;
+            } else {
                 _writeBlockedReason = `Gateway 就绪版本 ${current.version ?? "unknown"} 与插件 ${expectedVersion} 不一致`;
             }
         }
     } catch (error) {
+        // 瞬态异常（例如管理锁竞争或 Gateway 正在重启）不置 _initialized = true，
+        // 后续写调用将重新探测 readyGatewayVersion() 并自愈。
         _writeBlockedReason = error instanceof Error ? error.message : String(error);
         console.error("[supertask] Gateway init failed:", _writeBlockedReason);
     }
-
-    _initialized = true;
 }
 
 function assertRuntimeWritable(): void {
@@ -101,22 +115,121 @@ function assertRuntimeWritable(): void {
     }
 }
 
+function truncateText(value: string, maxChars: number): string {
+    const normalized = value.replace(/\s+/g, " ").trim();
+    if (normalized.length <= maxChars) return normalized;
+    return `${normalized.slice(0, Math.max(0, maxChars - 1))}…`;
+}
+
+function truncateTail(value: string | null | undefined, maxChars: number): { text: string | null; truncated: boolean } {
+    if (!value) return { text: null, truncated: false };
+    if (value.length <= maxChars) return { text: value, truncated: false };
+    return { text: value.slice(-maxChars), truncated: true };
+}
+
+function extractExitCode(status: string | null | undefined, log: string | null | undefined): number | null {
+    if (status === "done") return 0;
+    if (!log) return null;
+    const match = /opencode 退出码 (\d+)/.exec(log);
+    return match ? Number(match[1]) : null;
+}
+
+function extractResultSummary(
+    log: string | null | undefined,
+    options: { maxChars?: number; preferPlainError?: boolean } = {},
+): string | null {
+    const maxChars = options.maxChars ?? DEFAULT_SUMMARY_CHARS;
+    if (!log?.trim()) return null;
+    let lastError: string | null = null;
+    let lastText: string | null = null;
+    const plainLines: string[] = [];
+
+    for (const rawLine of log.split("\n")) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        if (line.startsWith("{")) {
+            try {
+                const parsed = JSON.parse(line) as {
+                    type?: unknown;
+                    error?: unknown;
+                    message?: unknown;
+                    part?: {
+                        type?: unknown;
+                        text?: unknown;
+                        error?: unknown;
+                        state?: { status?: unknown; error?: unknown };
+                    };
+                };
+                if (parsed.type === "supertask_command" || parsed.type === "step_start" || parsed.type === "step_finish") {
+                    continue;
+                }
+                if (parsed.type === "text" && parsed.part?.type === "text" && typeof parsed.part.text === "string" && parsed.part.text.trim()) {
+                    lastText = parsed.part.text;
+                    continue;
+                }
+                const err = parsed.error
+                    ?? parsed.part?.error
+                    ?? (parsed.part?.state?.status === "error" ? parsed.part.state.error : undefined);
+                if (typeof err === "string" && err.trim()) {
+                    lastError = err;
+                } else if (err && typeof err === "object" && "message" in err && typeof (err as { message?: unknown }).message === "string") {
+                    lastError = (err as { message: string }).message;
+                } else if (parsed.type === "error" && typeof parsed.message === "string" && parsed.message.trim()) {
+                    lastError = parsed.message;
+                }
+                continue;
+            } catch {
+                // Skip truncated JSON fragment produced by preview slicing.
+                continue;
+            }
+        }
+        plainLines.push(line);
+    }
+
+    const lastPlain = plainLines.length > 0 ? plainLines[plainLines.length - 1] : null;
+    const candidate = options.preferPlainError
+        ? (lastError ?? lastPlain ?? lastText)
+        : (lastError ?? lastText ?? lastPlain);
+    return candidate ? truncateText(candidate, maxChars) : null;
+}
+
+function sliceTailLog(
+    content: string,
+    tailLines: number,
+    tailChars: number,
+): { log: string; totalLength: number; truncated: boolean } {
+    const totalLength = content.length;
+    if (!content) return { log: "", totalLength: 0, truncated: false };
+    const lines = content.split("\n");
+    let sliced = lines.length > tailLines ? lines.slice(-tailLines).join("\n") : content;
+    let truncated = lines.length > tailLines;
+    if (sliced.length > tailChars) {
+        sliced = sliced.slice(-tailChars);
+        truncated = true;
+    }
+    return { log: sliced, totalLength, truncated };
+}
+
+async function notifyGateway(reason: string): Promise<void> {
+    await wakeGateway(reason, { dbPath: DB_FILE_PATH });
+}
+
 const SYSTEM_INSTRUCTION = `
 ## SuperTask 任务队列系统
 
-当前环境已安装 SuperTask 任务队列插件。你可以通过以下工具管理任务：
+当前环境已安装 SuperTask 任务队列插件（所有工具自动锁定当前 OpenCode 项目目录）。你可以通过以下工具管理任务：
 
 ### 核心工作流
 
-1. **创建任务**: 用 \`supertask_add\` 创建任务到队列，Gateway 会自动调度执行
-2. **查看状态**: 用 \`supertask_status\` 查看队列统计，\`supertask_list\` 查看任务列表
-3. **重试/管理**: 用 \`supertask_retry\` 重试失败任务，\`supertask_get\` 查看详情
+1. **创建与复用**: 用 \`supertask_add\` 创建任务、\`supertask_clone\` 克隆既有任务再跑、\`supertask_schedule\` 创建定时模板
+2. **查看与排障**: 用 \`supertask_status\` 查看统计、\`supertask_list\` 查看精简列表、\`supertask_get\` 查看详情与最新执行摘要、\`supertask_logs\` 按需读取执行尾部日志
+3. **调整与恢复**: 用 \`supertask_edit\` 修改未完成任务、\`supertask_cancel\` 取消任务、\`supertask_retry\` 重试失败任务
 
 ### 何时使用
 
 - 当用户说"帮我创建一个任务"、"把这个做成定时任务"时，使用 \`supertask_add\` 或 \`supertask_schedule\`
-- 当用户问"任务进展如何"时，用 \`supertask_status\` 和 \`supertask_list\`
-- 当用户说"重试失败的任务"时，用 \`supertask_retry\`
+- 当用户问"任务进展如何"时，用 \`supertask_status\` 和 \`supertask_list\`；需要排查失败原因时用 \`supertask_get\` 和 \`supertask_logs\`
+- 当用户说"重试失败的任务"、"取消/修改/克隆某个任务"时，分别使用 \`supertask_retry\`、\`supertask_cancel\`、\`supertask_edit\`、\`supertask_clone\`
 
 ### 批次、并发与依赖
 
@@ -165,12 +278,12 @@ const TOOLS = {
     // 创建任务
     supertask_add: defineTool({
         description:
-            "创建新任务到持久队列。跨项目的相同非空 batchId 任务全局严格串行，不同批次可在全局并发上限内并行；dependsOn 用于表达必须完成的先后关系。返回任务 ID。任务按 urgency、importance、createdAt、id 的顺序调度。",
+            "在当前 OpenCode 项目目录创建新任务到持久队列。跨项目的相同非空 batchId 任务全局严格串行，不同批次可在全局并发上限内并行；dependsOn 用于表达必须完成的先后关系。返回任务 ID。任务按 urgency、importance、createdAt、id 的顺序调度。",
         args: {
             name: tool.schema.string().trim().min(1).describe("任务名称（人类可读）"),
-            agent: tool.schema.string().trim().min(1).describe("执行的 Agent 名称，如 localize-gen, course-gen"),
+            agent: tool.schema.string().trim().min(1).describe("执行的 Agent 名称，如 build、localize-gen"),
             prompt: tool.schema.string().trim().min(1).describe("发送给 Agent 的完整提示词"),
-            model: tool.schema.string().optional().describe("使用的模型，如 gemini-2.5-pro"),
+            model: tool.schema.string().optional().describe("使用的模型，如 openai/gpt-5"),
             variant: tool.schema.string().trim().min(1).max(128).optional().describe("模型 variant，如 low、high、xhigh；仅在模型支持时使用"),
             category: tool.schema.enum(["translate", "generate", "review", "test", "general"]).optional().describe("任务分类"),
             importance: tool.schema.number().int().min(1).max(5).optional().describe("重要程度 1-5（5 最重要）"),
@@ -180,12 +293,6 @@ const TOOLS = {
             max_retries: tool.schema.number().int().min(0).max(1000).optional().describe("首次执行之外允许的重试次数，默认 3"),
             retry_backoff_ms: tool.schema.number().int().min(0).max(86_400_000).optional().describe("重试退避基础间隔 ms，默认 30000"),
             timeout_ms: tool.schema.number().int().min(1000).max(604_800_000).optional().describe("任务硬超时 ms；未传则使用 Gateway 默认值"),
-            cwd: tool.schema
-                .string()
-                .optional()
-                .describe(
-                    "(已废弃) 工作目录。系统会自动记录提交任务时的 opencode run 启动目录。"
-                ),
         },
         async execute(args, context) {
             try {
@@ -206,6 +313,7 @@ const TOOLS = {
                     retryBackoffMs: args.retry_backoff_ms,
                     timeoutMs: args.timeout_ms,
                 });
+                await notifyGateway("plugin:add");
                 return JSON.stringify({ id: task.id, status: "created" });
             } catch (error) {
                 return JSON.stringify({
@@ -218,14 +326,9 @@ const TOOLS = {
     // 获取下一条任务
     supertask_next: defineTool({
         description:
-            "获取下一个可执行任务。候选包括 pending 和退避到期且 retryCount <= maxRetries 的 failed 任务，按 urgency、importance、createdAt、id 排序，并跳过依赖未完成的任务。",
-        args: {
-            cwd: tool.schema
-                .string()
-                .optional()
-                .describe("项目隔离：传入当前工作目录，只返回该项目的任务"),
-        },
-        async execute(args, context) {
+            "获取当前项目目录的下一个可执行任务（自动锁定当前项目目录）。候选包括 pending 和退避到期且 retryCount <= maxRetries 的 failed 任务，按 urgency、importance、createdAt、id 排序，并跳过依赖未完成的任务。",
+        args: {},
+        async execute(_args, context) {
             try {
                 const task = await TaskService.next({ cwd: context.directory });
                 if (task) {
@@ -254,13 +357,9 @@ const TOOLS = {
 
     // 查看统计
     supertask_status: defineTool({
-        description: "查看当前项目的任务队列统计。传入 batchId 时还返回跨项目的 globalBatch 统计和是否被其他项目占用。",
+        description: "查看当前项目目录的任务队列统计（自动锁定当前项目目录）。传入 batchId 时还返回跨项目的 globalBatch 统计和是否被其他项目占用。",
         args: {
             batchId: tool.schema.string().trim().min(1).optional().describe("按批次筛选；同名批次在所有项目间全局串行"),
-            cwd: tool.schema
-                .string()
-                .optional()
-                .describe("项目隔离：传入当前工作目录，只统计该项目的任务"),
         },
         async execute(args, context) {
             try {
@@ -295,14 +394,10 @@ const TOOLS = {
     // 重试失败任务
     supertask_retry: defineTool({
         description:
-            "重试失败的任务。将 failed 状态重置为 pending，自动清除开始/结束时间。",
+            "重试当前项目目录中失败或死信状态的任务（自动锁定当前项目目录）。将状态重置为 pending 并清零重试计数。",
         args: {
             id: tool.schema.number().int().positive().optional().describe("任务 ID"),
-            batchId: tool.schema.string().optional().describe("批次 ID（批量重试）"),
-            cwd: tool.schema
-                .string()
-                .optional()
-                .describe("项目隔离：传入当前工作目录，只操作该项目的任务"),
+            batchId: tool.schema.string().trim().min(1).optional().describe("批次 ID（批量重试）"),
         },
         async execute(args, context) {
             try {
@@ -310,12 +405,14 @@ const TOOLS = {
                 if (args.id !== undefined) {
                     const task = await TaskService.retry(args.id, { cwd: context.directory });
                     if (task) {
+                        await notifyGateway("plugin:retry");
                         return JSON.stringify({ id: task.id, status: task.status });
                     } else {
                         return JSON.stringify({ error: "Task not found or not failed" });
                     }
                 } else if (args.batchId !== undefined) {
                     const count = await TaskService.retryBatch(args.batchId, { cwd: context.directory });
+                    if (count > 0) await notifyGateway("plugin:retry-batch");
                     return JSON.stringify({ retried: count, batchId: args.batchId });
                 } else {
                     return JSON.stringify({ error: "Please specify id or batchId" });
@@ -328,28 +425,225 @@ const TOOLS = {
         },
     }),
 
-    // 列出最近任务
+    // 取消任务
+    supertask_cancel: defineTool({
+        description:
+            "取消当前项目目录中处于 pending、running 或 failed 状态的任务（自动锁定当前项目目录）。运行中任务会由 Gateway 优雅终止其进程组，并递归收敛依赖它的下游任务。",
+        args: {
+            id: tool.schema.number().int().positive().describe("要取消的任务 ID"),
+        },
+        async execute(args, context) {
+            try {
+                assertRuntimeWritable();
+                const task = await TaskService.cancel(args.id, { cwd: context.directory });
+                if (!task) {
+                    return JSON.stringify({ error: "Task not found or cannot be cancelled" });
+                }
+                await notifyGateway("plugin:cancel");
+                return JSON.stringify({ id: task.id, status: task.status });
+            } catch (error) {
+                return JSON.stringify({
+                    error: error instanceof Error ? error.message : String(error),
+                });
+            }
+        },
+    }),
+
+    // 编辑未完成任务
+    supertask_edit: defineTool({
+        description:
+            "编辑当前项目目录中处于 pending、failed 或 dead_letter 状态的任务（自动锁定当前项目目录；不可修改运行中或终态任务，也不可修改 cwd 或 dependsOn）。",
+        args: {
+            id: tool.schema.number().int().positive().describe("要编辑的任务 ID"),
+            name: tool.schema.string().trim().min(1).optional().describe("新的任务名称"),
+            agent: tool.schema.string().trim().min(1).optional().describe("新的 Agent 名称"),
+            model: tool.schema.string().trim().min(1).optional().describe("新的模型"),
+            variant: tool.schema.string().trim().min(1).max(128).optional().describe("新的模型 variant"),
+            clear_variant: tool.schema.boolean().optional().describe("清空任务级 variant"),
+            prompt: tool.schema.string().trim().min(1).optional().describe("新的提示词"),
+            category: tool.schema.enum(["translate", "generate", "review", "test", "general"]).optional().describe("新的任务分类"),
+            importance: tool.schema.number().int().min(1).max(5).optional().describe("重要程度 1-5"),
+            urgency: tool.schema.number().int().min(1).max(5).optional().describe("紧急程度 1-5"),
+            batchId: tool.schema.string().trim().min(1).optional().describe("新的全局串行批次 ID"),
+            clear_batch: tool.schema.boolean().optional().describe("清空批次 ID"),
+            max_retries: tool.schema.number().int().min(0).max(1000).optional().describe("首次执行之外允许的重试次数"),
+            retry_backoff_ms: tool.schema.number().int().min(0).max(86_400_000).optional().describe("重试退避基础间隔 ms"),
+            timeout_ms: tool.schema.number().int().min(1000).max(604_800_000).optional().describe("任务硬超时 ms"),
+            clear_timeout: tool.schema.boolean().optional().describe("清空任务级超时，改用 Gateway 默认值"),
+        },
+        async execute(args, context) {
+            try {
+                assertRuntimeWritable();
+                if (args.batchId !== undefined && args.clear_batch) {
+                    return JSON.stringify({ error: "batchId 和 clear_batch 不能同时使用" });
+                }
+                if (args.variant !== undefined && args.clear_variant) {
+                    return JSON.stringify({ error: "variant 和 clear_variant 不能同时使用" });
+                }
+                if (args.timeout_ms !== undefined && args.clear_timeout) {
+                    return JSON.stringify({ error: "timeout_ms 和 clear_timeout 不能同时使用" });
+                }
+
+                const update: EditableTaskUpdate = {};
+                if (args.name !== undefined) update.name = args.name;
+                if (args.agent !== undefined) update.agent = args.agent;
+                if (args.model !== undefined) update.model = args.model;
+                if (args.variant !== undefined || args.clear_variant) {
+                    update.variant = args.clear_variant ? null : args.variant;
+                }
+                if (args.prompt !== undefined) update.prompt = args.prompt;
+                if (args.category !== undefined) update.category = args.category;
+                if (args.importance !== undefined) update.importance = args.importance;
+                if (args.urgency !== undefined) update.urgency = args.urgency;
+                if (args.batchId !== undefined || args.clear_batch) {
+                    update.batchId = args.clear_batch ? null : args.batchId;
+                }
+                if (args.max_retries !== undefined) update.maxRetries = args.max_retries;
+                if (args.retry_backoff_ms !== undefined) update.retryBackoffMs = args.retry_backoff_ms;
+                if (args.timeout_ms !== undefined || args.clear_timeout) {
+                    update.timeoutMs = args.clear_timeout ? null : args.timeout_ms;
+                }
+
+                const task = await TaskService.update(args.id, update, { cwd: context.directory });
+                if (!task) {
+                    return JSON.stringify({ error: `Task #${args.id} not found in current project or cannot be edited` });
+                }
+                await notifyGateway("plugin:edit");
+                return JSON.stringify({ id: task.id, status: task.status, updated: true });
+            } catch (error) {
+                return JSON.stringify({
+                    error: error instanceof Error ? error.message : String(error),
+                });
+            }
+        },
+    }),
+
+    // 克隆任务再跑
+    supertask_clone: defineTool({
+        description:
+            "克隆当前项目目录中的任意任务（含已完成、失败或已取消任务）为新的 pending 任务（自动锁定当前项目目录），可选覆盖部分字段。",
+        args: {
+            id: tool.schema.number().int().positive().describe("源任务 ID"),
+            name: tool.schema.string().trim().min(1).optional().describe("新任务名称"),
+            agent: tool.schema.string().trim().min(1).optional().describe("覆盖 Agent 名称"),
+            model: tool.schema.string().trim().min(1).optional().describe("覆盖模型"),
+            variant: tool.schema.string().trim().min(1).max(128).optional().describe("覆盖模型 variant"),
+            clear_variant: tool.schema.boolean().optional().describe("清空 variant"),
+            prompt: tool.schema.string().trim().min(1).optional().describe("覆盖提示词"),
+            category: tool.schema.enum(["translate", "generate", "review", "test", "general"]).optional().describe("覆盖分类"),
+            importance: tool.schema.number().int().min(1).max(5).optional().describe("覆盖重要程度 1-5"),
+            urgency: tool.schema.number().int().min(1).max(5).optional().describe("覆盖紧急程度 1-5"),
+            batchId: tool.schema.string().trim().min(1).optional().describe("覆盖全局串行批次 ID"),
+            clear_batch: tool.schema.boolean().optional().describe("清空批次 ID"),
+            dependsOn: tool.schema.number().int().positive().optional().describe("设置新任务的依赖任务 ID"),
+            max_retries: tool.schema.number().int().min(0).max(1000).optional().describe("覆盖最大重试次数"),
+            retry_backoff_ms: tool.schema.number().int().min(0).max(86_400_000).optional().describe("覆盖重试退避基础间隔 ms"),
+            timeout_ms: tool.schema.number().int().min(1000).max(604_800_000).optional().describe("覆盖任务硬超时 ms"),
+            clear_timeout: tool.schema.boolean().optional().describe("清空任务级超时"),
+        },
+        async execute(args, context) {
+            try {
+                assertRuntimeWritable();
+                if (args.batchId !== undefined && args.clear_batch) {
+                    return JSON.stringify({ error: "batchId 和 clear_batch 不能同时使用" });
+                }
+                if (args.variant !== undefined && args.clear_variant) {
+                    return JSON.stringify({ error: "variant 和 clear_variant 不能同时使用" });
+                }
+                if (args.timeout_ms !== undefined && args.clear_timeout) {
+                    return JSON.stringify({ error: "timeout_ms 和 clear_timeout 不能同时使用" });
+                }
+
+                const overrides: TaskCloneOverrides = {};
+                if (args.name !== undefined) overrides.name = args.name;
+                if (args.agent !== undefined) overrides.agent = args.agent;
+                if (args.model !== undefined) overrides.model = args.model;
+                if (args.variant !== undefined || args.clear_variant) {
+                    overrides.variant = args.clear_variant ? null : args.variant;
+                }
+                if (args.prompt !== undefined) overrides.prompt = args.prompt;
+                if (args.category !== undefined) overrides.category = args.category;
+                if (args.importance !== undefined) overrides.importance = args.importance;
+                if (args.urgency !== undefined) overrides.urgency = args.urgency;
+                if (args.batchId !== undefined || args.clear_batch) {
+                    overrides.batchId = args.clear_batch ? null : args.batchId;
+                }
+                if (args.dependsOn !== undefined) overrides.dependsOn = args.dependsOn;
+                if (args.max_retries !== undefined) overrides.maxRetries = args.max_retries;
+                if (args.retry_backoff_ms !== undefined) overrides.retryBackoffMs = args.retry_backoff_ms;
+                if (args.timeout_ms !== undefined || args.clear_timeout) {
+                    overrides.timeoutMs = args.clear_timeout ? null : args.timeout_ms;
+                }
+
+                const cloned = await TaskService.clone(args.id, overrides, { cwd: context.directory });
+                if (!cloned) {
+                    return JSON.stringify({ error: "Task not found" });
+                }
+                await notifyGateway("plugin:clone");
+                return JSON.stringify({
+                    id: cloned.id,
+                    clonedFrom: args.id,
+                    status: cloned.status,
+                });
+            } catch (error) {
+                return JSON.stringify({
+                    error: error instanceof Error ? error.message : String(error),
+                });
+            }
+        },
+    }),
+
+    // 列出最近任务（精简摘要，不返回 64KB resultLog）
     supertask_list: defineTool({
-        description: "列出最近的任务。支持按状态筛选，按创建时间倒序。",
+        description:
+            "列出当前项目目录最近的任务精简摘要（自动锁定当前项目目录，不返回巨型 resultLog；需要详细日志请调用 supertask_get 或 supertask_logs）。支持按状态、批次、Agent 和关键词筛选，按创建时间倒序。",
         args: {
             status: tool.schema
                 .enum(["pending", "running", "done", "failed", "dead_letter", "cancelled"])
                 .optional()
                 .describe("按状态筛选"),
+            batchId: tool.schema.string().trim().min(1).optional().describe("按批次 ID 筛选"),
+            agent: tool.schema.string().trim().min(1).optional().describe("按 Agent 名称筛选"),
+            search: tool.schema.string().trim().min(1).optional().describe("按名称、提示词、批次或任务 ID 搜索"),
             limit: tool.schema.number().int().min(1).max(1000).optional().describe("返回数量，默认 20"),
-            cwd: tool.schema
-                .string()
-                .optional()
-                .describe("项目隔离：传入当前工作目录，只返回该项目的任务"),
         },
         async execute(args, context) {
             try {
-                const tasks = await TaskService.list({
+                const tasks = await TaskService.listCompact({
                     status: args.status,
+                    batchId: args.batchId,
+                    agent: args.agent,
+                    search: args.search,
                     cwd: context.directory,
                     limit: args.limit ?? 20,
                 });
-                return JSON.stringify(tasks);
+                const compact = tasks.map((task) => ({
+                    id: task.id,
+                    name: task.name,
+                    title: task.name,
+                    status: task.status,
+                    agent: task.agent,
+                    model: task.model,
+                    variant: task.variant,
+                    category: task.category,
+                    importance: task.importance,
+                    urgency: task.urgency,
+                    batchId: task.batchId,
+                    dependsOn: task.dependsOn,
+                    retryCount: task.retryCount,
+                    maxRetries: task.maxRetries,
+                    retryAfter: task.retryAfter,
+                    templateId: task.templateId,
+                    createdAt: task.createdAt,
+                    startedAt: task.startedAt,
+                    finishedAt: task.finishedAt,
+                    promptPreview: truncateText(task.prompt, DEFAULT_PROMPT_PREVIEW_CHARS),
+                    hasResultLog: task.hasResultLog,
+                    resultSummary: extractResultSummary(task.resultLogPreview, {
+                        preferPlainError: task.status === "failed" || task.status === "dead_letter",
+                    }),
+                }));
+                return JSON.stringify(compact);
             } catch (error) {
                 return JSON.stringify({
                     error: error instanceof Error ? error.message : String(error),
@@ -360,32 +654,149 @@ const TOOLS = {
 
     // 获取指定任务详情
     supertask_get: defineTool({
-        description: "获取指定 ID 的任务详情。",
+        description:
+            "获取当前项目目录指定 ID 的任务完整排障详情（自动锁定当前项目目录），包含配置、重试状态、时间戳、结果摘要、截断尾部日志和最新一次执行记录（sessionId/exitCode/durationMs）。",
         args: {
             id: tool.schema.number().int().positive().describe("任务 ID"),
-            cwd: tool.schema
-                .string()
-                .optional()
-                .describe("项目隔离：传入当前工作目录，只返回该项目的任务"),
+            log_tail_chars: tool.schema.number().int().min(200).max(16_000).optional().describe("返回的尾部日志最大字符数，默认 2000"),
         },
         async execute(args, context) {
             try {
                 const task = await TaskService.getById(args.id, { cwd: context.directory });
-                if (task) {
-                    return JSON.stringify({
-                        id: task.id,
-                        name: task.name,
-                        agent: task.agent,
-                        model: task.model,
-                        variant: task.variant,
-                        prompt: task.prompt,
-                        cwd: task.cwd,
-                        category: task.category,
-                        status: task.status,
-                    });
-                } else {
+                if (!task) {
                     return JSON.stringify({ error: "Task not found" });
                 }
+                const latestRun = await TaskRunService.getLatestByTaskId(task.id);
+                const rawLog = latestRun?.log ?? task.resultLog;
+                const { text: resultLog, truncated: resultLogTruncated } = truncateTail(
+                    rawLog,
+                    args.log_tail_chars ?? DEFAULT_GET_LOG_TAIL_CHARS,
+                );
+                const durationMs = latestRun?.startedAt && latestRun?.finishedAt
+                    ? Math.max(0, latestRun.finishedAt.getTime() - latestRun.startedAt.getTime())
+                    : null;
+
+                return JSON.stringify({
+                    id: task.id,
+                    name: task.name,
+                    title: task.name,
+                    status: task.status,
+                    prompt: task.prompt,
+                    agent: task.agent,
+                    model: task.model,
+                    variant: task.variant,
+                    cwd: task.cwd,
+                    category: task.category,
+                    importance: task.importance,
+                    urgency: task.urgency,
+                    batchId: task.batchId,
+                    dependsOn: task.dependsOn,
+                    retryCount: task.retryCount,
+                    maxRetries: task.maxRetries,
+                    retryBackoffMs: task.retryBackoffMs,
+                    retryAfter: task.retryAfter,
+                    timeoutMs: task.timeoutMs,
+                    templateId: task.templateId,
+                    scheduledAt: task.scheduledAt,
+                    createdAt: task.createdAt,
+                    startedAt: task.startedAt,
+                    finishedAt: task.finishedAt,
+                    resultSummary: extractResultSummary(rawLog, {
+                        preferPlainError: task.status === "failed" || task.status === "dead_letter",
+                    }),
+                    resultLog,
+                    resultLogTruncated,
+                    latestRun: latestRun
+                        ? {
+                            id: latestRun.id,
+                            status: latestRun.status,
+                            sessionId: latestRun.sessionId,
+                            model: latestRun.model,
+                            variant: latestRun.variant,
+                            startedAt: latestRun.startedAt,
+                            finishedAt: latestRun.finishedAt,
+                            exitCode: extractExitCode(latestRun.status, latestRun.log),
+                            durationMs,
+                        }
+                        : null,
+                });
+            } catch (error) {
+                return JSON.stringify({
+                    error: error instanceof Error ? error.message : String(error),
+                });
+            }
+        },
+    }),
+
+    // 按需读取任务或执行记录尾部日志
+    supertask_logs: defineTool({
+        description:
+            "按需读取当前项目目录任务的最新执行日志或指定 runId 的尾部日志（自动锁定当前项目目录），默认限制尾部行数与字符数以防撑爆上下文。",
+        args: {
+            id: tool.schema.number().int().positive().optional().describe("任务 ID（未传 runId 时自动读取该任务最新一次执行记录）"),
+            runId: tool.schema.number().int().positive().optional().describe("指定执行记录 run ID"),
+            tail_lines: tool.schema.number().int().min(1).max(500).optional().describe("尾部最大行数，默认 80"),
+            tail_chars: tool.schema.number().int().min(100).max(32_000).optional().describe("尾部最大字符数，默认 8000"),
+        },
+        async execute(args, context) {
+            try {
+                if (args.id === undefined && args.runId === undefined) {
+                    return JSON.stringify({ error: "Please specify id or runId" });
+                }
+                const tailLines = args.tail_lines ?? DEFAULT_LOGS_TAIL_LINES;
+                const tailChars = args.tail_chars ?? DEFAULT_LOGS_TAIL_CHARS;
+
+                if (args.runId !== undefined) {
+                    const slice = await TaskRunService.getLogById(args.runId, { tailLines });
+                    if (!slice) return JSON.stringify({ error: "Run not found" });
+                    if (args.id !== undefined && slice.taskId !== args.id) {
+                        return JSON.stringify({ error: "Run does not belong to the specified task" });
+                    }
+                    const owner = await TaskService.getById(slice.taskId, { cwd: context.directory });
+                    if (!owner) return JSON.stringify({ error: "Run not found" });
+
+                    const capped = slice.log.length > tailChars;
+                    return JSON.stringify({
+                        taskId: slice.taskId,
+                        runId: slice.id,
+                        status: slice.status,
+                        sessionId: slice.sessionId,
+                        totalLength: slice.totalLength,
+                        truncated: slice.truncated || capped,
+                        log: capped ? slice.log.slice(-tailChars) : slice.log,
+                    });
+                }
+
+                const task = await TaskService.getById(args.id!, { cwd: context.directory });
+                if (!task) return JSON.stringify({ error: "Task not found" });
+
+                const latestMeta = (await TaskRunService.getLatestMetaByTaskIds([task.id], { includePreview: false })).get(task.id);
+                if (latestMeta) {
+                    const slice = await TaskRunService.getLogById(latestMeta.id, { tailLines });
+                    if (slice) {
+                        const capped = slice.log.length > tailChars;
+                        return JSON.stringify({
+                            taskId: task.id,
+                            runId: slice.id,
+                            status: slice.status,
+                            sessionId: slice.sessionId,
+                            totalLength: slice.totalLength,
+                            truncated: slice.truncated || capped,
+                            log: capped ? slice.log.slice(-tailChars) : slice.log,
+                        });
+                    }
+                }
+
+                const fallback = sliceTailLog(task.resultLog ?? "", tailLines, tailChars);
+                return JSON.stringify({
+                    taskId: task.id,
+                    runId: null,
+                    status: task.status,
+                    sessionId: null,
+                    totalLength: fallback.totalLength,
+                    truncated: fallback.truncated,
+                    log: fallback.log,
+                });
             } catch (error) {
                 return JSON.stringify({
                     error: error instanceof Error ? error.message : String(error),
@@ -397,7 +808,7 @@ const TOOLS = {
     // 创建调度模板
     supertask_schedule: defineTool({
         description:
-            "创建调度模板，用于定时/延迟/循环执行任务。支持 cron 表达式、一次性延迟和固定间隔循环。Gateway 会按模板自动生成任务到队列。",
+            "在当前 OpenCode 项目目录创建调度模板，用于定时/延迟/循环执行任务。支持 cron 表达式、一次性延迟和固定间隔循环。Gateway 会按模板自动生成任务到队列。",
         args: {
             name: tool.schema.string().trim().min(1).describe("模板名称"),
             agent: tool.schema.string().trim().min(1).describe("执行的 Agent 名称"),
@@ -429,7 +840,7 @@ const TOOLS = {
                 }
                 const scheduleType = args.schedule.type;
 
-                let cronExpr = args.schedule.cron_expr;
+                const cronExpr = args.schedule.cron_expr;
                 let intervalMs: number | null = null;
                 let runAt: number | null = null;
 
@@ -468,6 +879,7 @@ const TOOLS = {
                     retryBackoffMs: args.retry_backoff_ms,
                     timeoutMs: args.timeout_ms,
                 });
+                await notifyGateway("plugin:schedule");
                 return JSON.stringify({
                     id: tmpl.id,
                     status: "created",
@@ -488,94 +900,66 @@ const TOOLS = {
             "升级 SuperTask 插件。通过 OpenCode 刷新插件缓存，校验新版构建产物后重启 Gateway。当用户说'升级插件'、'更新 supertask'、'upgrade'时使用。",
         args: {},
         async execute() {
-            if (process.env[MANAGED_RUN_ENV] === MANAGED_RUN_ENV_VALUE) {
-                return JSON.stringify({
-                    success: false,
-                    error: "Gateway 管理的队列任务不能升级 SuperTask，否则会终止承载当前任务的 Gateway。",
-                    hint: "请从外部终端执行 `supertask upgrade`，或在非队列 OpenCode 会话中调用升级工具。",
-                });
-            }
-            try {
-                const previousVersion = getPackageVersion();
-                const targetVersion = getLatestVersion();
-                const plugin = getOpenCodePluginDiagnostic();
-                const cli = getGlobalCliDiagnostic();
-                const gateway = getGatewayDiagnostic();
-                if (isVersionConverged(targetVersion, {
-                    packageVersion: previousVersion,
-                    plugin,
-                    cli,
-                    gateway,
-                })) {
+            const result = executeUpgrade({
+                fallbackPreviousVersion: getPackageVersion(),
+                onStage: (stage) => {
+                    if (stage === "installing-plugin") {
+                        console.log("[supertask] Updating OpenCode plugin cache...");
+                    }
+                },
+            });
+
+            switch (result.status) {
+                case "blocked":
+                    return JSON.stringify({
+                        success: false,
+                        error: result.error,
+                        hint: "请从外部终端执行 `supertask upgrade`，或在非队列 OpenCode 会话中调用升级工具。",
+                    });
+                case "up-to-date":
                     return JSON.stringify({
                         success: true,
                         upToDate: true,
-                        before: targetVersion,
-                        after: targetVersion,
+                        before: result.before,
+                        after: result.after,
                         restarted: false,
-                        cli,
-                        message: `SuperTask 已是最新版本 ${targetVersion}，Gateway 未重启。`,
+                        cli: result.cli,
+                        message: `SuperTask 已是最新版本 ${result.targetVersion}，Gateway 未重启。`,
                     });
-                }
-                console.log("[supertask] Updating OpenCode plugin cache...");
-                let installed: { gatewayEntry: string; version: string };
-                try {
-                    installed = installPluginVersion(targetVersion);
-                } catch (updateError) {
-                    let detail = updateError instanceof Error ? updateError.message : String(updateError);
-                    try {
-                        installPluginVersion(previousVersion);
-                    } catch (rollbackError) {
-                        detail += `; OpenCode 插件回滚失败: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`;
-                    }
+                case "upgraded":
                     return JSON.stringify({
-                        success: false,
-                        error: detail,
-                        hint: "Query npm dist-tags.latest, then install that exact version with opencode plugin.",
+                        success: true,
+                        before: result.before,
+                        after: result.after,
+                        restarted: result.restarted,
+                        cli: result.cli,
+                        message: `SuperTask 已从 ${result.before ?? "unknown"} 升级到 ${result.after}，Gateway 已重启，全局 CLI 已同步或本机未安装 CLI。请重启 opencode 以加载新版插件。`,
                     });
-                }
-                let result: ReturnType<typeof pm2Upgrade>;
-                try {
-                    result = pm2Upgrade(installed);
-                } catch (upgradeError) {
-                    try {
-                        if (previousVersion !== installed.version) {
-                            installPluginVersion(previousVersion);
-                        }
-                    } catch (rollbackError) {
-                        const original = upgradeError instanceof Error ? upgradeError.message : String(upgradeError);
-                        const rollback = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
-                        throw new Error(`${original}; Gateway 已回滚，但 OpenCode 插件回滚失败: ${rollback}`);
-                    }
-                    throw upgradeError;
-                }
-                let cliUpdate: ReturnType<typeof updateGlobalCli>;
-                try {
-                    cliUpdate = updateGlobalCli(result.after);
-                } catch (cliError) {
+                case "partial":
                     return JSON.stringify({
                         success: false,
                         partial: true,
                         before: result.before,
                         after: result.after,
                         restarted: result.restarted,
-                        error: `插件和 Gateway 已升级，但全局 CLI 更新失败：${cliError instanceof Error ? cliError.message : String(cliError)}`,
+                        error: `插件和 Gateway 已升级，但全局 CLI 更新失败：${result.cliError}`,
                         hint: `请执行 npm install -g opencode-supertask@${result.after} 或 bun add -g opencode-supertask@${result.after}，然后运行 supertask doctor。`,
                     });
+                case "failed": {
+                    let detail = result.error;
+                    if (result.pluginRollbackError) {
+                        detail += result.phase === "gateway-restart"
+                            ? `; Gateway 已回滚，但 OpenCode 插件回滚失败: ${result.pluginRollbackError}`
+                            : `; OpenCode 插件回滚失败: ${result.pluginRollbackError}`;
+                    }
+                    return JSON.stringify({
+                        success: false,
+                        error: detail,
+                        ...(result.phase === "plugin-install"
+                            ? { hint: "Query npm dist-tags.latest, then install that exact version with opencode plugin." }
+                            : {}),
+                    });
                 }
-                return JSON.stringify({
-                    success: true,
-                    before: result.before,
-                    after: result.after,
-                    restarted: result.restarted,
-                    cli: cliUpdate,
-                    message: `SuperTask 已从 ${result.before ?? "unknown"} 升级到 ${result.after}，Gateway 已重启，全局 CLI 已同步或本机未安装 CLI。请重启 opencode 以加载新版插件。`,
-                });
-            } catch (error) {
-                return JSON.stringify({
-                    success: false,
-                    error: error instanceof Error ? error.message : String(error),
-                });
             }
         },
     }),
@@ -587,7 +971,7 @@ export const SuperTaskPlugin: Plugin = async () => {
             ensureInit();
         },
 
-        async "experimental.chat.system.transform"(input, output) {
+        async "experimental.chat.system.transform"(_input, output) {
             output.system.push(SYSTEM_INSTRUCTION);
         },
 

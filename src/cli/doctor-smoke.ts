@@ -1,7 +1,9 @@
 import { randomUUID } from 'crypto';
 import { resolve } from 'path';
+import { DB_FILE_PATH } from '@core/db';
 import { TaskService } from '@core/services/task.service';
 import { TaskRunService } from '@core/services/task-run.service';
+import { wakeGateway } from './gateway-wake';
 
 export interface DoctorSmokeOptions {
     agent: string;
@@ -76,6 +78,7 @@ export async function runDoctorSmoke(options: DoctorSmokeOptions): Promise<Docto
         retryBackoffMs: 0,
         timeoutMs: options.timeoutMs,
     });
+    await wakeGateway('doctor:smoke', { dbPath: DB_FILE_PATH });
     const deadline = startedAt + options.timeoutMs;
     const pollIntervalMs = Math.max(10, options.pollIntervalMs ?? 250);
 
