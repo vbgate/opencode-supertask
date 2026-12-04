@@ -22,7 +22,10 @@ import {
 import { homedir, tmpdir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { compareSemanticVersions, isSemanticVersion } from '@core/semver';
+import { MANAGED_RUN_ENV, MANAGED_RUN_ENV_VALUE } from '@core/launch-protocol';
 import { detectOpenCodeVersionSync, openCodeExecutable } from '@core/opencode-cli';
+import { getPackageVersion } from '@core/package-version';
+import { getGatewayDiagnostic, upgrade as upgradeGateway } from './pm2';
 
 const PACKAGE_NAME = 'opencode-supertask';
 
@@ -612,4 +615,223 @@ export function installPluginVersion(version: string): InstalledPlugin {
 
 export function installLatestPlugin(): InstalledPlugin {
     return installPluginVersion(getLatestVersion());
+}
+
+export type UpgradeStage =
+    | 'checking'
+    | 'installing-plugin'
+    | 'restarting-gateway'
+    | 'updating-cli';
+
+export interface ExecuteUpgradeDeps {
+    isManagedRun: () => boolean;
+    getPackageVersion: () => string;
+    getLatestVersion: () => string;
+    getOpenCodePluginDiagnostic: () => OpenCodePluginDiagnostic;
+    getGlobalCliDiagnostic: () => GlobalCliDiagnostic;
+    getGatewayDiagnostic: () => UpgradeConvergenceState['gateway'];
+    resolveInstalledPlugin: () => Pick<InstalledPlugin, 'version'>;
+    installPluginVersion: (version: string) => Pick<InstalledPlugin, 'gatewayEntry' | 'version'>;
+    upgradeGateway: (target: {
+        gatewayEntry: string;
+        version: string;
+    }) => { before: string | null; after: string; restarted: boolean };
+    updateGlobalCli: (version: string) => GlobalCliUpdateResult;
+}
+
+export interface ExecuteUpgradeOptions {
+    force?: boolean;
+    packageVersion?: string;
+    /** OpenCode 配置未给出精确旧版本时的兜底旧版本（例如插件内运行时传入自身包版本）。 */
+    fallbackPreviousVersion?: string;
+    onStage?: (stage: UpgradeStage, info?: { targetVersion?: string }) => void;
+    deps?: Partial<ExecuteUpgradeDeps>;
+}
+
+export type UpgradeExecutionResult =
+    | {
+        status: 'blocked';
+        reason: 'managed-run';
+        error: string;
+    }
+    | {
+        status: 'up-to-date';
+        targetVersion: string;
+        before: string;
+        after: string;
+        restarted: false;
+        cli: GlobalCliDiagnostic;
+    }
+    | {
+        status: 'upgraded';
+        targetVersion: string;
+        before: string | null;
+        after: string;
+        restarted: boolean;
+        cli: GlobalCliUpdateResult;
+    }
+    | {
+        status: 'partial';
+        targetVersion: string;
+        before: string | null;
+        after: string;
+        restarted: boolean;
+        cliError: string;
+    }
+    | {
+        status: 'failed';
+        phase: 'preflight' | 'plugin-install' | 'gateway-restart';
+        targetVersion: string | null;
+        previousVersion: string | null;
+        error: string;
+        pluginRolledBack: boolean;
+        pluginRollbackError: string | null;
+    };
+
+function errorMessage(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
+}
+
+const DEFAULT_UPGRADE_DEPS: ExecuteUpgradeDeps = {
+    isManagedRun: () => process.env[MANAGED_RUN_ENV] === MANAGED_RUN_ENV_VALUE,
+    getPackageVersion,
+    getLatestVersion,
+    getOpenCodePluginDiagnostic,
+    getGlobalCliDiagnostic,
+    getGatewayDiagnostic: () => getGatewayDiagnostic(),
+    resolveInstalledPlugin,
+    installPluginVersion,
+    upgradeGateway,
+    updateGlobalCli,
+};
+
+/**
+ * 统一的 SuperTask 升级编排（供 CLI 与 OpenCode 插件共用，无 UI 耦合）：
+ * 受管队列守卫 → 目标版本解析与收敛短路 → 插件安装/回滚 → PM2 Gateway 替换/回滚 → 全局 CLI 同步。
+ */
+export function executeUpgrade(options: ExecuteUpgradeOptions = {}): UpgradeExecutionResult {
+    const deps: ExecuteUpgradeDeps = { ...DEFAULT_UPGRADE_DEPS, ...options.deps };
+    if (deps.isManagedRun()) {
+        return {
+            status: 'blocked',
+            reason: 'managed-run',
+            error: 'Gateway 管理的队列任务不能升级 SuperTask，否则会终止承载当前任务的 Gateway。',
+        };
+    }
+
+    options.onStage?.('checking');
+    let targetVersion: string | null = null;
+    let previousVersion: string;
+    try {
+        targetVersion = deps.getLatestVersion();
+        const plugin = deps.getOpenCodePluginDiagnostic();
+        const cli = deps.getGlobalCliDiagnostic();
+        const gateway = deps.getGatewayDiagnostic();
+        const currentPackageVersion = options.packageVersion ?? deps.getPackageVersion();
+
+        if (!options.force && isVersionConverged(targetVersion, {
+            packageVersion: currentPackageVersion,
+            plugin,
+            cli,
+            gateway,
+        })) {
+            return {
+                status: 'up-to-date',
+                targetVersion,
+                before: targetVersion,
+                after: targetVersion,
+                restarted: false,
+                cli,
+            };
+        }
+        previousVersion = plugin.version
+            ?? options.fallbackPreviousVersion
+            ?? deps.resolveInstalledPlugin().version;
+    } catch (error) {
+        return {
+            status: 'failed',
+            phase: 'preflight',
+            targetVersion,
+            previousVersion: null,
+            error: errorMessage(error),
+            pluginRolledBack: false,
+            pluginRollbackError: null,
+        };
+    }
+
+    options.onStage?.('installing-plugin', { targetVersion });
+    let installed: Pick<InstalledPlugin, 'gatewayEntry' | 'version'>;
+    try {
+        installed = deps.installPluginVersion(targetVersion);
+    } catch (error) {
+        let detail = errorMessage(error);
+        let pluginRolledBack = false;
+        let pluginRollbackError: string | null = null;
+        try {
+            deps.installPluginVersion(previousVersion);
+            pluginRolledBack = true;
+        } catch (rollbackError) {
+            pluginRollbackError = errorMessage(rollbackError);
+            detail += `; OpenCode 插件回滚失败: ${pluginRollbackError}`;
+        }
+        return {
+            status: 'failed',
+            phase: 'plugin-install',
+            targetVersion,
+            previousVersion,
+            error: detail,
+            pluginRolledBack,
+            pluginRollbackError,
+        };
+    }
+
+    options.onStage?.('restarting-gateway', { targetVersion: installed.version });
+    let gatewayResult: { before: string | null; after: string; restarted: boolean };
+    try {
+        gatewayResult = deps.upgradeGateway(installed);
+    } catch (error) {
+        let detail = errorMessage(error);
+        let pluginRolledBack = false;
+        let pluginRollbackError: string | null = null;
+        if (previousVersion !== installed.version) {
+            try {
+                deps.installPluginVersion(previousVersion);
+                pluginRolledBack = true;
+            } catch (rollbackError) {
+                pluginRollbackError = errorMessage(rollbackError);
+                detail += `; Gateway 已回滚，但 OpenCode 插件回滚失败: ${pluginRollbackError}`;
+            }
+        }
+        return {
+            status: 'failed',
+            phase: 'gateway-restart',
+            targetVersion,
+            previousVersion,
+            error: detail,
+            pluginRolledBack,
+            pluginRollbackError,
+        };
+    }
+
+    options.onStage?.('updating-cli', { targetVersion: gatewayResult.after });
+    try {
+        const cli = deps.updateGlobalCli(gatewayResult.after);
+        return {
+            status: 'upgraded',
+            targetVersion,
+            before: gatewayResult.before,
+            after: gatewayResult.after,
+            restarted: gatewayResult.restarted,
+            cli,
+        };
+    } catch (cliError) {
+        return {
+            status: 'partial',
+            targetVersion,
+            before: gatewayResult.before,
+            after: gatewayResult.after,
+            restarted: gatewayResult.restarted,
+            cliError: errorMessage(cliError),
+        };
+    }
 }

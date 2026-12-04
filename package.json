@@ -63,7 +63,6 @@
         "commander": "^13.1.0",
         "cron-parser": "^5.5.0",
         "drizzle-orm": "^0.39.1",
-        "glob": "^13.0.0",
         "hono": "^4.7.4",
         "jsonc-parser": "^3.3.1"
     },

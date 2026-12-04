@@ -16,7 +16,6 @@ const shared: Options & { alias: Record<string, string> } = {
     'commander',
     'cron-parser',
     'drizzle-orm',
-    'glob',
     'hono',
     'jsonc-parser',
   ],
@@ -33,12 +32,16 @@ const shared: Options & { alias: Record<string, string> } = {
 export default defineConfig([
   {
     ...shared,
-    entry: { 'cli/index': 'src/cli/index.ts' },
+    outDir: 'dist/cli',
+    clean: true,
+    splitting: true,
+    entry: { index: 'src/cli/index.ts' },
     banner: { js: '#!/usr/bin/env bun\n' },
     dts: { resolve: true },
   },
   {
     ...shared,
+    clean: ['!cli/**'],
     entry: {
       'gateway/index': 'src/gateway/index.ts',
       'web/index': 'src/web/index.tsx',
