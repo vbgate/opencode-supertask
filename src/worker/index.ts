@@ -340,6 +340,7 @@ export class WorkerEngine {
                         model: this.resolveModel(task.model),
                         variant: this.resolveVariant(task.variant),
                         prompt: task.prompt,
+                        title: task.name,
                     });
                 } catch (error) {
                     if (!(error instanceof OpenCodeInvocationError)) throw error;

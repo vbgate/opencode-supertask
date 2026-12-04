@@ -14,6 +14,7 @@ const gatewayEntry = join(root, 'dist/gateway/index.js');
 const ADD_TASK_MARKER = 'SUPERTASK_COMPAT_ADD_TASK';
 const RESULT_MARKER = 'SUPERTASK_COMPAT_OK';
 const QUEUED_PROMPT = 'compat queued prompt';
+const taskName = 'compat task';
 
 type ChatMessage = { role: string; content?: unknown };
 type ChatRequest = { messages: ChatMessage[]; tools?: { function: { name: string } }[]; stream?: boolean };
@@ -47,7 +48,7 @@ function startFakeModel() {
             const offered = new Set((body.tools ?? []).map((tool) => tool.function.name));
             const toolResult = body.messages.find((message) => message.role === 'tool');
             const wantsTask = body.messages.some((message) => message.role === 'user' && messageText(message).includes(ADD_TASK_MARKER));
-            const taskArgs = { name: 'compat task', agent: 'build', prompt: QUEUED_PROMPT };
+            const taskArgs = { name: taskName, agent: 'build', prompt: QUEUED_PROMPT };
             let frames: string[];
             if (wantsTask && !toolResult && (offered.has('supertask_add') || offered.has('execute'))) {
                 const call = offered.has('supertask_add')
@@ -181,6 +182,9 @@ async function smoke(executable: string): Promise<void> {
         assert(sessionId !== null && sessionId.startsWith('ses_'), `未捕获 Session ID：${sessionId}`);
         const standalone = run.log?.includes('"--standalone"') ?? false;
         assert(standalone === (version.major === 2), `2.x 必须且仅 2.x 使用 --standalone（实际 ${standalone}）`);
+        if (version.major === 2) {
+            assert(run.log?.includes(`"--title=${taskName}"`), '2.x 队列任务未以任务名作为会话标题');
+        }
         console.log(`  ✓ Gateway 执行完成，run #${run.id}，session=${run.sessionId}`);
 
         // 3. Dashboard：继续会话命令回到项目目录，并复用执行时的 OpenCode。

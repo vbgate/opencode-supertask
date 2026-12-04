@@ -220,7 +220,7 @@ describe('WorkerEngine', () => {
             const args = JSON.parse(readFileSync(fake.argsFile, 'utf-8')) as string[];
             const childEnv = JSON.parse(readFileSync(fake.envFile, 'utf-8')) as { managedRun?: string };
             expect(args).toEqual([
-                'run', '--standalone', '--agent', 'build', '--format', 'json', '-m', 'openai/gpt-5#high', '--', 'v2 prompt',
+                'run', '--standalone', '--agent', 'build', '--format', 'json', '-m', 'openai/gpt-5#high', '--title=2.x 参数', '--', 'v2 prompt',
             ]);
             expect(childEnv.managedRun).toBe(MANAGED_RUN_ENV_VALUE);
         } finally {
