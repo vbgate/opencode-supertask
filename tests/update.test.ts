@@ -13,6 +13,7 @@ import {
 import { tmpdir } from 'os';
 import { join } from 'path';
 import {
+    executeUpgrade,
     getGlobalCliDiagnostic,
     getOpenCodePluginDiagnostic,
     installLatestPlugin,
@@ -23,6 +24,8 @@ import {
     resolveConfiguredPluginSpec,
     resolveInstalledPlugin,
     updateGlobalCli,
+    type ExecuteUpgradeDeps,
+    type UpgradeStage,
 } from '../src/daemon/update';
 
 const dirs: string[] = [];
@@ -495,6 +498,312 @@ writeFileSync(path, JSON.stringify(config, null, 2));
         expect(JSON.parse(readFileSync(join(configDir, 'opencode.json'), 'utf8'))).toEqual({
             plugin: ['opencode-supertask@0.1.42'],
             plugins: [],
+        });
+    });
+});
+
+describe('统一升级编排 executeUpgrade', () => {
+    function createDeps(overrides: Partial<ExecuteUpgradeDeps> = {}): ExecuteUpgradeDeps {
+        return {
+            isManagedRun: () => false,
+            getPackageVersion: () => '0.1.40',
+            getLatestVersion: () => '0.1.41',
+            getOpenCodePluginDiagnostic: () => ({
+                ok: true,
+                spec: 'opencode-supertask@0.1.40',
+                version: '0.1.40',
+                exact: true,
+                cachedVersion: '0.1.40',
+                packageDir: '/cache/0.1.40',
+                error: null,
+            }),
+            getGlobalCliDiagnostic: () => ({
+                installed: true,
+                executable: '/usr/local/bin/supertask',
+                packageDir: '/usr/local/lib/node_modules/opencode-supertask',
+                version: '0.1.40',
+                packageManager: 'npm',
+            }),
+            getGatewayDiagnostic: () => ({
+                pm2Installed: true,
+                processFound: true,
+                status: 'online',
+                ready: true,
+                runningVersion: '0.1.40',
+                gatewayPackageVersion: '0.1.40',
+                scopeMatches: true,
+            }),
+            resolveInstalledPlugin: () => ({ version: '0.1.40' }),
+            installPluginVersion: (version) => ({
+                gatewayEntry: `/cache/${version}/dist/gateway/index.js`,
+                version,
+            }),
+            upgradeGateway: (target) => ({
+                before: '0.1.40',
+                after: target.version,
+                restarted: true,
+            }),
+            updateGlobalCli: (version) => ({
+                installed: true,
+                executable: '/usr/local/bin/supertask',
+                packageDir: '/usr/local/lib/node_modules/opencode-supertask',
+                version,
+                packageManager: 'npm',
+                action: 'updated',
+            }),
+            ...overrides,
+        };
+    }
+
+    test('受管队列任务上下文拒绝升级且不触发外部查询', () => {
+        let called = false;
+        const result = executeUpgrade({
+            deps: createDeps({
+                isManagedRun: () => true,
+                getLatestVersion: () => {
+                    called = true;
+                    return '0.1.41';
+                },
+            }),
+        });
+        expect(result.status).toBe('blocked');
+        if (result.status === 'blocked') {
+            expect(result.reason).toBe('managed-run');
+            expect(result.error).toContain('Gateway');
+        }
+        expect(called).toBe(false);
+    });
+
+    test('全部组件已收敛到最新版本时无副作用短路，force 时强制执行', () => {
+        let installed = 0;
+        let upgraded = 0;
+        let cliUpdated = 0;
+        const convergedDeps = createDeps({
+            getPackageVersion: () => '0.1.41',
+            getLatestVersion: () => '0.1.41',
+            getOpenCodePluginDiagnostic: () => ({
+                ok: true,
+                spec: 'opencode-supertask@0.1.41',
+                version: '0.1.41',
+                exact: true,
+                cachedVersion: '0.1.41',
+                packageDir: '/cache/0.1.41',
+                error: null,
+            }),
+            getGlobalCliDiagnostic: () => ({
+                installed: true,
+                executable: '/usr/local/bin/supertask',
+                packageDir: '/usr/local/lib/node_modules/opencode-supertask',
+                version: '0.1.41',
+                packageManager: 'npm',
+            }),
+            getGatewayDiagnostic: () => ({
+                pm2Installed: true,
+                processFound: true,
+                status: 'online',
+                ready: true,
+                runningVersion: '0.1.41',
+                gatewayPackageVersion: '0.1.41',
+                scopeMatches: true,
+            }),
+            installPluginVersion: (version) => {
+                installed += 1;
+                return { gatewayEntry: `/cache/${version}/dist/gateway/index.js`, version };
+            },
+            upgradeGateway: (target) => {
+                upgraded += 1;
+                return { before: '0.1.41', after: target.version, restarted: true };
+            },
+            updateGlobalCli: (version) => {
+                cliUpdated += 1;
+                return {
+                    installed: true,
+                    executable: '/usr/local/bin/supertask',
+                    packageDir: '/usr/local/lib/node_modules/opencode-supertask',
+                    version,
+                    packageManager: 'npm',
+                    action: 'already-current',
+                };
+            },
+        });
+
+        const skipped = executeUpgrade({ deps: convergedDeps });
+        expect(skipped).toMatchObject({
+            status: 'up-to-date',
+            targetVersion: '0.1.41',
+            before: '0.1.41',
+            after: '0.1.41',
+            restarted: false,
+        });
+        expect(installed).toBe(0);
+        expect(upgraded).toBe(0);
+        expect(cliUpdated).toBe(0);
+
+        const forced = executeUpgrade({ force: true, deps: convergedDeps });
+        expect(forced).toMatchObject({
+            status: 'upgraded',
+            targetVersion: '0.1.41',
+            after: '0.1.41',
+            restarted: true,
+        });
+        expect(installed).toBe(1);
+        expect(upgraded).toBe(1);
+        expect(cliUpdated).toBe(1);
+    });
+
+    test('正常升级按阶段推进并返回完整结果', () => {
+        const stages: UpgradeStage[] = [];
+        const result = executeUpgrade({
+            onStage: (stage) => stages.push(stage),
+            deps: createDeps(),
+        });
+        expect(stages).toEqual([
+            'checking',
+            'installing-plugin',
+            'restarting-gateway',
+            'updating-cli',
+        ]);
+        expect(result).toMatchObject({
+            status: 'upgraded',
+            targetVersion: '0.1.41',
+            before: '0.1.40',
+            after: '0.1.41',
+            restarted: true,
+            cli: { action: 'updated', version: '0.1.41', packageManager: 'npm' },
+        });
+    });
+
+    test('preflight 查询失败时取消升级且不执行安装', () => {
+        let installed = false;
+        const result = executeUpgrade({
+            deps: createDeps({
+                getLatestVersion: () => {
+                    throw new Error('registry offline');
+                },
+                installPluginVersion: (version) => {
+                    installed = true;
+                    return { gatewayEntry: `/cache/${version}/dist/gateway/index.js`, version };
+                },
+            }),
+        });
+        expect(result).toEqual({
+            status: 'failed',
+            phase: 'preflight',
+            targetVersion: null,
+            previousVersion: null,
+            error: 'registry offline',
+            pluginRolledBack: false,
+            pluginRollbackError: null,
+        });
+        expect(installed).toBe(false);
+    });
+
+    test('插件安装失败时尝试回滚到旧版本并区分回滚成败', () => {
+        const calls: string[] = [];
+        const rolledBack = executeUpgrade({
+            deps: createDeps({
+                installPluginVersion: (version) => {
+                    calls.push(version);
+                    if (version === '0.1.41') throw new Error('install timeout');
+                    return { gatewayEntry: `/cache/${version}/dist/gateway/index.js`, version };
+                },
+            }),
+        });
+        expect(calls).toEqual(['0.1.41', '0.1.40']);
+        expect(rolledBack).toEqual({
+            status: 'failed',
+            phase: 'plugin-install',
+            targetVersion: '0.1.41',
+            previousVersion: '0.1.40',
+            error: 'install timeout',
+            pluginRolledBack: true,
+            pluginRollbackError: null,
+        });
+
+        const doubleFail = executeUpgrade({
+            deps: createDeps({
+                installPluginVersion: (version) => {
+                    throw new Error(version === '0.1.41' ? 'install timeout' : 'rollback denied');
+                },
+            }),
+        });
+        expect(doubleFail).toMatchObject({
+            status: 'failed',
+            phase: 'plugin-install',
+            pluginRolledBack: false,
+            pluginRollbackError: 'rollback denied',
+        });
+        if (doubleFail.status === 'failed') {
+            expect(doubleFail.error).toContain('install timeout');
+            expect(doubleFail.error).toContain('OpenCode 插件回滚失败: rollback denied');
+        }
+    });
+
+    test('Gateway 重启失败时仅在版本变化下回滚插件，同版本 force 不重复回滚', () => {
+        const rollbackCalls: string[] = [];
+        const failed = executeUpgrade({
+            deps: createDeps({
+                installPluginVersion: (version) => {
+                    rollbackCalls.push(version);
+                    return { gatewayEntry: `/cache/${version}/dist/gateway/index.js`, version };
+                },
+                upgradeGateway: () => {
+                    throw new Error('gateway ready timeout; 已回滚到旧 Gateway');
+                },
+            }),
+        });
+        expect(rollbackCalls).toEqual(['0.1.41', '0.1.40']);
+        expect(failed).toMatchObject({
+            status: 'failed',
+            phase: 'gateway-restart',
+            pluginRolledBack: true,
+            pluginRollbackError: null,
+        });
+
+        const sameVersionCalls: string[] = [];
+        const sameVersionFailed = executeUpgrade({
+            force: true,
+            deps: createDeps({
+                getLatestVersion: () => '0.1.40',
+                installPluginVersion: (version) => {
+                    sameVersionCalls.push(version);
+                    return { gatewayEntry: `/cache/${version}/dist/gateway/index.js`, version };
+                },
+                upgradeGateway: () => {
+                    throw new Error('gateway restart failed');
+                },
+            }),
+        });
+        expect(sameVersionCalls).toEqual(['0.1.40']);
+        expect(sameVersionFailed).toMatchObject({
+            status: 'failed',
+            phase: 'gateway-restart',
+            pluginRolledBack: false,
+            pluginRollbackError: null,
+        });
+    });
+
+    test('全局 CLI 同步失败时返回 partial 且不回滚插件和 Gateway', () => {
+        const installCalls: string[] = [];
+        const result = executeUpgrade({
+            deps: createDeps({
+                installPluginVersion: (version) => {
+                    installCalls.push(version);
+                    return { gatewayEntry: `/cache/${version}/dist/gateway/index.js`, version };
+                },
+                updateGlobalCli: () => {
+                    throw new Error('无法确认全局 CLI 的包管理器');
+                },
+            }),
+        });
+        expect(installCalls).toEqual(['0.1.41']);
+        expect(result).toEqual({
+            status: 'partial',
+            targetVersion: '0.1.41',
+            before: '0.1.40',
+            after: '0.1.41',
+            restarted: true,
+            cliError: '无法确认全局 CLI 的包管理器',
         });
     });
 });
