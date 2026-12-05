@@ -18,22 +18,64 @@ export interface TemplatesViewParams {
     templateStats: { total: number; enabled: number; disabled: number };
     overview: DashboardOverview;
     cwdFilter: string;
+    statusFilter: string;
+    search: string;
     page: number;
     totalPages: number;
+    filteredTotal: number;
+}
+
+function buildTemplatesUrl(params: {
+    status?: string;
+    cwd?: string;
+    search?: string;
+    page?: number;
+}): string {
+    const qs = new URLSearchParams();
+    if (params.status) qs.set('status', params.status);
+    if (params.cwd) qs.set('cwd', params.cwd);
+    if (params.search) qs.set('search', params.search);
+    if (params.page && params.page > 1) qs.set('page', String(params.page));
+    const q = qs.toString();
+    return q ? `/templates?${q}` : '/templates';
 }
 
 export function renderTemplatesView(params: TemplatesViewParams): { topbar: string; body: string } {
-    const { locale, templates, templateStats, overview, cwdFilter, page, totalPages } = params;
+    const {
+        locale,
+        templates,
+        templateStats,
+        overview,
+        cwdFilter,
+        statusFilter,
+        search,
+        page,
+        totalPages,
+        filteredTotal,
+    } = params;
+
+    const kpiChips: Array<{ status: string; label: string; count: number; dot?: string }> = [
+        { status: '', label: t(locale, 'filter.all'), count: templateStats.total },
+        { status: 'enabled', label: t(locale, 'stats.enabled'), count: templateStats.enabled, dot: 'green' },
+        { status: 'disabled', label: t(locale, 'stats.disabled'), count: templateStats.disabled },
+    ];
 
     const topbar = `
       <h1 class="view-title">${t(locale, 'page.templates.title')}</h1>
       <div class="kpi-strip">
-        <span class="kpi-pill"><span>${t(locale, 'stats.templates')}</span><span class="kpi-count">${templateStats.total}</span></span>
-        <span class="kpi-pill"><span class="kpi-dot green"></span><span>${t(locale, 'stats.enabled')}</span><span class="kpi-count">${templateStats.enabled}</span></span>
-        <span class="kpi-pill"><span>${t(locale, 'stats.disabled')}</span><span class="kpi-count">${templateStats.disabled}</span></span>
+        ${kpiChips.map((item) => {
+            const active = statusFilter === item.status;
+            const zero = item.status !== '' && item.count === 0 && !active;
+            return `<a href="${esc(buildTemplatesUrl({ status: item.status, cwd: cwdFilter, search }))}" class="kpi-pill${active ? ' active' : ''}${zero ? ' is-zero' : ''}">${item.dot ? `<span class="kpi-dot ${item.dot}"></span>` : ''}<span>${item.label}</span><span class="kpi-count">${item.count}</span></a>`;
+        }).join('')}
       </div>
     </div>
     <div class="topbar-right">
+      <label class="search-wrap">
+        ${icon('search')}
+        <input id="task-search-input" type="search" value="${esc(search)}" placeholder="${t(locale, 'filter.searchTemplates')}" aria-label="${t(locale, 'filter.searchTemplates')}" oninput="onSearchInput(this.value)">
+        <span class="kbd-hint">/</span>
+      </label>
       <button type="button" class="btn btn-primary" onclick="openTemplateCreator()">${icon('plus')}${t(locale, 'action.createTemplate')}</button>`;
 
     const rows = templates.map((template) => {
@@ -76,10 +118,22 @@ export function renderTemplatesView(params: TemplatesViewParams): { topbar: stri
         { expr: '0 9 * * 1', label: t(locale, 'schedule.cronPreset.weeklyMon') },
     ];
 
+    const scopeBadges: string[] = [];
+    if (search) {
+        scopeBadges.push(`<span class="scope-tag">“${esc(search)}”<a href="${esc(buildTemplatesUrl({ status: statusFilter, cwd: cwdFilter }))}" aria-label="${t(locale, 'filter.clearFilter')}">×</a></span>`);
+    }
+
+    const paginationParts: string[] = [];
+    if (statusFilter) paginationParts.push(`status=${encodeURIComponent(statusFilter)}`);
+    if (cwdFilter) paginationParts.push(`cwd=${encodeURIComponent(cwdFilter)}`);
+    if (search) paginationParts.push(`search=${encodeURIComponent(search)}`);
+    const suffix = paginationParts.length > 0 ? `&${paginationParts.join('&')}` : '';
+
     const body = `
+      ${scopeBadges.length > 0 ? `<div class="scope-bar">${scopeBadges.join('')}</div>` : ''}
       <section class="panel">
         ${templates.length === 0
-            ? emptyState(t(locale, 'empty.templates'))
+            ? emptyState(search || statusFilter ? t(locale, 'filter.noResultsTemplates') : t(locale, 'empty.templates'))
             : `<div class="table-wrap"><table>
                 <thead><tr>
                   <th>ID</th>
@@ -94,7 +148,7 @@ export function renderTemplatesView(params: TemplatesViewParams): { topbar: stri
                 <tbody>${rows}</tbody>
               </table></div>`}
       </section>
-      ${pagination(locale, '/templates', page, totalPages, templateStats.total)}
+      ${pagination(locale, '/templates', page, totalPages, filteredTotal, suffix)}
       <dialog id="template-dialog" class="template-dialog">
         <form id="template-form" data-default-cwd="${esc(cwdFilter)}" onsubmit="saveTemplate(event)">
           <input id="template-id" type="hidden">

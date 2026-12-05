@@ -161,6 +161,20 @@ await TaskTemplateService.create({
     maxInstances: 1,
 });
 
+// 第二份模板：已禁用，用于验证 Templates 页 Enabled/Disabled 筛选芯片与服务端搜索。
+await TaskTemplateService.create({
+    name: 'Weekly archive cleanup',
+    agent: 'plan',
+    model: 'anthropic/claude-sonnet-4',
+    prompt: 'Archive old logs and clean up stale build artifacts',
+    cwd: process.cwd(),
+    scheduleType: 'recurring',
+    intervalMs: 604_800_000,
+    category: 'maintenance',
+    batchId: 'housekeeping',
+    enabled: false,
+});
+
 const server = Bun.serve({
     hostname: '127.0.0.1',
     port: 4780,

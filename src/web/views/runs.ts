@@ -23,22 +23,24 @@ export interface RunsViewParams {
     runs: RunListRow[];
     cwdFilter: string;
     statusFilter: string;
+    search: string;
     page: number;
     totalPages: number;
     total: number;
     allTotal: number;
 }
 
-function buildRunsUrl(status: string, cwd: string): string {
+function buildRunsUrl(status: string, cwd: string, search: string): string {
     const qs = new URLSearchParams();
     if (status) qs.set('status', status);
     if (cwd) qs.set('cwd', cwd);
+    if (search) qs.set('search', search);
     const q = qs.toString();
     return q ? `/runs?${q}` : '/runs';
 }
 
 export function renderRunsView(params: RunsViewParams): { topbar: string; body: string } {
-    const { locale, runs, cwdFilter, statusFilter, page, totalPages, total, allTotal } = params;
+    const { locale, runs, cwdFilter, statusFilter, search, page, totalPages, total, allTotal } = params;
     const viewTitle = cwdFilter === LEGACY_PROJECT_FILTER
         ? `${t(locale, 'page.runs.title')} · ${t(locale, 'projects.legacy')}`
         : cwdFilter
@@ -55,10 +57,19 @@ export function renderRunsView(params: RunsViewParams): { topbar: string; body: 
     const topbar = `
       <h1 class="view-title">${esc(viewTitle)}</h1>
       <div class="kpi-strip">
-        ${kpis.map((item) => `<a href="${esc(buildRunsUrl(item.status, cwdFilter))}" class="kpi-pill ${statusFilter === item.status ? 'active' : ''}">${item.dot ? `<span class="kpi-dot ${item.dot}"></span>` : ''}<span>${item.label}</span>${item.count !== undefined ? `<span class="kpi-count">${item.count}</span>` : ''}</a>`).join('')}
+        ${kpis.map((item) => {
+            const active = statusFilter === item.status;
+            const zero = item.status !== '' && item.count === 0 && !active;
+            return `<a href="${esc(buildRunsUrl(item.status, cwdFilter, search))}" class="kpi-pill${active ? ' active' : ''}${zero ? ' is-zero' : ''}">${item.dot ? `<span class="kpi-dot ${item.dot}"></span>` : ''}<span>${item.label}</span>${item.count !== undefined ? `<span class="kpi-count">${item.count}</span>` : ''}</a>`;
+        }).join('')}
       </div>
     </div>
-    <div class="topbar-right">`;
+    <div class="topbar-right">
+      <label class="search-wrap">
+        ${icon('search')}
+        <input id="task-search-input" type="search" value="${esc(search)}" placeholder="${t(locale, 'filter.searchRuns')}" aria-label="${t(locale, 'filter.searchRuns')}" oninput="onSearchInput(this.value)">
+        <span class="kbd-hint">/</span>
+      </label>`;
 
     const rows = runs.map((run) => {
         const status = ['running', 'done', 'failed'].includes(run.status ?? '') ? run.status! : 'unknown';
@@ -84,12 +95,19 @@ export function renderRunsView(params: RunsViewParams): { topbar: string; body: 
     const paginationParts: string[] = [];
     if (statusFilter) paginationParts.push(`status=${encodeURIComponent(statusFilter)}`);
     if (cwdFilter) paginationParts.push(`cwd=${encodeURIComponent(cwdFilter)}`);
+    if (search) paginationParts.push(`search=${encodeURIComponent(search)}`);
     const suffix = paginationParts.length > 0 ? `&${paginationParts.join('&')}` : '';
 
+    const scopeBadges: string[] = [];
+    if (search) {
+        scopeBadges.push(`<span class="scope-tag">“${esc(search)}”<a href="${esc(buildRunsUrl(statusFilter, cwdFilter, ''))}" aria-label="${t(locale, 'filter.clearFilter')}">×</a></span>`);
+    }
+
     const body = `
+      ${scopeBadges.length > 0 ? `<div class="scope-bar">${scopeBadges.join('')}</div>` : ''}
       <section class="panel">
         ${runs.length === 0
-            ? emptyState(t(locale, 'empty.runs'))
+            ? emptyState(search || statusFilter ? t(locale, 'filter.noResultsRuns') : t(locale, 'empty.runs'))
             : `<div class="table-wrap"><table>
                 <thead><tr>
                   <th>${t(locale, 'table.run')}</th>

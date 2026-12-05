@@ -530,7 +530,6 @@ export const APP_JS = `
   let searchDebounce = null;
   function updateTaskQuery(updates) {
     const url = new URL(location.href);
-    url.pathname = '/';
     url.searchParams.delete('page');
     Object.keys(updates).forEach(function (key) {
       const val = updates[key];

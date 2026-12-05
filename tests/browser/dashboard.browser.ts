@@ -276,3 +276,120 @@ test('SSE /api/events 断线时脉搏条提示重连中，重连收到 connected
         }
     }
 });
+
+test('Templates 页 Enabled/Disabled 筛选芯片与服务端搜索正常工作', async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => pageErrors.push(error.message));
+
+    await page.goto('/templates');
+    await expect(page.locator('tr[data-template-row]')).toHaveCount(2);
+
+    // KPI 芯片展示全局计数：All=2、Enabled=1、Disabled=1
+    const chips = page.locator('.kpi-strip .kpi-pill');
+    await expect(chips).toHaveCount(3);
+    await expect(chips.nth(0)).toContainText('All');
+    await expect(chips.nth(0).locator('.kpi-count')).toHaveText('2');
+    await expect(chips.nth(1)).toContainText('Enabled');
+    await expect(chips.nth(1).locator('.kpi-count')).toHaveText('1');
+    await expect(chips.nth(2)).toContainText('Disabled');
+    await expect(chips.nth(2).locator('.kpi-count')).toHaveText('1');
+
+    // 点击 Enabled 芯片走服务端筛选，URL 携带 status 且芯片高亮
+    await chips.nth(1).click();
+    await expect(page).toHaveURL(/\/templates\?status=enabled/);
+    await expect(chips.nth(1)).toHaveClass(/active/);
+    await expect(page.locator('tr[data-template-row]')).toHaveCount(1);
+    await expect(page.locator('tr[data-template-row]')).toContainText('Nightly regression sweep');
+
+    // 点击 Disabled 芯片只看已禁用模板
+    await chips.nth(2).click();
+    await expect(page).toHaveURL(/\/templates\?status=disabled/);
+    await expect(page.locator('tr[data-template-row]')).toHaveCount(1);
+    await expect(page.locator('tr[data-template-row]')).toContainText('Weekly archive cleanup');
+    await expect(page.locator('tr[data-template-row] .badge')).toHaveText('Disabled');
+
+    // 回到 All 清除状态筛选
+    await chips.nth(0).click();
+    await expect(page).toHaveURL(/\/templates$/);
+    await expect(page.locator('tr[data-template-row]')).toHaveCount(2);
+
+    // `/` 快捷键在本页同样聚焦搜索框
+    await page.keyboard.press('/');
+    await expect(page.locator('#task-search-input')).toBeFocused();
+
+    // 输入搜索词：客户端防抖后软刷新，必须停留在 /templates（不回跳 Tasks 页）
+    await page.locator('#task-search-input').fill('archive');
+    await expect(page).toHaveURL(/\/templates\?search=archive/);
+    await expect(page.locator('tr[data-template-row]')).toHaveCount(1);
+    await expect(page.locator('tr[data-template-row]')).toContainText('Weekly archive cleanup');
+    await expect(page.locator('.scope-tag')).toContainText('archive');
+
+    // 搜索词命中 prompt 字段（服务端 LIKE，大小写不敏感）
+    await page.locator('#task-search-input').fill('regression suite');
+    await expect(page.locator('tr[data-template-row]')).toHaveCount(1);
+    await expect(page.locator('tr[data-template-row]')).toContainText('Nightly regression sweep');
+
+    // 无匹配时展示专属空状态而非"暂无定时任务"
+    await page.locator('#task-search-input').fill('zzz-no-match');
+    await expect(page.locator('.empty-state')).toContainText('No matching schedules');
+    await expect(page.locator('tr[data-template-row]')).toHaveCount(0);
+
+    // 点击作用域徽章上的 × 清除搜索词
+    await page.locator('.scope-tag a').click();
+    await expect(page).toHaveURL(/\/templates$/);
+    await expect(page.locator('tr[data-template-row]')).toHaveCount(2);
+
+    expect(pageErrors).toEqual([]);
+});
+
+test('Runs 页状态筛选芯片与服务端搜索（任务名/模型/会话 ID）正常工作', async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (error) => pageErrors.push(error.message));
+
+    await page.goto('/runs');
+    await expect(page.locator('tr[data-run-row]')).toHaveCount(2);
+
+    // KPI 芯片：All 带全局计数，状态芯片（Running/Done/Failed）按上游设计不带计数徽章
+    const chips = page.locator('.kpi-strip .kpi-pill');
+    await expect(chips).toHaveCount(4);
+    await expect(chips.nth(0)).toContainText('All');
+    await expect(chips.nth(0).locator('.kpi-count')).toHaveText('2');
+    await expect(chips.nth(1)).toContainText('Running');
+    await expect(chips.nth(2)).toContainText('Done');
+    await expect(chips.nth(3)).toContainText('Failed');
+
+    // 点击 Failed 芯片走服务端筛选
+    await chips.nth(3).click();
+    await expect(page).toHaveURL(/\/runs\?status=failed/);
+    await expect(chips.nth(3)).toHaveClass(/active/);
+    await expect(page.locator('tr[data-run-row]')).toHaveCount(1);
+    await expect(page.locator('tr[data-run-row]')).toContainText('Deploy staging preview');
+
+    // 回到 All 清除状态筛选
+    await chips.nth(0).click();
+    await expect(page).toHaveURL(/\/runs$/);
+    await expect(page.locator('tr[data-run-row]')).toHaveCount(2);
+
+    // 按任务名搜索
+    await page.locator('#task-search-input').fill('Resumable');
+    await expect(page).toHaveURL(/\/runs\?search=Resumable/);
+    await expect(page.locator('tr[data-run-row]')).toHaveCount(1);
+    await expect(page.locator('tr[data-run-row]')).toContainText('Resumable run');
+
+    // 按模型搜索（anthropic/claude-sonnet-4 → failed run）
+    await page.locator('#task-search-input').fill('sonnet');
+    await expect(page.locator('tr[data-run-row]')).toHaveCount(1);
+    await expect(page.locator('tr[data-run-row]')).toContainText('Deploy staging preview');
+
+    // 按会话 ID 搜索（UI 展示掩码，检索命中原始 sessionId）
+    await page.locator('#task-search-input').fill('ses_browserSeed1');
+    await expect(page.locator('tr[data-run-row]')).toHaveCount(1);
+    await expect(page.locator('tr[data-run-row]')).toContainText('Resumable run');
+
+    // 无匹配时展示专属空状态
+    await page.locator('#task-search-input').fill('zzz-no-match');
+    await expect(page.locator('.empty-state')).toContainText('No matching runs');
+    await expect(page.locator('tr[data-run-row]')).toHaveCount(0);
+
+    expect(pageErrors).toEqual([]);
+});
