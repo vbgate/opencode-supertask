@@ -53,7 +53,7 @@ supertask upgrade --force  # 同版本下仍重新安装、刷新环境并重启
 
 升级先查询 npm 的 `latest` 精确版本。若当前 CLI、有效插件配置、插件缓存和就绪 PM2 Gateway 已全部匹配该版本，命令直接返回且不修改配置、不重启。否则用 `opencode plugin opencode-supertask@<version> --global --force` 写入精确配置并确认对应缓存真实存在，最后用该缓存包的 Gateway 入口替换 PM2 进程；新 Gateway 未 ready 会回滚旧入口和旧插件版本。陈旧 `@latest` 目录可以保留，因为不会被当作目标版本；`supertask doctor` 会检查实际选中的配置和入口。OpenCode 进程仍需重启才能加载新插件。
 
-显式 `install`、发生版本变化的 `upgrade`，以及 `upgrade --force` 会从当前终端刷新 Gateway 的 OpenCode、XDG 与 Provider 执行环境；普通 `upgrade` 在全部组件已是最新时不会重启。`HOME`、`PATH`、`PM2_HOME` 和全部 `SUPERTASK_*` 运行作用域继续使用已经验证的旧值，Bun 路径与 cwd 也不变。删除旧 Gateway 前，目标环境必须先真实执行 `opencode --version`；预检失败不会中断当前 Gateway。新 Gateway 未 ready 时，回滚使用未修改的完整旧环境。因此，自定义 Agent 只有在终端手动执行时正常、且当前版本已经最新的情况下，应从该终端运行 `supertask upgrade --force` 后再重试。PM2 环境与 dump 会持久化运行所需环境变量；敏感 Provider 凭据应按本机敏感文件同等级别保护 `PM2_HOME`。
+显式 `install`、发生版本变化的 `upgrade`，以及 `upgrade --force` 会从当前终端刷新 Gateway 的 OpenCode、XDG 与 Provider 执行环境；普通 `upgrade` 在全部组件已是最新时不会重启。`HOME`、`PATH`、`PM2_HOME` 和数据库/配置/PM2 作用域类 `SUPERTASK_*` 变量继续固定使用已验证的旧值，Bun 路径与 cwd 也不变；平台鉴权、回调与 Runner 类开关（`SUPERTASK_API_TOKEN`、`SUPERTASK_WEBHOOK_URL`、`SUPERTASK_WEBHOOK_SECRET`、`SUPERTASK_RUNNER`、`SUPERTASK_DEFAULT_MODEL`、`SUPERTASK_ALLOW_INSECURE_HTTP`）在终端显式传入时同步更新（传空字符串则清空），未传入时自动沿用旧值。删除旧 Gateway 前，目标环境必须先真实执行 `opencode --version`；预检失败不会中断当前 Gateway。新 Gateway 未 ready 时，回滚使用未修改的完整旧环境。因此，自定义 Agent 只有在终端手动执行时正常、且当前版本已经最新的情况下，应从该终端运行 `supertask upgrade --force` 后再重试。PM2 环境与 dump 会持久化运行所需环境变量；敏感 Provider 凭据应按本机敏感文件同等级别保护 `PM2_HOME`。
 
 新版升级命令会从全局 `supertask` 的真实路径识别 npm 或 Bun，并在插件和 Gateway 成功替换后同步相同精确版本的 CLI；若找不到全局 CLI 则跳过，若 CLI 存在但无法确认包管理器则返回部分失败并给出人工命令。0.1.33 及更早版本没有这项能力，从旧版本升级时必须先人工更新一次 CLI，再运行新版升级流程：
 
@@ -101,6 +101,9 @@ supertask db check   # 完整性、外键、业务表和运行状态检查
 | PM2 命令硬超时 | `15000` ms | `SUPERTASK_PM2_COMMAND_TIMEOUT_MS`；超时后强制终止 CLI，避免管理锁和 macOS supervisor 永久卡死 |
 | PM2 管理锁等待 | `15000` ms | `SUPERTASK_PM2_MANAGEMENT_LOCK_TIMEOUT_MS`；超过后拒绝并发生命周期操作 |
 | macOS supervisor 命令超时 | 继承 PM2 命令硬超时 | `SUPERTASK_PM2_SUPERVISOR_COMMAND_TIMEOUT_MS` 可单独覆盖 |
+| 平台 Bearer 鉴权（可选） | 未启用 | `SUPERTASK_API_TOKEN`；启用后保护全部 `/api/*` 与 SSR 页面，仅 `/health` 与 `/assets/*` 公开（本机浏览器直连 Dashboard 请留空） |
+| 生命周期 Webhook（可选） | 未启用 | `SUPERTASK_WEBHOOK_URL` 与可选 `SUPERTASK_WEBHOOK_SECRET`（HMAC-SHA256，Gateway 进程侧派发并在停机时有界排空） |
+| 常驻 Server Runner（可选） | `opencode-cli` | `SUPERTASK_RUNNER=opencode-server`，需配 `OPENCODE_URL` 与 `OPENCODE_PASSWORD`（或 `OPENCODE_SERVER_PASSWORD`）；非回环明文 HTTP 需显式 `SUPERTASK_ALLOW_INSECURE_HTTP=1` |
 
 数据库连接启用 WAL 和 5 秒 `busy_timeout`。连接初始化采用 `PRAGMA user_version` + 4 张核心表存在性快路径跳过重复扫盘迁移；首次建库、版本升级、上次外键校验失败或 `restore()` 将 `user_version` 重置为 `0` 后进入慢路径，自动执行 migrations、开启外键并无条件运行全库 `PRAGMA foreign_key_check`（Gateway 每次启动还会额外执行 `assertNoOrphanRunningTaskRuns()` 拦截孤立 `running` 执行记录），检查失败会拒绝继续运行且不写 `user_version`，不会自动删除用户数据。为了让 PM2 在新版未 ready 时安全恢复旧 Gateway，`0005` 起 migration 只允许 expand-only 变更：新增表、非唯一索引，以及可空或带默认值的新增列。删除、重命名、收紧约束和数据改写必须放到后续 contract 版本，等旧二进制不再是回滚目标后执行。
 

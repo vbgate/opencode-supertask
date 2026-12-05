@@ -24,6 +24,8 @@
 | `core/cron-parser.ts` | cron 表达式校验与下一次运行时间 |
 | `core/duration.ts` | CLI 友好时长与 ISO 8601 解析 |
 | `core/process-control.ts` | 校验并终止 Worker/Watchdog 记录的受管进程组 |
+| `core/env-sanitize.ts` | 统一剥离网关/服务端密钥（`SUPERTASK_API_TOKEN`/`WEBHOOK`/`OPENCODE_*PASSWORD`）的子进程环境构造 |
+| `core/metadata.ts` | 不透明任务/模板 `metadata` JSON 校验（≤16 KB）与安全解析 |
 | `core/opencode-cli.ts` | OpenCode 1.x/2.x 差异的唯一入口：可执行文件、版本探测、按版本生成 `run` 参数（2.x 含 `--standalone`/`--title=`/`--`） |
 | `core/opencode-catalog.ts` | 按版本读取项目可用的 Agent、模型与 variants（2.x 过滤 `enabled === false` 并 30s 缓存） |
 | `worker/run-output.ts` | 环形数组按行收集 OpenCode 输出尾部，锁定首个顶层 Session ID |
@@ -34,7 +36,9 @@
 | `cli/gateway-wake.ts` | 写入队列后对本机 Gateway 的 best-effort `/api/internal/wake` 唤醒 |
 | `cli/validation.ts` | CLI ID、整数范围与任务状态的严格解析 |
 | `gateway/config.ts` | Gateway 配置加载、校验与 v1 兼容 |
-| `gateway/events.ts` | `GatewayEventBus`：全局/单 run 事件广播、环形日志缓冲与零空等唤醒 |
+| `gateway/events.ts` | `GatewayEventBus`：按 `cwd` 隔离的全局/单 run 事件广播、环形日志缓冲与零空等唤醒 |
+| `gateway/webhook.ts` | 任务生命周期异步 Webhook 回调（HMAC-SHA256、`redirect: 'error'`、2.4.3 工具报错摘要、停机排空） |
+| `worker/runners/opencode-server.ts` | 可选常驻 OpenCode 2.x HTTP/SSE Runner（`SUPERTASK_RUNNER=opencode-server`）、子会话跟踪与远端中断 |
 | `gateway/health.ts` | ready 锁与内部循环健康快照 |
 | `gateway/scheduler/job-templates.ts` | 模板克隆 + `maxInstances` 检查 |
 | `gateway/watchdog/heartbeat.ts` | 心跳超时检测 + kill + 重试/死信 |

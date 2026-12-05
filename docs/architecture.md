@@ -2,7 +2,7 @@
 
 > 状态：当前有效
 > 最后核对：2026-12-05
-> 适用版本：v0.2.1（源码 `main` 分支）
+> 适用版本：v0.3.2（源码 `main` 分支）
 
 ## 结论与适用边界
 
@@ -38,9 +38,9 @@ Dashboard ────────┘   │    ↑                 ↑
 | 组件 | 职责 | 主要源码 |
 |---|---|---|
 | Service 层 | 校验、CRUD、状态流转、索引化队列派发、批量操作、数据库维护 | [`src/core/services/`](../src/core/services/) |
-| 数据层 | SQLite 连接、WAL、expand-only 迁移（含 `0009` 7 条索引）、外键校验、单例锁表 | [`src/core/db/index.ts`](../src/core/db/index.ts) |
-| 事件总线 | 全局任务/模板事件广播、单 run 有界环形日志缓冲与零空等唤醒 | [`src/gateway/events.ts`](../src/gateway/events.ts) |
-| Worker | 抢占任务、启动 guardian launcher 与目标 Agent、心跳、超时、SSE 日志推送与结果落库 | [`src/worker/index.ts`](../src/worker/index.ts)、[`src/worker/launcher.ts`](../src/worker/launcher.ts) |
+| 数据层 | SQLite 连接、WAL、expand-only 迁移（含 `0009` 7 条索引、`0010` 不透明 `metadata` 列、`0011` `task_runs_session_id_idx` 索引）、外键校验、单例锁表 | [`src/core/db/index.ts`](../src/core/db/index.ts) |
+| 事件与回调 | 全局任务/模板按 `cwd` 隔离事件广播、单 run 有界环形日志缓冲、零空等唤醒、HMAC-SHA256 生命周期 Webhook 与停机排空 | [`src/gateway/events.ts`](../src/gateway/events.ts)、[`src/gateway/webhook.ts`](../src/gateway/webhook.ts) |
+| Worker | 抢占任务、按配置选择 `opencode-cli`（guardian launcher）或 `opencode-server`（常驻 2.x HTTP/SSE Runner）、子进程密钥剥离、心跳、超时、SSE 日志推送与结果落库 | [`src/worker/index.ts`](../src/worker/index.ts)、[`src/worker/launcher.ts`](../src/worker/launcher.ts)、[`src/worker/runners/opencode-server.ts`](../src/worker/runners/opencode-server.ts) |
 | Scheduler | 检查到期模板并克隆普通任务、发布变更事件与唤醒 Worker | [`src/gateway/scheduler/`](../src/gateway/scheduler/) |
 | Watchdog | 恢复心跳过期任务、清理历史数据 | [`src/gateway/watchdog/`](../src/gateway/watchdog/) |
 | Dashboard | 三段式控制中枢 SSR 页面（`GET /` 瘦身至 83.6 KB）、SSE 实时流（`/api/events`、`/api/runs/:id/stream`，断线自动重连补同步与弹窗草稿保护）、Top Layer Toast、按需日志（`/api/runs/:id/log`）、ETag 静态资产（`app.css`/`app.js`/`i18n-*.js`）、非模态 Inspector、OpenCode 2.4.3 结构化日志解析与安全管理 API | [`src/web/index.tsx`](../src/web/index.tsx)、[`src/web/log-presenter.ts`](../src/web/log-presenter.ts)、[`src/web/payload.ts`](../src/web/payload.ts)、[`src/web/assets/`](../src/web/assets/) |
@@ -55,7 +55,7 @@ Gateway 启动时按以下顺序工作：
 3. 用 `BEGIN IMMEDIATE` 更新 `gateway_lock`。锁每 10 秒心跳；活跃或身份无法确认的 Gateway PID 会阻止双主，身份识别覆盖直接 Gateway 入口和公开的 `supertask gateway`/CLI 前台入口；陈旧锁若已确认 PID 被无关进程复用才安全接管。心跳由 `createLockHeartbeatTracker()` 管理：仅对 `SQLITE_BUSY`/`SQLITE_LOCKED` 瞬态锁竞争在陈旧阈值内允许有限重试，遇到锁行丢失（`changes === 0`）或锁表缺失/库损坏等致命错误立即自停；此时 `ready_at` 仍为空。
 4. 启动前先执行 `assertNoOrphanRunningTaskRuns()` 拦截历史或受损库中失去父任务的孤立 `running` `task_runs`（命中即失败关闭并释放锁），再收敛孤儿运行态和不可恢复依赖，初始化 Scheduler（异步阶段均复检 `shuttingDown`/`stopped` 防止早到 `SIGTERM` 泄漏定时器或重入停机），随后绑定内嵌 Dashboard（显式配置 `idleTimeout: 60` 避免 Bun 默认 10 秒超时误断 15 秒心跳的 SSE 长连接）；所有可能阻止启动的初始化完成后才启动 Watchdog 与 Worker，并把当前包版本和 `ready_at` 一起写入锁。Dashboard 端口冲突等启动失败不会先执行队列任务。
 5. Gateway 把本次启动时的配置快照注入 Dashboard。网页保存配置先读取请求体再同步执行读-合-校验-原子写文件（避免并发 `PUT /api/config` 丢更新），不伪装成已热加载；仅当 PM2 进程 PID、新鲜 ready 锁和运行作用域都匹配当前 Gateway 时，网页才允许在响应返回后发送 `SIGTERM`，复用既有优雅停机并由 PM2 自动拉起。前台 Gateway 不提供网页自动重启。
-6. 收到 `SIGINT` 或 `SIGTERM` 时先停止接单，等待 `worker.shutdownGracePeriodMs`（已提前以退出码 125 退出的未放行 launcher 不会空等满宽限期）；宽限期内完成的任务正常落库。剩余任务只有在受管进程组确认排空后，才会原子关闭 run 并重置为 `pending`；无法确认排空的 run 保持隔离，交给 Watchdog 继续处理。
+6. 收到 `SIGINT` 或 `SIGTERM` 时先停止接单，等待 `worker.shutdownGracePeriodMs`（已提前以退出码 125 退出的未放行 launcher 不会空等满宽限期）；宽限期内完成的任务正常落库。剩余任务只有在受管进程组确认排空（或 HTTP Runner 确认远端中断）后，才会原子关闭 run 并重置为 `pending`；无法确认排空的 run 保持隔离，交给 Watchdog 继续处理。停机最后会调用 `drainPendingWebhooks()` 有界排空在途 Webhook 再释放锁与关闭数据库。
 
 单例锁防止两个 Gateway 同时调度，但不构成跨主机租约。SQLite 文件只适合由同一台机器上的进程共享。
 
@@ -166,7 +166,7 @@ pending / running / failed ──cancel──> cancelled
 
 ## 安全边界
 
-Dashboard 只绑定 `127.0.0.1`，所有请求的 Host 必须是 `localhost`、`127.0.0.1` 或 `[::1]`，浏览器发起的所有 `/api/*` 请求都检查 `Sec-Fetch-Site`（能力目录 GET 会启动 OpenCode 并加载项目插件，不能被跨站 `<img>` 触发），写请求再检查同源 `Origin`，数据库字符串输出到 HTML 前转义。网页需要 PM2/systemd 状态时通过独立、总超时受限的 Bun runner 异步探测，并在 Gateway 内短时缓存，不阻塞 Worker、Watchdog 或锁心跳。这是本机可信用户边界，不是完整鉴权系统；不要通过反向代理或端口转发直接暴露到不可信网络。
+Dashboard 只绑定 `127.0.0.1`，所有请求的 Host 必须是 `localhost`、`127.0.0.1` 或 `[::1]`，浏览器发起的所有 `/api/*` 请求都检查 `Sec-Fetch-Site`（能力目录 GET 会启动 OpenCode 并加载项目插件，不能被跨站 `<img>` 触发），写请求再检查同源 `Origin`，数据库字符串输出到 HTML 前转义。当启用 `SUPERTASK_API_TOKEN`（平台集成模式）时，除 `/health` 与 `/assets/*` 外的全部 `/api/*` 接口与 SSR 页面均强制要求 `Authorization: Bearer <token>`（常数时间比对）；CLI `logs --follow` 与内部唤醒在发送 Bearer Token 前必须以 `redirect: 'error'` 先核对 `/health` 与本机新鲜 ready `gateway_lock` 的 `pid`/`readyAt`/`dbPath`。`/api/events?cwd=` 采用严格 fail-closed 过滤，批量变更按 `cwd` 分组独立广播，杜绝跨项目路径或任务 ID 泄漏；所有受管子进程及 OpenCode 探测子进程均经 `src/core/env-sanitize.ts` 剥离 `SUPERTASK_API_TOKEN`、`SUPERTASK_WEBHOOK_*` 与 `OPENCODE_*PASSWORD`。网页需要 PM2/systemd 状态时通过独立、总超时受限的 Bun runner 异步探测，并在 Gateway 内短时缓存，不阻塞 Worker、Watchdog 或锁心跳。未配置 `SUPERTASK_API_TOKEN` 时为本机可信用户边界，不要通过反向代理或端口转发直接暴露到不可信网络。
 
 数据库危险操作集中在 `DatabaseMaintenanceService`：备份通过 SQLite 序列化得到一致快照，并转换成无需 WAL sidecar 的独立文件；清空在 `BEGIN IMMEDIATE` 内完成备份并动态删除全部业务表数据（包括新版本 expand-only 表），同时保留 `gateway_lock` 和 migration 元数据，循环外键通过事务级延迟检查收敛；恢复从已打开的 SQLite 源连接序列化包含已提交 WAL 页的一致快照，拒绝当前库的符号链接/硬链接别名，执行缺失 migration 和复检，再动态比较 source/live 业务表与可写列。source-only 表/列会在任何删除前失败关闭；双方共有的未来列完整复制；live-only 列仅在可空或带默认值时允许，live-only 新表按旧时间点的空状态清理，避免旧二进制恢复新快照或新二进制恢复旧快照时形成混合数据。最终在当前连接的 `BEGIN EXCLUSIVE` 事务中原位替换业务数据。恢复期间并发写入只能在事务前完成或在提交后成功，不存在“写入已返回成功却被文件换位静默丢失”的窗口。CLI 层只对“PM2 PID 与当前数据库新鲜 ready 锁一致”的 Gateway 自动停启，并在操作失败时恢复原运行状态；其他活跃 Gateway 仍由 Service 拒绝，避免误杀另一套实例。Dashboard 清空只允许当前 Gateway 且仍拒绝运行中任务。恢复会清理运行时锁，并把快照中的遗留运行状态收敛为可重新调度的状态。Watchdog 历史清理使用防重入、有索引的有界事务批次；不可恢复的依赖通过递归事件更新一次收敛整条下游链，不再在每个 Worker poll 全局扫描。
 
