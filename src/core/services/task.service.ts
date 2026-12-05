@@ -1,6 +1,7 @@
 // 任务服务层
 // 封装所有任务相关的 CRUD 操作
 
+import type { Database } from 'bun:sqlite';
 import { db, getSqlite, schema } from '@core/db';
 import { eq, and, desc, asc, sql, isNull, or, type SQL } from 'drizzle-orm';
 import type { Task, NewTask, TaskStatus } from '@core/db/schema';
@@ -215,21 +216,51 @@ function legacyCwdCondition(): SQL {
 }
 
 /**
+ * TASK_BATCH_TRIM_CHARACTERS 全部 25 个 ECMAScript 空白字符按 Unicode 码点合并后的 10 个半开区间 [lo, hi)。
+ * 任何首字符属于空白集合的字符串都必然落入其一，且每段均精准命中 tasks_batch_status_idx 窄范围扫描。
+ */
+const LEADING_BATCH_WHITESPACE_RANGES: ReadonlyArray<readonly [string, string]> = [
+    ['\t', '\x0e'],       // U+0009..U+000D (\t \n \v \f \r)
+    [' ', '!'],           // U+0020
+    ['\u00a0', '\u00a1'], // U+00A0
+    ['\u1680', '\u1681'], // U+1680
+    ['\u2000', '\u200b'], // U+2000..U+200A
+    ['\u2028', '\u202a'], // U+2028..U+2029
+    ['\u202f', '\u2030'], // U+202F
+    ['\u205f', '\u2060'], // U+205F
+    ['\u3000', '\u3001'], // U+3000
+    ['\ufeff', '\uff00'], // U+FEFF
+];
+
+/**
  * 兼顾索引性能与历史未规范空白 batch_id 兼容：
- * 等值分支直接命中 tasks_batch_status_idx(batch_id, status)，
- * 遗留带空白分支仅扫描该覆盖索引的非空子集，不触碰大表堆页。
+ * 等值分支直接命中 tasks_batch_status_idx(batch_id, status)；
+ * 遗留带尾随/前导空白分支拆为精确前缀与空白码点区间，全走覆盖索引极窄范围点查，
+ * 彻底避免全扫所有非空 batch_id，同时 100% 兼容全部 ASCII 与 Unicode 空白字符。
  */
 function batchIdMatchCondition(normalizedBatchId: string): SQL {
-    return sql`${tasks.id} IN (
-        SELECT batch_exact.id FROM tasks AS batch_exact
-        WHERE batch_exact.batch_id = ${normalizedBatchId}
-        UNION ALL
-        SELECT batch_legacy.id FROM tasks AS batch_legacy
-        WHERE batch_legacy.batch_id IS NOT NULL
-          AND batch_legacy.batch_id <> ${normalizedBatchId}
-          AND length(batch_legacy.batch_id) > length(${normalizedBatchId})
-          AND trim(batch_legacy.batch_id, ${TASK_BATCH_TRIM_CHARACTERS}) = ${normalizedBatchId}
-    )`;
+    const trailingAsciiUpper = `${normalizedBatchId}!`;
+    const trailingUnicodeLower = `${normalizedBatchId}\u00a0`;
+    const trailingUnicodeUpper = `${normalizedBatchId}\uff00`;
+
+    const branches: SQL[] = [
+        sql`SELECT batch_exact.id FROM tasks AS batch_exact WHERE batch_exact.batch_id = ${normalizedBatchId}`,
+        sql`SELECT batch_trail_ascii.id FROM tasks AS batch_trail_ascii
+            WHERE batch_trail_ascii.batch_id > ${normalizedBatchId}
+              AND batch_trail_ascii.batch_id < ${trailingAsciiUpper}
+              AND trim(batch_trail_ascii.batch_id, ${TASK_BATCH_TRIM_CHARACTERS}) = ${normalizedBatchId}`,
+        sql`SELECT batch_trail_uni.id FROM tasks AS batch_trail_uni
+            WHERE batch_trail_uni.batch_id >= ${trailingUnicodeLower}
+              AND batch_trail_uni.batch_id < ${trailingUnicodeUpper}
+              AND trim(batch_trail_uni.batch_id, ${TASK_BATCH_TRIM_CHARACTERS}) = ${normalizedBatchId}`,
+    ];
+    for (const [lower, upper] of LEADING_BATCH_WHITESPACE_RANGES) {
+        branches.push(sql`SELECT batch_lead.id FROM tasks AS batch_lead
+            WHERE batch_lead.batch_id >= ${lower}
+              AND batch_lead.batch_id < ${upper}
+              AND trim(batch_lead.batch_id, ${TASK_BATCH_TRIM_CHARACTERS}) = ${normalizedBatchId}`);
+    }
+    return sql`${tasks.id} IN (${sql.join(branches, sql` UNION ALL `)})`;
 }
 
 function activeExecutionCondition(): SQL {
@@ -360,33 +391,138 @@ const COUNT_RUNNING_UNSCOPED_SQL = `
         ) AS count
 `;
 
-const DASHBOARD_OVERVIEW_SQL = `
-    WITH active_run_tasks(task_id) AS MATERIALIZED (
-        SELECT DISTINCT task_id
-        FROM task_runs
-        WHERE status = 'running'
-    )
+const COUNT_RUNNING_BY_CWD_SQL = `
+    SELECT
+        (SELECT count(*) FROM tasks WHERE status = 'running' AND cwd = ?)
+        + (
+            SELECT count(DISTINCT r.task_id)
+            FROM task_runs AS r
+            INNER JOIN tasks AS t ON t.id = r.task_id
+            WHERE r.status = 'running' AND t.status <> 'running' AND t.cwd = ?
+        ) AS count
+`;
+
+const COUNT_RUNNING_LEGACY_CWD_SQL = `
+    SELECT
+        (SELECT count(*) FROM tasks WHERE status = 'running' AND (cwd IS NULL OR trim(cwd) = ''))
+        + (
+            SELECT count(DISTINCT r.task_id)
+            FROM task_runs AS r
+            INNER JOIN tasks AS t ON t.id = r.task_id
+            WHERE r.status = 'running'
+              AND t.status <> 'running'
+              AND (t.cwd IS NULL OR trim(t.cwd) = '')
+        ) AS count
+`;
+
+function buildCountRunningByBatchSql(cwdMode: 'none' | 'exact' | 'legacy'): string {
+    const taskCwdClause = cwdMode === 'exact'
+        ? 'AND cwd = ?'
+        : cwdMode === 'legacy'
+            ? "AND (cwd IS NULL OR trim(cwd) = '')"
+            : '';
+    const joinedCwdClause = cwdMode === 'exact'
+        ? 'AND t.cwd = ?'
+        : cwdMode === 'legacy'
+            ? "AND (t.cwd IS NULL OR trim(t.cwd) = '')"
+            : '';
+    return `
+        SELECT
+            (
+                SELECT count(*)
+                FROM tasks
+                WHERE status = 'running'
+                  AND batch_id IS NOT NULL
+                  AND batch_id > ''
+                  AND trim(batch_id, ?) = ?
+                  ${taskCwdClause}
+            )
+            + (
+                SELECT count(DISTINCT r.task_id)
+                FROM task_runs AS r
+                INNER JOIN tasks AS t ON t.id = r.task_id
+                WHERE r.status = 'running'
+                  AND t.status <> 'running'
+                  AND t.batch_id IS NOT NULL
+                  AND t.batch_id > ''
+                  AND trim(t.batch_id, ?) = ?
+                  ${joinedCwdClause}
+            ) AS count
+    `;
+}
+
+const COUNT_RUNNING_BY_BATCH_GLOBAL_SQL = buildCountRunningByBatchSql('none');
+const COUNT_RUNNING_BY_BATCH_CWD_SQL = buildCountRunningByBatchSql('exact');
+const COUNT_RUNNING_BY_BATCH_LEGACY_CWD_SQL = buildCountRunningByBatchSql('legacy');
+
+const DASHBOARD_OVERVIEW_BY_STATUS_SQL = `
     SELECT
         t.cwd AS project_cwd,
-        COUNT(*) AS total,
-        SUM(CASE WHEN t.status = 'pending' THEN 1 ELSE 0 END) AS pending,
-        SUM(CASE WHEN t.status = 'running' THEN 1 ELSE 0 END) AS running_status,
-        SUM(CASE WHEN t.status = 'running' OR EXISTS (
-            SELECT 1 FROM active_run_tasks AS art WHERE art.task_id = t.id
-        ) THEN 1 ELSE 0 END) AS active_execution,
-        SUM(CASE WHEN t.status = 'done' THEN 1 ELSE 0 END) AS done,
-        SUM(CASE WHEN t.status = 'failed' THEN 1 ELSE 0 END) AS failed,
-        SUM(CASE WHEN t.status = 'dead_letter' THEN 1 ELSE 0 END) AS dead_letter,
-        SUM(CASE WHEN t.status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled,
+        t.status AS task_status,
+        COUNT(*) AS status_count,
         MAX(t.created_at) AS last_created_at,
         MAX(t.id) AS last_task_id,
         SUM(CASE WHEN t.status = 'done' AND t.finished_at IS NOT NULL AND t.finished_at >= ? THEN 1 ELSE 0 END) AS done_7d,
         SUM(CASE WHEN t.status IN ('failed', 'dead_letter') AND t.finished_at IS NOT NULL AND t.finished_at >= ? THEN 1 ELSE 0 END) AS failed_7d,
         SUM(CASE WHEN t.status = 'done' AND t.started_at IS NOT NULL AND t.finished_at IS NOT NULL AND t.finished_at >= ? AND t.finished_at >= t.started_at THEN (t.finished_at - t.started_at) * 1000.0 ELSE 0 END) AS duration_sum_ms_7d,
-        SUM(CASE WHEN t.status = 'done' AND t.started_at IS NOT NULL AND t.finished_at IS NOT NULL AND t.finished_at >= ? AND t.finished_at >= t.started_at THEN 1 ELSE 0 END) AS duration_count_7d
+        SUM(CASE WHEN t.status = 'done' AND t.started_at IS NOT NULL AND t.finished_at IS NOT NULL AND t.finished_at >= ? AND t.finished_at >= t.started_at THEN 1 ELSE 0 END) AS duration_count_7d,
+        MIN(CASE WHEN t.status IN ('done', 'failed', 'dead_letter') AND t.finished_at IS NOT NULL AND t.finished_at >= ? THEN t.finished_at END) AS min_finished_7d
     FROM tasks AS t
+    GROUP BY t.cwd, t.status
+`;
+
+const DASHBOARD_OVERVIEW_EXTRA_ACTIVE_RUNS_SQL = `
+    SELECT
+        t.cwd AS project_cwd,
+        COUNT(DISTINCT r.task_id) AS extra_active
+    FROM task_runs AS r
+    INNER JOIN tasks AS t ON t.id = r.task_id
+    WHERE r.status = 'running'
+      AND t.status <> 'running'
     GROUP BY t.cwd
 `;
+
+interface DashboardOverviewSnapshot {
+    dataVersion: number;
+    totalChanges: number;
+    writeEpoch: number;
+    computedCutoff7dSec: number;
+    next7dExpirySec: number | null;
+    global: DashboardStatusStats;
+    legacyStats: DashboardStatusStats;
+    hasLegacyCwd: boolean;
+    legacyTaskCount: number;
+    byCwdStats: Map<string, DashboardStatusStats>;
+    sortedProjects: DashboardProjectSummary[];
+}
+
+const dashboardOverviewCache = new WeakMap<Database, {
+    writeEpoch: number;
+    snapshot: DashboardOverviewSnapshot | null;
+}>();
+
+export function invalidateDashboardOverviewCache(sqlite: Database): void {
+    const entry = dashboardOverviewCache.get(sqlite);
+    if (entry) {
+        entry.writeEpoch += 1;
+        entry.snapshot = null;
+    } else {
+        dashboardOverviewCache.set(sqlite, { writeEpoch: 1, snapshot: null });
+    }
+}
+
+function readSqliteMutationStamp(sqlite: Database): { dataVersion: number; totalChanges: number } {
+    const dataVersionRow = sqlite.query('PRAGMA data_version').get() as { data_version?: number } | null;
+    const totalChangesRow = sqlite.query('SELECT total_changes() AS changes').get() as { changes?: number } | null;
+    return {
+        dataVersion: Number(dataVersionRow?.data_version ?? 0),
+        totalChanges: Number(totalChangesRow?.changes ?? 0),
+    };
+}
+
+function cloneDashboardStats(stats: DashboardStatusStats): DashboardStatusStats {
+    return { ...stats };
+}
 
 const NEXT_CANDIDATE_GLOBAL_SQL = buildNextCandidateSql(false);
 const NEXT_CANDIDATE_SCOPED_SQL = buildNextCandidateSql(true);
@@ -671,35 +807,50 @@ export class TaskService {
     static async countRunning(
         scope: { cwd?: string; legacyCwd?: boolean; batchId?: string } = {},
     ): Promise<number> {
-        if (!scope.legacyCwd && scope.cwd === undefined && scope.batchId === undefined) {
-            const row = getSqlite().query(COUNT_RUNNING_UNSCOPED_SQL).get() as { count: number } | null;
-            return Number(row?.count ?? 0);
-        }
-        const scopeConditions: SQL[] = scope.legacyCwd
-            ? [legacyCwdCondition()]
-            : this.buildScopeWhere(scope);
+        const sqlite = getSqlite();
         if (scope.batchId !== undefined) {
             const batchId = normalizeTaskBatchId(scope.batchId);
-            scopeConditions.push(batchId ? batchIdMatchCondition(batchId) : sql`0`);
+            if (!batchId) return 0;
+            const trimChars = TASK_BATCH_TRIM_CHARACTERS;
+            if (scope.legacyCwd) {
+                const row = sqlite.query(COUNT_RUNNING_BY_BATCH_LEGACY_CWD_SQL).get(
+                    trimChars,
+                    batchId,
+                    trimChars,
+                    batchId,
+                ) as { count: number } | null;
+                return Number(row?.count ?? 0);
+            }
+            if (scope.cwd !== undefined) {
+                const row = sqlite.query(COUNT_RUNNING_BY_BATCH_CWD_SQL).get(
+                    trimChars,
+                    batchId,
+                    scope.cwd,
+                    trimChars,
+                    batchId,
+                    scope.cwd,
+                ) as { count: number } | null;
+                return Number(row?.count ?? 0);
+            }
+            const row = sqlite.query(COUNT_RUNNING_BY_BATCH_GLOBAL_SQL).get(
+                trimChars,
+                batchId,
+                trimChars,
+                batchId,
+            ) as { count: number } | null;
+            return Number(row?.count ?? 0);
         }
-        return db.transaction((tx) => {
-            const runningTasks = tx
-                .select({ count: sql<number>`count(*)` })
-                .from(tasks)
-                .where(and(eq(tasks.status, 'running'), ...scopeConditions))
-                .get();
-            const runsWithoutRunningTask = tx
-                .select({ count: sql<number>`count(DISTINCT ${taskRuns.taskId})` })
-                .from(taskRuns)
-                .innerJoin(tasks, eq(tasks.id, taskRuns.taskId))
-                .where(and(
-                    eq(taskRuns.status, 'running'),
-                    sql`${tasks.status} <> 'running'`,
-                    ...scopeConditions,
-                ))
-                .get();
-            return Number(runningTasks?.count ?? 0) + Number(runsWithoutRunningTask?.count ?? 0);
-        }, { behavior: 'deferred' });
+
+        if (scope.legacyCwd) {
+            const row = sqlite.query(COUNT_RUNNING_LEGACY_CWD_SQL).get() as { count: number } | null;
+            return Number(row?.count ?? 0);
+        }
+        if (scope.cwd !== undefined) {
+            const row = sqlite.query(COUNT_RUNNING_BY_CWD_SQL).get(scope.cwd, scope.cwd) as { count: number } | null;
+            return Number(row?.count ?? 0);
+        }
+        const row = sqlite.query(COUNT_RUNNING_UNSCOPED_SQL).get() as { count: number } | null;
+        return Number(row?.count ?? 0);
     }
 
     static async start(id: number, scope: { cwd?: string } = {}): Promise<Task | null> {
@@ -1499,132 +1650,207 @@ export class TaskService {
 
         const cutoff7dSec = Math.floor(Date.now() / 1000) - 7 * 86_400;
         const sqlite = getSqlite();
-        const rows = sqlite.query(DASHBOARD_OVERVIEW_SQL).all(
-            cutoff7dSec,
-            cutoff7dSec,
-            cutoff7dSec,
-            cutoff7dSec,
-        ) as Array<{
-            project_cwd: string | null;
-            total: number;
-            pending: number;
-            running_status: number;
-            active_execution: number;
-            done: number;
-            failed: number;
-            dead_letter: number;
-            cancelled: number;
-            last_created_at: number | null;
-            last_task_id: number;
-            done_7d: number;
-            failed_7d: number;
-            duration_sum_ms_7d: number;
-            duration_count_7d: number;
-        }>;
-
-        const globalStats = emptyDashboardStats();
-        const legacyStats = emptyDashboardStats();
-        const allProjects: Array<{
-            summary: DashboardProjectSummary;
-            stats: DashboardStatusStats;
-            lastCreatedAtSec: number;
-            lastTaskId: number;
-        }> = [];
-        let hasLegacyCwd = false;
-        let legacyTaskCount = 0;
-        let scopedStats: DashboardStatusStats | null = null;
-
-        for (const row of rows) {
-            const total = Number(row.total ?? 0);
-            const pending = Number(row.pending ?? 0);
-            const running = Number(row.running_status ?? 0);
-            const activeExecution = Number(row.active_execution ?? 0);
-            const done = Number(row.done ?? 0);
-            const failed = Number(row.failed ?? 0);
-            const deadLetter = Number(row.dead_letter ?? 0);
-            const cancelled = Number(row.cancelled ?? 0);
-
-            globalStats.total += total;
-            globalStats.pending += pending;
-            globalStats.running += running;
-            globalStats.activeExecution += activeExecution;
-            globalStats.done += done;
-            globalStats.failed += failed;
-            globalStats.dead_letter += deadLetter;
-            globalStats.cancelled += cancelled;
-
-            const isLegacy = row.project_cwd === null || row.project_cwd.trim() === '';
-            if (isLegacy) {
-                if (total > 0) hasLegacyCwd = true;
-                legacyTaskCount += total;
-                legacyStats.total += total;
-                legacyStats.pending += pending;
-                legacyStats.running += running;
-                legacyStats.activeExecution += activeExecution;
-                legacyStats.done += done;
-                legacyStats.failed += failed;
-                legacyStats.dead_letter += deadLetter;
-                legacyStats.cancelled += cancelled;
-                continue;
-            }
-
-            const rowStats: DashboardStatusStats = {
-                total,
-                pending,
-                running,
-                activeExecution,
-                done,
-                failed,
-                dead_letter: deadLetter,
-                cancelled,
-            };
-
-            if (!options.legacyCwd && options.cwd !== undefined && row.project_cwd === options.cwd) {
-                scopedStats = rowStats;
-            }
-
-            const durationCount = Number(row.duration_count_7d ?? 0);
-            const durationSum = Number(row.duration_sum_ms_7d ?? 0);
-            allProjects.push({
-                stats: rowStats,
-                lastCreatedAtSec: row.last_created_at === null ? -1 : Number(row.last_created_at),
-                lastTaskId: Number(row.last_task_id ?? 0),
-                summary: {
-                    cwd: row.project_cwd!,
-                    total,
-                    pending,
-                    running: activeExecution,
-                    failed: failed + deadLetter,
-                    done,
-                    deadLetter,
-                    cancelled,
-                    lastCreatedAt: row.last_created_at === null ? null : Number(row.last_created_at) * 1000,
-                    done7d: Number(row.done_7d ?? 0),
-                    failed7d: Number(row.failed_7d ?? 0),
-                    avgDurationMs7d: durationCount > 0
-                        ? Math.round(durationSum / durationCount)
-                        : null,
-                },
-            });
+        const stamp = readSqliteMutationStamp(sqlite);
+        let cacheEntry = dashboardOverviewCache.get(sqlite);
+        if (!cacheEntry) {
+            cacheEntry = { writeEpoch: 0, snapshot: null };
+            dashboardOverviewCache.set(sqlite, cacheEntry);
         }
 
-        allProjects.sort((a, b) => (
-            (b.lastCreatedAtSec - a.lastCreatedAtSec) || (b.lastTaskId - a.lastTaskId)
-        ));
-        const projects = allProjects.slice(0, projectLimit).map((item) => item.summary);
+        let snapshot = cacheEntry.snapshot;
+        const cacheHit = snapshot !== null
+            && snapshot.dataVersion === stamp.dataVersion
+            && snapshot.totalChanges === stamp.totalChanges
+            && snapshot.writeEpoch === cacheEntry.writeEpoch
+            && cutoff7dSec >= snapshot.computedCutoff7dSec
+            && (snapshot.next7dExpirySec === null || cutoff7dSec <= snapshot.next7dExpirySec);
+
+        if (!cacheHit) {
+            const statusRows = sqlite.query(DASHBOARD_OVERVIEW_BY_STATUS_SQL).all(
+                cutoff7dSec,
+                cutoff7dSec,
+                cutoff7dSec,
+                cutoff7dSec,
+                cutoff7dSec,
+            ) as Array<{
+                project_cwd: string | null;
+                task_status: string | null;
+                status_count: number;
+                last_created_at: number | null;
+                last_task_id: number;
+                done_7d: number;
+                failed_7d: number;
+                duration_sum_ms_7d: number;
+                duration_count_7d: number;
+                min_finished_7d: number | null;
+            }>;
+
+            const extraActiveRows = sqlite.query(DASHBOARD_OVERVIEW_EXTRA_ACTIVE_RUNS_SQL).all() as Array<{
+                project_cwd: string | null;
+                extra_active: number;
+            }>;
+
+            const globalStats = emptyDashboardStats();
+            const legacyStats = emptyDashboardStats();
+            let hasLegacyCwd = false;
+            let legacyTaskCount = 0;
+            let next7dExpirySec: number | null = null;
+
+            interface ProjectAccumulator {
+                cwd: string;
+                stats: DashboardStatusStats;
+                lastCreatedAtSec: number;
+                lastTaskId: number;
+                done7d: number;
+                failed7d: number;
+                durationSumMs7d: number;
+                durationCount7d: number;
+            }
+
+            const projectMap = new Map<string, ProjectAccumulator>();
+            const getOrCreateProject = (cwd: string): ProjectAccumulator => {
+                let acc = projectMap.get(cwd);
+                if (!acc) {
+                    acc = {
+                        cwd,
+                        stats: emptyDashboardStats(),
+                        lastCreatedAtSec: -1,
+                        lastTaskId: 0,
+                        done7d: 0,
+                        failed7d: 0,
+                        durationSumMs7d: 0,
+                        durationCount7d: 0,
+                    };
+                    projectMap.set(cwd, acc);
+                }
+                return acc;
+            };
+
+            const applyStatusCount = (target: DashboardStatusStats, status: string | null, count: number) => {
+                target.total += count;
+                switch (status) {
+                    case 'pending':
+                        target.pending += count;
+                        break;
+                    case 'running':
+                        target.running += count;
+                        target.activeExecution += count;
+                        break;
+                    case 'done':
+                        target.done += count;
+                        break;
+                    case 'failed':
+                        target.failed += count;
+                        break;
+                    case 'dead_letter':
+                        target.dead_letter += count;
+                        break;
+                    case 'cancelled':
+                        target.cancelled += count;
+                        break;
+                }
+            };
+
+            for (const row of statusRows) {
+                const count = Number(row.status_count ?? 0);
+                applyStatusCount(globalStats, row.task_status, count);
+
+                if (row.min_finished_7d !== null && row.min_finished_7d !== undefined) {
+                    const candidate = Number(row.min_finished_7d);
+                    if (next7dExpirySec === null || candidate < next7dExpirySec) {
+                        next7dExpirySec = candidate;
+                    }
+                }
+
+                const isLegacy = row.project_cwd === null || row.project_cwd.trim() === '';
+                if (isLegacy) {
+                    if (count > 0) hasLegacyCwd = true;
+                    legacyTaskCount += count;
+                    applyStatusCount(legacyStats, row.task_status, count);
+                    continue;
+                }
+
+                const acc = getOrCreateProject(row.project_cwd!);
+                applyStatusCount(acc.stats, row.task_status, count);
+                const rowCreated = row.last_created_at === null ? -1 : Number(row.last_created_at);
+                if (rowCreated > acc.lastCreatedAtSec) acc.lastCreatedAtSec = rowCreated;
+                const rowLastId = Number(row.last_task_id ?? 0);
+                if (rowLastId > acc.lastTaskId) acc.lastTaskId = rowLastId;
+                acc.done7d += Number(row.done_7d ?? 0);
+                acc.failed7d += Number(row.failed_7d ?? 0);
+                acc.durationSumMs7d += Number(row.duration_sum_ms_7d ?? 0);
+                acc.durationCount7d += Number(row.duration_count_7d ?? 0);
+            }
+
+            for (const extraRow of extraActiveRows) {
+                const extra = Number(extraRow.extra_active ?? 0);
+                if (extra <= 0) continue;
+                globalStats.activeExecution += extra;
+                const isLegacy = extraRow.project_cwd === null || extraRow.project_cwd.trim() === '';
+                if (isLegacy) {
+                    legacyStats.activeExecution += extra;
+                    continue;
+                }
+                const acc = projectMap.get(extraRow.project_cwd!);
+                if (acc) {
+                    acc.stats.activeExecution += extra;
+                }
+            }
+
+            const byCwdStats = new Map<string, DashboardStatusStats>();
+            const sortedAccumulators = [...projectMap.values()].sort((a, b) => (
+                (b.lastCreatedAtSec - a.lastCreatedAtSec) || (b.lastTaskId - a.lastTaskId)
+            ));
+            const sortedProjects: DashboardProjectSummary[] = [];
+            for (const acc of sortedAccumulators) {
+                byCwdStats.set(acc.cwd, acc.stats);
+                sortedProjects.push({
+                    cwd: acc.cwd,
+                    total: acc.stats.total,
+                    pending: acc.stats.pending,
+                    running: acc.stats.activeExecution,
+                    failed: acc.stats.failed + acc.stats.dead_letter,
+                    done: acc.stats.done,
+                    deadLetter: acc.stats.dead_letter,
+                    cancelled: acc.stats.cancelled,
+                    lastCreatedAt: acc.lastCreatedAtSec < 0 ? null : acc.lastCreatedAtSec * 1000,
+                    done7d: acc.done7d,
+                    failed7d: acc.failed7d,
+                    avgDurationMs7d: acc.durationCount7d > 0
+                        ? Math.round(acc.durationSumMs7d / acc.durationCount7d)
+                        : null,
+                });
+            }
+
+            const postStamp = readSqliteMutationStamp(sqlite);
+            snapshot = {
+                dataVersion: postStamp.dataVersion,
+                totalChanges: postStamp.totalChanges,
+                writeEpoch: cacheEntry.writeEpoch,
+                computedCutoff7dSec: cutoff7dSec,
+                next7dExpirySec,
+                global: globalStats,
+                legacyStats,
+                hasLegacyCwd,
+                legacyTaskCount,
+                byCwdStats,
+                sortedProjects,
+            };
+            cacheEntry.snapshot = snapshot;
+        }
 
         const resolvedScoped = options.legacyCwd
-            ? legacyStats
+            ? cloneDashboardStats(snapshot!.legacyStats)
             : options.cwd !== undefined
-                ? (scopedStats ?? emptyDashboardStats())
-                : { ...globalStats };
+                ? cloneDashboardStats(snapshot!.byCwdStats.get(options.cwd) ?? emptyDashboardStats())
+                : cloneDashboardStats(snapshot!.global);
 
         return {
-            global: globalStats,
+            global: cloneDashboardStats(snapshot!.global),
             scoped: resolvedScoped,
-            projects,
-            hasLegacyCwd,
-            legacyTaskCount,
+            projects: snapshot!.sortedProjects.slice(0, projectLimit).map((item) => ({ ...item })),
+            hasLegacyCwd: snapshot!.hasLegacyCwd,
+            legacyTaskCount: snapshot!.legacyTaskCount,
         };
     }
 

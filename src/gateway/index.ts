@@ -1,9 +1,8 @@
-import { sqlite } from '@core/db';
-import { loadConfig } from './config';
+import { sqlite, closeDb } from '@core/db';
+import { loadConfig, type GatewayConfig } from './config';
 import { WorkerEngine, assertWorkerProcessIsolationSupported } from '@worker/index';
 import { Watchdog } from './watchdog';
 import { Scheduler } from './scheduler';
-import { closeDb } from '@core/db';
 import { TaskService } from '@core/services/task.service';
 import { initializeGatewayHealth, resetGatewayHealth } from './health';
 import { gatewayEvents } from './events';
@@ -11,7 +10,15 @@ import { identifyGatewayProcess, isProcessAlive } from '@core/process-control';
 import { getPackageVersion } from '@core/package-version';
 
 const STALE_THRESHOLD_MS = 30_000;
+const MAX_TRANSIENT_HEARTBEAT_ERRORS = 2;
 export const GATEWAY_DASHBOARD_IDLE_TIMEOUT_SECONDS = 60;
+
+export type LockHeartbeatStatus = 'ok' | 'lost' | 'error';
+
+export interface LockHeartbeatResult {
+    status: LockHeartbeatStatus;
+    error?: string;
+}
 
 export function assertNoOrphanRunningTaskRuns(): void {
     const orphanRunningRun = sqlite.query(
@@ -114,15 +121,57 @@ export function releaseLock() {
     } catch {}
 }
 
-export function updateLockHeartbeat(): boolean {
+export function updateLockHeartbeatResult(): LockHeartbeatResult {
     try {
         const result = sqlite.query(
             'UPDATE gateway_lock SET heartbeat_at = ? WHERE id = 1 AND pid = ?',
         ).run(Date.now(), process.pid);
-        return result.changes === 1;
-    } catch {
-        return false;
+        return result.changes === 1 ? { status: 'ok' } : { status: 'lost' };
+    } catch (error) {
+        return {
+            status: 'error',
+            error: error instanceof Error ? error.message : String(error),
+        };
     }
+}
+
+export function updateLockHeartbeat(): boolean {
+    return updateLockHeartbeatResult().status === 'ok';
+}
+
+export interface LockHeartbeatTracker {
+    record(result: LockHeartbeatResult, now?: number): 'ok' | 'retry' | 'lost';
+}
+
+export function createLockHeartbeatTracker(
+    options: {
+        maxTransientErrors?: number;
+        staleThresholdMs?: number;
+        now?: number;
+    } = {},
+): LockHeartbeatTracker {
+    const maxTransientErrors = options.maxTransientErrors ?? MAX_TRANSIENT_HEARTBEAT_ERRORS;
+    const staleThresholdMs = options.staleThresholdMs ?? STALE_THRESHOLD_MS;
+    let consecutiveTransientErrors = 0;
+    let lastOkAt = options.now ?? Date.now();
+
+    return {
+        record(result: LockHeartbeatResult, now = Date.now()): 'ok' | 'retry' | 'lost' {
+            if (result.status === 'ok') {
+                consecutiveTransientErrors = 0;
+                lastOkAt = now;
+                return 'ok';
+            }
+            if (result.status === 'lost') {
+                return 'lost';
+            }
+            consecutiveTransientErrors += 1;
+            if (consecutiveTransientErrors <= maxTransientErrors && now - lastOkAt < staleThresholdMs) {
+                return 'retry';
+            }
+            return 'lost';
+        },
+    };
 }
 
 function markGatewayReady() {
@@ -141,22 +190,78 @@ function markGatewayNotReady() {
     } catch {}
 }
 
-async function main() {
+export interface GatewayDashboardServer {
+    stop(closeActiveConnections?: boolean): void | Promise<void>;
+}
+
+export interface GatewayRuntimeDeps {
+    assertIsolationSupported?: () => void;
+    loadConfig?: () => GatewayConfig;
+    acquireLock?: () => boolean;
+    releaseLock?: () => void;
+    updateLockHeartbeatResult?: () => LockHeartbeatResult;
+    markGatewayReady?: () => void;
+    markGatewayNotReady?: () => void;
+    assertNoOrphanRunningTaskRuns?: () => void;
+    resetOrphanRunningToPending?: () => Promise<number>;
+    resolveBlockedDependencies?: () => Promise<number>;
+    interruptRun?: (taskId: number, runId: number, reason: string) => Promise<boolean>;
+    closeDb?: () => void;
+    createWorker?: (cfg: GatewayConfig) => Pick<WorkerEngine, 'start' | 'stop' | 'ownsRun'>;
+    createWatchdog?: (
+        cfg: GatewayConfig,
+        ownsRun: (taskId: number, runId: number) => boolean,
+    ) => Pick<Watchdog, 'start' | 'stop'>;
+    createScheduler?: (cfg: GatewayConfig) => Pick<Scheduler, 'start' | 'stop'>;
+    startDashboard?: (cfg: GatewayConfig) => Promise<GatewayDashboardServer>;
+    heartbeatIntervalMs?: number;
+    registerProcessHandlers?: boolean;
+    exit?: (code: number) => void;
+    onReadyForTest?: (controls: {
+        shutdown: (signal: string, exitCode?: number) => Promise<void>;
+        runHeartbeatTick: () => void;
+    }) => void;
+}
+
+export async function runGatewayMain(deps: GatewayRuntimeDeps = {}): Promise<void> {
+    const assertIsolation = deps.assertIsolationSupported ?? assertWorkerProcessIsolationSupported;
+    const loadGatewayConfig = deps.loadConfig ?? loadConfig;
+    const acquireGatewayLock = deps.acquireLock ?? acquireLock;
+    const releaseGatewayLock = deps.releaseLock ?? releaseLock;
+    const checkLockHeartbeat = deps.updateLockHeartbeatResult ?? updateLockHeartbeatResult;
+    const markReady = deps.markGatewayReady ?? markGatewayReady;
+    const markNotReady = deps.markGatewayNotReady ?? markGatewayNotReady;
+    const checkOrphanRuns = deps.assertNoOrphanRunningTaskRuns ?? assertNoOrphanRunningTaskRuns;
+    const resetOrphans = deps.resetOrphanRunningToPending ?? (() => TaskService.resetOrphanRunningToPending());
+    const resolveDeps = deps.resolveBlockedDependencies ?? (() => TaskService.resolveBlockedDependencies());
+    const interruptRun = deps.interruptRun ?? ((taskId, runId, reason) => TaskService.interruptRun(taskId, runId, reason));
+    const closeDatabase = deps.closeDb ?? closeDb;
+    const createWorker = deps.createWorker ?? ((cfg) => new WorkerEngine(cfg));
+    const createWatchdog = deps.createWatchdog ?? ((cfg, ownsRun) => new Watchdog(cfg, ownsRun));
+    const createScheduler = deps.createScheduler ?? ((cfg) => new Scheduler(cfg));
+    const exitProcess = deps.exit ?? ((code: number) => { process.exit(code); });
+    const heartbeatIntervalMs = deps.heartbeatIntervalMs ?? 10_000;
+    const registerProcessHandlers = deps.registerProcessHandlers ?? true;
+
     console.log(JSON.stringify({ ts: new Date().toISOString(), level: 'info', msg: 'SuperTask Gateway starting', pid: process.pid }));
 
-    assertWorkerProcessIsolationSupported();
+    assertIsolation();
+    // 配置校验必须在占锁前执行，防止非法配置抛错时泄漏 gateway_lock。
+    const cfg = loadGatewayConfig();
 
-    if (!acquireLock()) {
-        process.exit(1);
+    if (!acquireGatewayLock()) {
+        exitProcess(1);
+        return;
     }
 
-    const cfg = loadConfig();
-    const worker = new WorkerEngine(cfg);
-    const watchdog = new Watchdog(cfg, (taskId, runId) => worker.ownsRun(taskId, runId));
-    const scheduler = new Scheduler(cfg);
+    const worker = createWorker(cfg);
+    const watchdog = createWatchdog(cfg, (taskId, runId) => worker.ownsRun(taskId, runId));
+    const scheduler = createScheduler(cfg);
     let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
-    let dashboardServer: ReturnType<typeof Bun.serve> | null = null;
+    let dashboardServer: GatewayDashboardServer | null = null;
     let shuttingDown = false;
+    const heartbeatTracker = createLockHeartbeatTracker();
+
     const shutdown = async (signal: string, exitCode = 0) => {
         if (shuttingDown) return;
         shuttingDown = true;
@@ -169,11 +274,11 @@ async function main() {
                 clearInterval(heartbeatTimer);
                 heartbeatTimer = null;
             }
-            markGatewayNotReady();
+            markNotReady();
             await runGatewayShutdownStep(failures, 'dashboard.stop', () => {
                 const server = dashboardServer;
                 dashboardServer = null;
-                server?.stop(true);
+                return server?.stop(true);
             });
             await runGatewayShutdownStep(failures, 'scheduler.stop', () => scheduler.stop());
             await runGatewayShutdownStep(failures, 'watchdog.stop', () => watchdog.stop());
@@ -189,7 +294,7 @@ async function main() {
                     failures,
                     `task.interrupt:${run.taskId}:${run.runId}`,
                     async () => {
-                        if (await TaskService.interruptRun(
+                        if (await interruptRun(
                             run.taskId,
                             run.runId,
                             'Gateway shutdown after child exit',
@@ -208,10 +313,10 @@ async function main() {
                 }));
             }
 
-            await runGatewayShutdownStep(failures, 'lock.release', () => releaseLock());
+            await runGatewayShutdownStep(failures, 'lock.release', () => releaseGatewayLock());
             await runGatewayShutdownStep(failures, 'events.reset', () => gatewayEvents.reset());
             await runGatewayShutdownStep(failures, 'health.reset', () => resetGatewayHealth());
-            await runGatewayShutdownStep(failures, 'database.close', () => closeDb());
+            await runGatewayShutdownStep(failures, 'database.close', () => closeDatabase());
 
             if (failures.length > 0) {
                 console.error(JSON.stringify({
@@ -224,38 +329,61 @@ async function main() {
                 console.log(JSON.stringify({ ts: new Date().toISOString(), level: 'info', msg: 'Gateway stopped' }));
             }
         } finally {
-            process.exit(resolveGatewayShutdownExitCode(exitCode, failures));
+            exitProcess(resolveGatewayShutdownExitCode(exitCode, failures));
         }
     };
 
-    process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
-    process.on('SIGINT', () => { void shutdown('SIGINT'); });
-
-    process.on('uncaughtException', (err) => {
+    const onSigterm = () => { void shutdown('SIGTERM'); };
+    const onSigint = () => { void shutdown('SIGINT'); };
+    const onUncaughtException = (err: Error) => {
         console.error(JSON.stringify({ ts: new Date().toISOString(), level: 'fatal', msg: 'uncaughtException', error: err.message, stack: err.stack }));
         void shutdown('uncaughtException', 1);
-    });
-
-    process.on('unhandledRejection', (reason) => {
+    };
+    const onUnhandledRejection = (reason: unknown) => {
         console.error(JSON.stringify({ ts: new Date().toISOString(), level: 'fatal', msg: 'unhandledRejection', reason: String(reason) }));
         void shutdown('unhandledRejection', 1);
-    });
+    };
 
-    heartbeatTimer = setInterval(() => {
-        if (updateLockHeartbeat()) return;
+    if (registerProcessHandlers) {
+        process.on('SIGTERM', onSigterm);
+        process.on('SIGINT', onSigint);
+        process.on('uncaughtException', onUncaughtException);
+        process.on('unhandledRejection', onUnhandledRejection);
+    }
+
+    const runHeartbeatTick = () => {
+        const result = checkLockHeartbeat();
+        const decision = heartbeatTracker.record(result);
+        if (decision === 'ok') return;
+        if (decision === 'retry') {
+            console.warn(JSON.stringify({
+                ts: new Date().toISOString(),
+                level: 'warn',
+                msg: 'transient database lock heartbeat error, will retry within stale threshold',
+                pid: process.pid,
+                error: result.error,
+            }));
+            return;
+        }
         console.error(JSON.stringify({
             ts: new Date().toISOString(),
             level: 'fatal',
             msg: 'Gateway lost its database lock and will stop',
             pid: process.pid,
+            error: result.error,
         }));
         void shutdown('database lock lost', 1);
-    }, 10_000);
+    };
+
+    heartbeatTimer = setInterval(runHeartbeatTick, heartbeatIntervalMs);
     heartbeatTimer.unref();
 
+    deps.onReadyForTest?.({ shutdown, runHeartbeatTick });
+
     try {
-        assertNoOrphanRunningTaskRuns();
-        const recoveredOrphans = await TaskService.resetOrphanRunningToPending();
+        checkOrphanRuns();
+        const recoveredOrphans = await resetOrphans();
+        if (shuttingDown) return;
         if (recoveredOrphans > 0) {
             console.log(JSON.stringify({
                 ts: new Date().toISOString(),
@@ -264,7 +392,8 @@ async function main() {
                 count: recoveredOrphans,
             }));
         }
-        await TaskService.resolveBlockedDependencies();
+        await resolveDeps();
+        if (shuttingDown) return;
 
         initializeGatewayHealth({
             workerPollIntervalMs: cfg.worker.pollIntervalMs,
@@ -278,15 +407,24 @@ async function main() {
         if (shuttingDown) return;
 
         if (cfg.dashboard.enabled) {
-            const { dashboardApp, setDashboardRuntimeConfig } = await import('@web/index');
-            if (shuttingDown) return;
-            setDashboardRuntimeConfig(cfg);
-            dashboardServer = Bun.serve({
-                hostname: '127.0.0.1',
-                port: cfg.dashboard.port,
-                fetch: dashboardApp.fetch,
-                idleTimeout: GATEWAY_DASHBOARD_IDLE_TIMEOUT_SECONDS,
-            });
+            if (deps.startDashboard) {
+                dashboardServer = await deps.startDashboard(cfg);
+            } else {
+                const { dashboardApp, setDashboardRuntimeConfig } = await import('@web/index');
+                if (shuttingDown) return;
+                setDashboardRuntimeConfig(cfg);
+                dashboardServer = Bun.serve({
+                    hostname: '127.0.0.1',
+                    port: cfg.dashboard.port,
+                    fetch: dashboardApp.fetch,
+                    idleTimeout: GATEWAY_DASHBOARD_IDLE_TIMEOUT_SECONDS,
+                });
+            }
+            if (shuttingDown) {
+                await dashboardServer?.stop(true);
+                dashboardServer = null;
+                return;
+            }
             console.log(JSON.stringify({
                 ts: new Date().toISOString(),
                 level: 'info',
@@ -295,9 +433,10 @@ async function main() {
             }));
         }
 
+        if (shuttingDown) return;
         watchdog.start();
         worker.start();
-        markGatewayReady();
+        markReady();
 
         console.log(JSON.stringify({
             ts: new Date().toISOString(),
@@ -315,6 +454,10 @@ async function main() {
         }));
         await shutdown('startup failure', 1);
     }
+}
+
+async function main() {
+    await runGatewayMain();
 }
 
 export { main };

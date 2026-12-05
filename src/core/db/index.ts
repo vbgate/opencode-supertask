@@ -9,6 +9,8 @@ import { fileURLToPath } from 'url';
 
 const DEFAULT_DB_PATH = join(homedir(), '.local/share/opencode/tasks.db');
 export const DB_FILE_PATH = process.env.SUPERTASK_DB_PATH || DEFAULT_DB_PATH;
+/** 与 drizzle/meta/_journal.json 迁移数一致；仅在全量迁移+gateway_lock+FK 校验通过后写入 PRAGMA user_version。 */
+export const EXPECTED_SCHEMA_USER_VERSION = 10;
 export { schema };
 
 let _sqlite: Database | null = null;
@@ -59,7 +61,17 @@ function getAppliedMigrationCount(sqliteDb: Database): number | null {
     return row ? Number(row.count) : 0;
 }
 
+function readSchemaUserVersion(sqliteDb: Database): number {
+    const row = sqliteDb.query('PRAGMA user_version;').get() as { user_version?: number } | null;
+    return Number(row?.user_version ?? 0);
+}
+
 export function migrateSqliteDatabase(sqliteDb: Database): ReturnType<typeof drizzle> {
+    const currentUserVersion = readSchemaUserVersion(sqliteDb);
+    if (currentUserVersion === EXPECTED_SCHEMA_USER_VERSION) {
+        return drizzle(sqliteDb, { schema });
+    }
+
     ensureGatewayLock(sqliteDb);
     const beforeCount = getAppliedMigrationCount(sqliteDb);
     const drizzleDb = drizzle(sqliteDb, { schema });
@@ -71,6 +83,10 @@ export function migrateSqliteDatabase(sqliteDb: Database): ReturnType<typeof dri
         if (violations.length > 0) {
             throw new Error(`检测到 ${violations.length} 条孤立关联记录，请先修复数据再启动`);
         }
+    }
+    // 仅当数据库处于当前精确版本（非 N+1 降级库）时标记 user_version，供后续冷启动快速跳过扫盘迁移。
+    if (afterCount === EXPECTED_SCHEMA_USER_VERSION && currentUserVersion <= EXPECTED_SCHEMA_USER_VERSION) {
+        sqliteDb.exec(`PRAGMA user_version = ${EXPECTED_SCHEMA_USER_VERSION};`);
     }
     return drizzleDb;
 }

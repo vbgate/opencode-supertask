@@ -87,7 +87,7 @@ export function isMacLaunchAgentConfigured(
         const pm2Home = plistValue(contents, "PM2_HOME");
         const managementLock = plistValue(contents, "SUPERTASK_PM2_MANAGEMENT_LOCK");
         if (!bunPath || !supervisorEntry || !pm2Path || !pm2Home || !managementLock) return false;
-        if (expectedPm2Home && pm2Home !== expectedPm2Home) return false;
+        if (expectedPm2Home && resolve(pm2Home) !== resolve(expectedPm2Home)) return false;
         const expectedManagementLock = expectedRuntime
             ? managementLockPath(expectedRuntime.env, expectedRuntime.cwd)
             : process.env.SUPERTASK_PM2_MANAGEMENT_LOCK
@@ -333,7 +333,7 @@ export function isLinuxStartupConfigured(
         killSignal: "SIGKILL",
     });
     if (contents.status !== 0) return false;
-    const expectedPm2Home = env.PM2_HOME ?? join(runtimeHome(env), ".pm2");
+    const expectedPm2Home = runtimeScope({ cwd, env }).pm2Home;
     if (!contents.stdout.includes("resurrect") || !contents.stdout.includes(expectedPm2Home)) {
         return false;
     }

@@ -1262,4 +1262,17 @@ process.kill(process.pid, 'SIGTERM');
         const workerSrc = readFileSync(join(process.cwd(), 'src/worker/index.ts'), 'utf8');
         expect(workerSrc).toContain("inspectSpawnedProcessTreePresence(pid) !== 'not-running'");
     });
+
+    test('resolveModel 对空白字符串与前后空格做归一化（Bug #10）', () => {
+        const worker = new WorkerEngine(createConfig());
+        const resolveModel = (worker as unknown as {
+            resolveModel: (value: string | null) => string | null;
+        }).resolveModel.bind(worker);
+
+        expect(resolveModel(null)).toBeNull();
+        expect(resolveModel('')).toBeNull();
+        expect(resolveModel('   \t  ')).toBeNull();
+        expect(resolveModel('  default  ')).toBeNull();
+        expect(resolveModel('  openai/gpt-5  ')).toBe('openai/gpt-5');
+    });
 });

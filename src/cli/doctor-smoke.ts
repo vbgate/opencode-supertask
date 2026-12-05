@@ -82,9 +82,10 @@ export async function runDoctorSmoke(options: DoctorSmokeOptions): Promise<Docto
     const deadline = startedAt + options.timeoutMs;
     const pollIntervalMs = Math.max(10, options.pollIntervalMs ?? 250);
 
-    while (Date.now() < deadline) {
-        const current = await TaskService.getById(task.id);
-        const run = await TaskRunService.getLatestByTaskId(task.id);
+    const evaluateSnapshot = (
+        current: Awaited<ReturnType<typeof TaskService.getById>>,
+        run: Awaited<ReturnType<typeof TaskRunService.getLatestByTaskId>>,
+    ): DoctorSmokeResult | null => {
         if (!current) {
             return {
                 ok: false,
@@ -129,17 +130,31 @@ export async function runDoctorSmoke(options: DoctorSmokeOptions): Promise<Docto
                 error: tail(run?.log ?? current.resultLog) ?? `任务进入 ${current.status}`,
             };
         }
+        return null;
+    };
+
+    while (Date.now() < deadline) {
+        const current = await TaskService.getById(task.id);
+        const run = await TaskRunService.getLatestByTaskId(task.id);
+        const settled = evaluateSnapshot(current, run);
+        if (settled) return settled;
         await Bun.sleep(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())));
     }
 
     const current = await TaskService.getById(task.id);
     const run = await TaskRunService.getLatestByTaskId(task.id);
-    await TaskService.cancel(task.id);
+    const finalSettled = evaluateSnapshot(current, run);
+    if (finalSettled) return finalSettled;
+
+    const cancelled = await TaskService.cancel(task.id);
+    await wakeGateway('doctor:smoke-cancel', { dbPath: DB_FILE_PATH });
+    const latestAfterCancel = cancelled ?? await TaskService.getById(task.id);
+    const latestRun = await TaskRunService.getLatestByTaskId(task.id);
     return {
         ok: false,
         taskId: task.id,
-        runId: run?.id ?? null,
-        status: current?.status ?? 'missing',
+        runId: latestRun?.id ?? run?.id ?? null,
+        status: latestAfterCancel?.status ?? current?.status ?? 'missing',
         agent: options.agent,
         model: model ?? null,
         variant: variant ?? null,

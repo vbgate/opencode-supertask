@@ -1,5 +1,5 @@
 import { accessSync, constants, statSync } from "fs";
-import { join, resolve } from "path";
+import { resolve } from "path";
 import { getPackageVersion } from "../core/package-version";
 import {
     PROCESS_NAME,
@@ -18,7 +18,6 @@ import {
     refreshGatewayExecutionEnvironment,
     requirePm2,
     resolveGatewayEntry,
-    runtimeHome,
     savePm2State,
     waitForGatewayReady,
     writeRunningVersion,
@@ -97,7 +96,7 @@ export function getGatewayDiagnostic(options: { probeOpenCode?: boolean } = {}):
         )),
         startupConfigured: process.platform === "darwin"
             ? isMacLaunchAgentConfigured(
-                gatewayEnv.PM2_HOME ?? join(runtimeHome(gatewayEnv), ".pm2"),
+                managedScope?.pm2Home ?? producerScope.pm2Home,
                 runtime ?? undefined,
             )
             : process.platform === "linux"
@@ -306,8 +305,16 @@ export function withGatewayMaintenance<T>(
             try {
                 guard.assertNoRunsStartedSince(baseline);
             } catch (error) {
-                // 维护未开始，无论 keepStopped 都恢复原状态。
-                if (state.wasRunning) restartGatewayAfterMaintenance(state);
+                // 维护未开始，无论 keepStopped 都恢复原状态；恢复失败不得吞掉原始错误。
+                if (state.wasRunning) {
+                    try {
+                        restartGatewayAfterMaintenance(state);
+                    } catch (restartError) {
+                        const original = error instanceof Error ? error.message : String(error);
+                        const restart = restartError instanceof Error ? restartError.message : String(restartError);
+                        throw new Error(`${original}；Gateway 自动恢复也失败：${restart}`);
+                    }
+                }
                 throw error;
             }
         }
@@ -422,8 +429,10 @@ function upgradeUnlocked(target?: {
     }
 
     const existing = pm2JsonList().find((item) => item.name === PROCESS_NAME);
-    const oldRuntime = gatewayRuntimeFromProcess(existing)
-        ?? (process.env.SUPERTASK_GATEWAY_ENTRY ? currentGatewayRuntime(resolveGatewayEntry()) : null);
+    const oldRuntime = existing
+        ? (gatewayRuntimeFromProcess(existing)
+            ?? (process.env.SUPERTASK_GATEWAY_ENTRY ? currentGatewayRuntime(resolveGatewayEntry()) : null))
+        : null;
     const before = getRunningVersion(oldRuntime?.env ?? process.env, oldRuntime?.cwd);
     const currentVersion = target?.version ?? getPackageVersion();
     const targetRuntime = oldRuntime
