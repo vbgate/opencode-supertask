@@ -8,6 +8,8 @@ import {
     waitForSpawnedProcessTreeExit,
 } from '@core/process-control';
 import { gatewayEvents } from '@gateway/events';
+import { buildTaskWebhookPayload, dispatchTaskWebhook } from '@gateway/webhook';
+import { interruptOpenCodeServerSession } from '@worker/runners/opencode-server';
 import {
     HTTP_RUNNER_LAUNCH_PROTOCOL,
     LEGACY_GUARDIAN_LAUNCH_PROTOCOL,
@@ -64,7 +66,23 @@ export async function checkHeartbeats(
                     result.quarantinedRuns += 1;
                     continue;
                 }
-                // HTTP Runner 没有本地子进程，原 Worker 进程已退出时直接收敛数据库状态避免并发槽位永久卡死。
+                // HTTP Runner 没有本地子进程，原 Worker 进程已退出时先中断远端会话再收敛数据库状态；
+                // 若远端服务已配置但中断失败，则保持隔离并在下次心跳检查继续重试，防止并发双写。
+                if (run.sessionId) {
+                    const interruptOutcome = await interruptOpenCodeServerSession(run.sessionId);
+                    if (interruptOutcome === 'failed') {
+                        console.warn(JSON.stringify({
+                            ts: new Date().toISOString(),
+                            level: 'warn',
+                            msg: 'stale http runner remote interrupt failed; run remains quarantined',
+                            taskId: run.taskId,
+                            runId: run.runId,
+                            sessionId: run.sessionId,
+                        }));
+                        result.quarantinedRuns += 1;
+                        continue;
+                    }
+                }
             }
             if (run.childPid != null
                 && run.launchProtocol !== TOKEN_GUARDIAN_LAUNCH_PROTOCOL) {
@@ -151,12 +169,47 @@ export async function checkHeartbeats(
                 }
             }
 
+            const recoveryReason = `执行所有者退出或心跳超时 (${heartbeatTimeoutMs / 1000}s)，Watchdog 已确认子进程结束`;
+            let cascadedDeadLetters: Awaited<ReturnType<typeof TaskService.getById>>[] = [];
+            let closedCancelledTask: Awaited<ReturnType<typeof TaskService.getById>> = null;
             const recovery = await TaskService.recoverRun(
                 run.taskId,
                 run.runId,
-                `执行所有者退出或心跳超时 (${heartbeatTimeoutMs / 1000}s)，Watchdog 已确认子进程结束`,
+                recoveryReason,
+                {
+                    onCascadedDeadLetter: (cascaded) => {
+                        cascadedDeadLetters = cascaded;
+                    },
+                    onClosedCancelledTask: (cancelledTask) => {
+                        closedCancelledTask = cancelledTask;
+                    },
+                },
             );
-            if (!recovery) continue;
+            if (!recovery) {
+                if (closedCancelledTask) {
+                    const cancelled = closedCancelledTask as NonNullable<typeof closedCancelledTask>;
+                    gatewayEvents.emitRunFinished({
+                        runId: run.runId,
+                        taskId: run.taskId,
+                        status: 'failed',
+                        taskStatus: 'cancelled',
+                        cwd: run.taskCwd,
+                    });
+                    gatewayEvents.emitTaskChanged({
+                        taskId: run.taskId,
+                        cwd: run.taskCwd,
+                        status: 'cancelled',
+                        reason: 'watchdog-close-cancelled',
+                    });
+                    void dispatchTaskWebhook(buildTaskWebhookPayload(
+                        'task.cancelled',
+                        cancelled,
+                        { id: run.runId, sessionId: run.sessionId, status: 'failed' },
+                        recoveryReason,
+                    ));
+                }
+                continue;
+            }
             result.recoveredRuns += 1;
             gatewayEvents.emitRunFinished({
                 runId: run.runId,
@@ -171,6 +224,30 @@ export async function checkHeartbeats(
                 status: recovery.status,
                 reason: 'watchdog-recover',
             });
+            if (recovery.task) {
+                const eventName = recovery.status === 'dead_letter' ? 'task.dead_letter' : 'task.failed';
+                void dispatchTaskWebhook(buildTaskWebhookPayload(
+                    eventName,
+                    recovery.task,
+                    { id: run.runId, sessionId: run.sessionId, status: 'failed' },
+                    recoveryReason,
+                ));
+            }
+            for (const dependent of cascadedDeadLetters) {
+                if (!dependent) continue;
+                gatewayEvents.emitTaskChanged({
+                    taskId: dependent.id,
+                    cwd: dependent.cwd,
+                    status: dependent.status,
+                    reason: 'dependency-dead-letter',
+                });
+                void dispatchTaskWebhook(buildTaskWebhookPayload(
+                    'task.dead_letter',
+                    dependent,
+                    { id: null, sessionId: null, status: 'failed' },
+                    dependent.resultLog ?? undefined,
+                ));
+            }
             if (recovery.status === 'pending' && (recovery.retryAfterMs == null || recovery.retryAfterMs <= Date.now())) {
                 gatewayEvents.requestWake('watchdog-recover');
             }

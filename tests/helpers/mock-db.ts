@@ -71,6 +71,7 @@ export function setupTestDb() {
     `);
     sqlite.exec('CREATE INDEX tasks_depends_on_status_idx ON tasks(depends_on, status);');
     sqlite.exec('CREATE INDEX tasks_cleanup_idx ON tasks(finished_at, id, status);');
+    sqlite.exec('CREATE INDEX task_runs_session_id_idx ON task_runs(session_id, id);');
     sqlite.exec(`
         CREATE TABLE IF NOT EXISTS task_templates (
             id INTEGER PRIMARY KEY AUTOINCREMENT,

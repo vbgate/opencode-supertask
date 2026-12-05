@@ -11,7 +11,7 @@ import {
 import { gatewayEvents } from '@gateway/events';
 import { buildTaskWebhookPayload, dispatchTaskWebhook } from '@gateway/webhook';
 import { parseTaskMetadata } from '@core/metadata';
-import { OpenCodeServerRunner } from './runners/opencode-server';
+import { interruptOpenCodeServerSession, OpenCodeServerRunner } from './runners/opencode-server';
 import type { AgentRunner } from './runners/types';
 import {
     inspectSpawnedProcessTreePresence,
@@ -24,12 +24,14 @@ import { dirname, join } from 'path';
 import { randomUUID } from 'crypto';
 import {
     drainProofAckForIdentity,
+    HTTP_RUNNER_LAUNCH_PROTOCOL,
     isMatchingDrainProof,
     LAUNCH_IDENTITY_ARGUMENT,
     MANAGED_RUN_ENV,
     MANAGED_RUN_ENV_VALUE,
     TOKEN_GUARDIAN_LAUNCH_PROTOCOL,
 } from '@core/launch-protocol';
+import { sanitizedChildEnv } from '@core/env-sanitize';
 import { validateTaskWorkingDirectory } from '@core/task-working-directory';
 import { normalizeTaskBatchId } from '@core/task-batch';
 import { RunOutput } from './run-output';
@@ -64,6 +66,7 @@ interface RunningTask {
     child: ChildProcess | null;
     runnerAbort?: AbortController;
     runnerDone?: Promise<void>;
+    runnerRemoteInterruptFailed?: boolean;
     commandContext: string;
     output: RunOutput;
     timeoutTimer: ReturnType<typeof setTimeout> | null;
@@ -325,7 +328,9 @@ export class WorkerEngine {
                     workerPid: process.pid,
                     lockedAt: Date.now(),
                     lockedBy: launchIdentity,
-                    launchProtocol: this.runner ? `runner:${this.runner.name}` : TOKEN_GUARDIAN_LAUNCH_PROTOCOL,
+                    launchProtocol: this.runner
+                        ? (this.runner.name === 'opencode-server' ? HTTP_RUNNER_LAUNCH_PROTOCOL : `runner:${this.runner.name}`)
+                        : TOKEN_GUARDIAN_LAUNCH_PROTOCOL,
                 });
                 runId = run.id;
 
@@ -338,7 +343,26 @@ export class WorkerEngine {
 
                 if (task.agent === FORBIDDEN_AGENT) {
                     const message = `禁止执行递归 Agent: ${FORBIDDEN_AGENT}`;
-                    await TaskService.failRun(task.id, run.id, message, { setDeadLetter: true });
+                    const failed = await TaskService.failRun(task.id, run.id, message, {
+                        setDeadLetter: true,
+                        onCascadedDeadLetter: (cascaded) => this.notifyCascadedDeadLetters(cascaded),
+                    });
+                    if (failed) {
+                        gatewayEvents.emitTaskChanged({
+                            taskId: task.id,
+                            cwd: task.cwd,
+                            status: failed.status,
+                            reason: 'precheck-dead-letter',
+                        });
+                        void dispatchTaskWebhook(buildTaskWebhookPayload(
+                            'task.dead_letter',
+                            failed,
+                            { id: run.id, sessionId: null, status: 'failed' },
+                            message,
+                        ));
+                    } else {
+                        await TaskRunService.fail(run.id, `${message}\n任务状态已被其他操作改变`);
+                    }
                     this.releaseBatch(task);
                     continue;
                 }
@@ -347,13 +371,26 @@ export class WorkerEngine {
                     validateTaskWorkingDirectory(task.cwd);
                 } catch (error) {
                     const message = error instanceof Error ? error.message : String(error);
-                    await TaskService.failRun(task.id, run.id, message, { setDeadLetter: true });
-                    void dispatchTaskWebhook(buildTaskWebhookPayload(
-                        'task.dead_letter',
-                        { ...task, status: 'dead_letter', finishedAt: new Date(), resultLog: message },
-                        { id: run.id, sessionId: null, status: 'failed' },
-                        message,
-                    ));
+                    const failed = await TaskService.failRun(task.id, run.id, message, {
+                        setDeadLetter: true,
+                        onCascadedDeadLetter: (cascaded) => this.notifyCascadedDeadLetters(cascaded),
+                    });
+                    if (failed) {
+                        gatewayEvents.emitTaskChanged({
+                            taskId: task.id,
+                            cwd: task.cwd,
+                            status: failed.status,
+                            reason: 'precheck-dead-letter',
+                        });
+                        void dispatchTaskWebhook(buildTaskWebhookPayload(
+                            'task.dead_letter',
+                            failed,
+                            { id: run.id, sessionId: null, status: 'failed' },
+                            message,
+                        ));
+                    } else {
+                        await TaskRunService.fail(run.id, `${message}\n任务状态已被其他操作改变`);
+                    }
                     this.releaseBatch(task);
                     continue;
                 }
@@ -375,13 +412,26 @@ export class WorkerEngine {
                 } catch (error) {
                     if (!(error instanceof OpenCodeInvocationError)) throw error;
                     const message = `${error.message}（OpenCode ${openCode!.version}）`;
-                    await TaskService.failRun(task.id, run.id, message, { setDeadLetter: true });
-                    void dispatchTaskWebhook(buildTaskWebhookPayload(
-                        'task.dead_letter',
-                        { ...task, status: 'dead_letter', finishedAt: new Date(), resultLog: message },
-                        { id: run.id, sessionId: null, status: 'failed' },
-                        message,
-                    ));
+                    const failed = await TaskService.failRun(task.id, run.id, message, {
+                        setDeadLetter: true,
+                        onCascadedDeadLetter: (cascaded) => this.notifyCascadedDeadLetters(cascaded),
+                    });
+                    if (failed) {
+                        gatewayEvents.emitTaskChanged({
+                            taskId: task.id,
+                            cwd: task.cwd,
+                            status: failed.status,
+                            reason: 'precheck-dead-letter',
+                        });
+                        void dispatchTaskWebhook(buildTaskWebhookPayload(
+                            'task.dead_letter',
+                            failed,
+                            { id: run.id, sessionId: null, status: 'failed' },
+                            message,
+                        ));
+                    } else {
+                        await TaskRunService.fail(run.id, `${message}\n任务状态已被其他操作改变`);
+                    }
                     this.releaseBatch(task);
                     continue;
                 }
@@ -504,7 +554,19 @@ export class WorkerEngine {
                 entry.output.push('stdout', chunk);
             },
         }).then((result) => {
+            if (result.remoteInterruptFailed) {
+                entry.runnerRemoteInterruptFailed = true;
+            }
             if (entry.settled || entry.termination) return;
+            if (result.remoteInterruptFailed) {
+                // 远端会话中断未能确认，保持隔离并通过复核周期重试中断，防止重试或同批次并发双写。
+                this.runDetached(
+                    this.terminateForFailure(entry, result.errorMessage || '远端会话中断未确认'),
+                    'runner quarantine after unconfirmed interrupt failed',
+                    entry.task.id,
+                );
+                return;
+            }
             this.runDetached(
                 this.settleEntry(entry, result.ok ? 0 : 1, result.ok ? undefined : (result.errorMessage || 'Runner 执行失败')),
                 'runner settlement failed',
@@ -525,15 +587,10 @@ export class WorkerEngine {
     private async spawnTask(task: Task, runId: number, launchIdentity: string, args: string[]): Promise<void> {
         const cwd = task.cwd || process.cwd();
 
-        const childEnv: NodeJS.ProcessEnv = {
-            ...process.env,
+        const childEnv = sanitizedChildEnv(process.env, {
             PWD: cwd,
             [MANAGED_RUN_ENV]: MANAGED_RUN_ENV_VALUE,
-        };
-        // 剥离网关级鉴权与回调密钥，防止具备本地命令执行能力的任务进程窃取。
-        delete childEnv.SUPERTASK_API_TOKEN;
-        delete childEnv.SUPERTASK_WEBHOOK_SECRET;
-        delete childEnv.SUPERTASK_WEBHOOK_URL;
+        });
         const child = spawn(process.execPath, [
             this.launcherEntry(),
             LAUNCH_IDENTITY_ARGUMENT,
@@ -914,7 +971,9 @@ export class WorkerEngine {
             return;
         }
 
-        const failed = await TaskService.failRun(entry.task.id, entry.runId, log);
+        const failed = await TaskService.failRun(entry.task.id, entry.runId, log, {
+            onCascadedDeadLetter: (cascaded) => this.notifyCascadedDeadLetters(cascaded),
+        });
         if (!failed) {
             await TaskRunService.fail(
                 entry.runId,
@@ -1060,10 +1119,17 @@ export class WorkerEngine {
         if (entry.runnerAbort) {
             entry.runnerAbort.abort();
             if (entry.runnerDone) {
+                let exited = false;
                 await Promise.race([
-                    entry.runnerDone.catch(() => undefined),
+                    entry.runnerDone.then(() => { exited = true; }, () => { exited = true; }),
                     new Promise((resolve) => setTimeout(resolve, 5_000)),
                 ]);
+                if (!exited) return false;
+            }
+            if (entry.runnerRemoteInterruptFailed && entry.sessionId && this.runner?.name === 'opencode-server') {
+                const outcome = await interruptOpenCodeServerSession(entry.sessionId);
+                if (outcome === 'failed') return false;
+                entry.runnerRemoteInterruptFailed = false;
             }
             return true;
         }
@@ -1101,6 +1167,23 @@ export class WorkerEngine {
             TOKEN_GUARDIAN_LAUNCH_PROTOCOL,
             entry.launchIdentity,
         );
+    }
+
+    private notifyCascadedDeadLetters(cascaded: Task[]) {
+        for (const dependent of cascaded) {
+            gatewayEvents.emitTaskChanged({
+                taskId: dependent.id,
+                cwd: dependent.cwd,
+                status: dependent.status,
+                reason: 'dependency-dead-letter',
+            });
+            void dispatchTaskWebhook(buildTaskWebhookPayload(
+                'task.dead_letter',
+                dependent,
+                { id: null, sessionId: null, status: 'failed' },
+                dependent.resultLog ?? undefined,
+            ));
+        }
     }
 
     private releaseBatch(task: Task) {

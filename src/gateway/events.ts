@@ -14,6 +14,7 @@ export interface TaskChangedEvent {
     taskId?: number;
     taskIds?: number[];
     cwd?: string | null;
+    broadcast?: boolean;
     status?: string | null;
     reason?: string;
 }
@@ -22,6 +23,8 @@ export interface TemplateChangedEvent {
     type: 'template:changed';
     ts: number;
     templateId?: number;
+    cwd?: string | null;
+    broadcast?: boolean;
     reason?: string;
 }
 

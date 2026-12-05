@@ -6,6 +6,7 @@ import { Scheduler } from './scheduler';
 import { TaskService } from '@core/services/task.service';
 import { initializeGatewayHealth, resetGatewayHealth } from './health';
 import { gatewayEvents } from './events';
+import { drainPendingWebhooks } from './webhook';
 import { identifyGatewayProcess, isProcessAlive } from '@core/process-control';
 import { getPackageVersion } from '@core/package-version';
 
@@ -322,6 +323,7 @@ export async function runGatewayMain(deps: GatewayRuntimeDeps = {}): Promise<voi
                 }));
             }
 
+            await runGatewayShutdownStep(failures, 'webhooks.drain', () => drainPendingWebhooks(3_000));
             await runGatewayShutdownStep(failures, 'lock.release', () => releaseGatewayLock());
             await runGatewayShutdownStep(failures, 'events.reset', () => gatewayEvents.reset());
             await runGatewayShutdownStep(failures, 'health.reset', () => resetGatewayHealth());

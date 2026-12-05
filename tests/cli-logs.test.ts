@@ -82,6 +82,7 @@ describe('CLI logs SSE Gateway 身份与作用域校验', () => {
                 return new Response(JSON.stringify({
                     status: 'ok',
                     pid: 42424,
+                    dbPath: ':memory:',
                     lock: { pid: 42424, readyAt },
                 }), { status: 200 });
             }
@@ -134,6 +135,13 @@ describe('CLI logs SSE Gateway 身份与作用域校验', () => {
             lock: { pid: 42424, readyAt },
         }), { status: 200 });
         expect(await verifyGatewayMatchesLocalDb('http://127.0.0.1:4680', controller.signal, otherDbFetch)).toBe(false);
+
+        const missingDbFetch = async () => new Response(JSON.stringify({
+            status: 'ok',
+            pid: 42424,
+            lock: { pid: 42424, readyAt },
+        }), { status: 200 });
+        expect(await verifyGatewayMatchesLocalDb('http://127.0.0.1:4680', controller.signal, missingDbFetch)).toBe(false);
     });
 
     test('SSE 未收到 done 事件即遇 EOF 时返回 false 以便回退本库轮询', async () => {
@@ -149,6 +157,7 @@ describe('CLI logs SSE Gateway 身份与作用域校验', () => {
                 return new Response(JSON.stringify({
                     status: 'ok',
                     pid: 42424,
+                    dbPath: ':memory:',
                     lock: { pid: 42424, readyAt },
                 }), { status: 200 });
             }

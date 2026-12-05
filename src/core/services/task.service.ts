@@ -251,7 +251,7 @@ function isUtf8SqliteDatabase(sqlite: Database): boolean {
  * UTF-8 数据库（默认）将遗留带尾随/前导空白分支拆为精确前缀与空白码点区间，全走覆盖索引极窄范围点查；
  * UTF-16LE/BE 数据库因 BINARY 字节序不同于码点序，自动回退安全覆盖索引扫描，杜绝漏匹配。
  */
-function batchIdMatchCondition(normalizedBatchId: string): SQL {
+export function batchIdMatchCondition(normalizedBatchId: string): SQL {
     if (!isUtf8SqliteDatabase(getSqlite())) {
         return sql`${tasks.id} IN (
             SELECT batch_exact.id FROM tasks AS batch_exact
@@ -568,8 +568,8 @@ export class TaskService {
         tx: DrizzleTx,
         prerequisiteId: number,
         finishedAt: Date,
-    ): void {
-        tx.update(tasks)
+    ): Task[] {
+        return tx.update(tasks)
             .set({
                 status: 'dead_letter',
                 finishedAt,
@@ -577,7 +577,8 @@ export class TaskService {
                 resultLog: `依赖任务 #${prerequisiteId} 已进入不可恢复终态`,
             })
             .where(blockedDependentsOf(prerequisiteId))
-            .run();
+            .returning()
+            .all();
     }
 
     private static findNextCandidateId(scope: TaskQueueScope): number | null {
@@ -745,7 +746,11 @@ export class TaskService {
     static async update(
         id: number,
         data: EditableTaskUpdate,
-        scope: { cwd?: string } = {},
+        scope: {
+            cwd?: string;
+            onExhaustedDeadLetter?: (task: Task) => void;
+            onCascadedDeadLetter?: (cascaded: Task[]) => void;
+        } = {},
     ): Promise<Task | null> {
         if (Object.keys(data).length === 0) throw new Error('至少提供一个要修改的字段');
         const normalizedData: EditableTaskUpdate = {
@@ -760,7 +765,9 @@ export class TaskService {
                 ? {}
                 : { metadata: normalizeTaskMetadata(data.metadata) ?? null }),
         };
-        return db.transaction((tx) => {
+        let cascaded: Task[] = [];
+        let exhaustedTask: Task | null = null;
+        const result = db.transaction((tx) => {
             const task = tx.select().from(tasks).where(and(
                 eq(tasks.id, id),
                 sql`${tasks.status} IN ('pending', 'failed', 'dead_letter')`,
@@ -798,10 +805,14 @@ export class TaskService {
                 } : {}),
             }).where(eq(tasks.id, id)).returning().get() ?? null;
             if (exhausted && updated && finishedAt) {
-                this.cascadeDeadLetterDependents(tx, id, finishedAt);
+                exhaustedTask = updated;
+                cascaded = this.cascadeDeadLetterDependents(tx, id, finishedAt);
             }
             return updated;
         }, { behavior: 'immediate' });
+        if (exhaustedTask) scope.onExhaustedDeadLetter?.(exhaustedTask);
+        if (cascaded.length > 0) scope.onCascadedDeadLetter?.(cascaded);
+        return result;
     }
 
     private static validateNewTask(data: NewTask): void {
@@ -1021,8 +1032,13 @@ export class TaskService {
         taskId: number,
         runId: number,
         log?: string,
-        options?: { setDeadLetter?: boolean; retryAfterMs?: number },
+        options?: {
+            setDeadLetter?: boolean;
+            retryAfterMs?: number;
+            onCascadedDeadLetter?: (cascaded: Task[]) => void;
+        },
     ): Promise<Task | null> {
+        let cascaded: Task[] = [];
         const failed = db.transaction((tx) => {
             const currentTask = tx
                 .select()
@@ -1070,10 +1086,11 @@ export class TaskService {
                 .where(and(eq(taskRuns.id, runId), eq(taskRuns.status, 'running')))
                 .run();
             if (failedTask.status === 'dead_letter') {
-                this.cascadeDeadLetterDependents(tx, taskId, finishedAt);
+                cascaded = this.cascadeDeadLetterDependents(tx, taskId, finishedAt);
             }
             return failedTask;
         }, { behavior: 'immediate' });
+        if (cascaded.length > 0) options?.onCascadedDeadLetter?.(cascaded);
         return failed;
     }
 
@@ -1081,7 +1098,13 @@ export class TaskService {
         taskId: number,
         runId: number,
         log: string,
-    ): Promise<{ status: 'pending' | 'dead_letter'; retryCount: number; retryAfterMs: number | null } | null> {
+        options?: {
+            onCascadedDeadLetter?: (cascaded: Task[]) => void;
+            onClosedCancelledTask?: (task: Task) => void;
+        },
+    ): Promise<{ status: 'pending' | 'dead_letter'; retryCount: number; retryAfterMs: number | null; task?: Task } | null> {
+        let cascaded: Task[] = [];
+        let closedCancelledTask: Task | null = null;
         const recovery = db.transaction((tx) => {
             const currentTask = tx
                 .select()
@@ -1105,7 +1128,15 @@ export class TaskService {
                 .where(and(eq(taskRuns.id, runId), eq(taskRuns.status, 'running')))
                 .run();
 
-            if (!currentTask) return null;
+            if (!currentTask) {
+                const cancelledTask = tx
+                    .select()
+                    .from(tasks)
+                    .where(and(eq(tasks.id, taskId), eq(tasks.status, 'cancelled')))
+                    .get();
+                if (cancelledTask) closedCancelledTask = cancelledTask;
+                return null;
+            }
             const retryCount = (currentTask.retryCount ?? 0) + 1;
             const maxRetries = currentTask.maxRetries ?? 3;
             const isDeadLetter = retryCount > maxRetries;
@@ -1117,7 +1148,7 @@ export class TaskService {
                     currentTask.retryBackoffMs ?? 30000,
                 );
 
-            tx.update(tasks)
+            const updatedTask = tx.update(tasks)
                 .set({
                     status: recoveryStatus,
                     startedAt: null,
@@ -1127,16 +1158,20 @@ export class TaskService {
                     resultLog: log,
                 })
                 .where(and(eq(tasks.id, taskId), eq(tasks.status, 'running')))
-                .run();
+                .returning()
+                .get();
             if (recoveryStatus === 'dead_letter') {
-                this.cascadeDeadLetterDependents(tx, taskId, finishedAt);
+                cascaded = this.cascadeDeadLetterDependents(tx, taskId, finishedAt);
             }
             return {
                 status: recoveryStatus,
                 retryCount,
                 retryAfterMs,
+                ...(updatedTask ? { task: updatedTask } : {}),
             };
         }, { behavior: 'immediate' });
+        if (closedCancelledTask) options?.onClosedCancelledTask?.(closedCancelledTask);
+        if (cascaded.length > 0) options?.onCascadedDeadLetter?.(cascaded);
         return recovery;
     }
 
@@ -1291,7 +1326,10 @@ export class TaskService {
         return result.length;
     }
 
-    static async cancel(id: number, scope: { cwd?: string } = {}): Promise<Task | null> {
+    static async cancel(
+        id: number,
+        scope: { cwd?: string; onCascadedDeadLetter?: (cascaded: Task[]) => void } = {},
+    ): Promise<Task | null> {
         const conditions = [
             eq(tasks.id, id),
             or(
@@ -1301,7 +1339,8 @@ export class TaskService {
             ),
             ...this.buildScopeWhere(scope),
         ];
-        return db.transaction((tx) => {
+        let cascaded: Task[] = [];
+        const cancelled = db.transaction((tx) => {
             const finishedAt = new Date();
             const task = tx
                 .update(tasks)
@@ -1314,20 +1353,23 @@ export class TaskService {
                 .returning()
                 .get();
             if (!task) return null;
-            this.cascadeDeadLetterDependents(tx, id, finishedAt);
+            cascaded = this.cascadeDeadLetterDependents(tx, id, finishedAt);
             return task;
         }, { behavior: 'immediate' });
+        if (cascaded.length > 0) scope.onCascadedDeadLetter?.(cascaded);
+        return cancelled;
     }
 
     static async cancelBatch(
         ids: number[],
-        scope: { cwd?: string } = {},
+        scope: { cwd?: string; onCascadedDeadLetter?: (cascaded: Task[]) => void } = {},
     ): Promise<BatchCancelResult> {
         const uniqueIds = [...new Set(ids.filter((id) => Number.isInteger(id) && id > 0))];
         if (uniqueIds.length === 0) {
             return { cancelledIds: [], skippedIds: [], cancelledCount: 0 };
         }
-        return db.transaction((tx) => {
+        const cascadedMap = new Map<number, Task>();
+        const batchResult = db.transaction((tx) => {
             const finishedAt = new Date();
             const cancelledIds: number[] = [];
             const skippedIds: number[] = [];
@@ -1357,7 +1399,9 @@ export class TaskService {
                 }
             }
             for (const cancelledId of cancelledIds) {
-                this.cascadeDeadLetterDependents(tx, cancelledId, finishedAt);
+                for (const dependent of this.cascadeDeadLetterDependents(tx, cancelledId, finishedAt)) {
+                    cascadedMap.set(dependent.id, dependent);
+                }
             }
             return {
                 cancelledIds,
@@ -1365,6 +1409,8 @@ export class TaskService {
                 cancelledCount: cancelledIds.length,
             };
         }, { behavior: 'immediate' });
+        if (cascadedMap.size > 0) scope.onCascadedDeadLetter?.([...cascadedMap.values()]);
+        return batchResult;
     }
 
     static async retry(id: number, scope: { cwd?: string } = {}): Promise<Task | null> {

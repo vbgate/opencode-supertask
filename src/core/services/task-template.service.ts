@@ -92,6 +92,21 @@ export class TaskTemplateService {
         return await query;
     }
 
+    static async countFiltered(
+        options: Pick<TaskTemplateListOptions, 'cwd' | 'enabled'> = {},
+    ): Promise<number> {
+        const conditions = [];
+        if (options.cwd) conditions.push(eq(taskTemplates.cwd, options.cwd));
+        if (options.enabled !== undefined) conditions.push(eq(taskTemplates.enabled, options.enabled));
+        let query = db
+            .select({ count: sql<number>`count(*)` })
+            .from(taskTemplates)
+            .$dynamic();
+        if (conditions.length > 0) query = query.where(and(...conditions));
+        const row = await query.get();
+        return Number(row?.count ?? 0);
+    }
+
     static async stats(): Promise<{ total: number; enabled: number; disabled: number }> {
         const result = await db.select({
             total: sql<number>`count(*)`,

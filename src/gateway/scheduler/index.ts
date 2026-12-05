@@ -80,6 +80,7 @@ export class Scheduler {
                         });
                         gatewayEvents.emitTemplateChanged({
                             templateId: tmpl.id,
+                            cwd: tmpl.cwd,
                             reason: 'scheduler-clone',
                         });
                         gatewayEvents.requestWake('scheduler-clone');

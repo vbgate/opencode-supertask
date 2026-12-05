@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync } from 'fs';
+import { Database } from 'bun:sqlite';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { setupTestDb } from './helpers/mock-db';
@@ -9,11 +10,23 @@ import { TaskRunService } from '../src/core/services/task-run.service';
 import { TaskTemplateService } from '../src/core/services/task-template.service';
 import { cloneTaskFromTemplate, triggerTaskFromTemplate } from '../src/gateway/scheduler/job-templates';
 import { initializeGatewayHealth, resetGatewayHealth } from '../src/gateway/health';
-import { buildTaskWebhookPayload, dispatchTaskWebhook, signWebhookPayload } from '../src/gateway/webhook';
-import { OpenCodeServerRunner } from '../src/worker/runners/opencode-server';
+import { gatewayEvents } from '../src/gateway/events';
+import {
+    buildTaskWebhookPayload,
+    dispatchTaskWebhook,
+    drainPendingWebhooks,
+    extractOutputSummary,
+    signWebhookPayload,
+} from '../src/gateway/webhook';
+import { OpenCodeServerRunner, resolveOpenCodeServerPassword } from '../src/worker/runners/opencode-server';
 import { WorkerEngine } from '../src/worker/index';
 import { checkHeartbeats } from '../src/gateway/watchdog/heartbeat';
 import { HTTP_RUNNER_LAUNCH_PROTOCOL } from '../src/core/launch-protocol';
+import { sanitizedChildEnv } from '../src/core/env-sanitize';
+import { refreshGatewayExecutionEnvironment } from '../src/daemon/pm2-cli';
+import { wakeGateway } from '../src/cli/gateway-wake';
+import { tryFollowViaSse } from '../src/cli/logs';
+import { getSqlite } from '../src/core/db';
 import type { AgentRunner } from '../src/worker/runners/types';
 import type { GatewayConfig } from '../src/gateway/config';
 import { normalizeTaskMetadata, parseTaskMetadata } from '../src/core/metadata';
@@ -515,6 +528,666 @@ describe('SuperTask 0.3.0 平台契约与扩展能力', () => {
             expect(cancelled?.status).toBe('cancelled');
         } finally {
             await workerCancel.stop();
+        }
+    });
+
+    test('SUPERTASK_API_TOKEN 同步保护 SSR 页面并保持 /health 与 /assets/* 公开', async () => {
+        process.env.SUPERTASK_API_TOKEN = 'secret-ssr-token-01';
+
+        for (const path of ['/', '/templates', '/runs', '/system']) {
+            const unauth = await dashboardApp.request(`http://127.0.0.1:4680${path}`);
+            expect(unauth.status).toBe(401);
+            expect(unauth.headers.get('www-authenticate')).toBe('Bearer');
+
+            const authed = await dashboardApp.request(`http://127.0.0.1:4680${path}`, {
+                headers: { Authorization: 'Bearer secret-ssr-token-01' },
+            });
+            expect(authed.status).toBe(200);
+        }
+
+        const cssResp = await dashboardApp.request('http://127.0.0.1:4680/assets/app.css');
+        expect(cssResp.status).toBe(200);
+        const healthResp = await dashboardApp.request('http://127.0.0.1:4680/health');
+        expect([200, 503]).toContain(healthResp.status);
+    });
+
+    test('GET /api/events?cwd= 严格 fail-closed 隔离跨项目事件与模板事件', async () => {
+        const controller = new AbortController();
+        const resp = await dashboardApp.request(
+            `http://127.0.0.1:4680/api/events?cwd=${encodeURIComponent(wsA)}`,
+            { signal: controller.signal },
+        );
+        expect(resp.status).toBe(200);
+        const reader = resp.body!.getReader();
+        const decoder = new TextDecoder();
+
+        // 跳过初始 connected 帧
+        await reader.read();
+
+        // 不应穿透到 wsA 的事件：wsB 任务、wsB 模板、缺失 cwd 的事件
+        gatewayEvents.emitTaskChanged({ taskId: 101, cwd: wsB, status: 'pending', reason: 'created' });
+        gatewayEvents.emitTemplateChanged({ templateId: 201, cwd: wsB, reason: 'created' });
+        gatewayEvents.emitTaskChanged({ taskId: 102, reason: 'orphan-no-cwd' });
+        gatewayEvents.emitTemplateChanged({ templateId: 202, reason: 'orphan-no-cwd' });
+
+        // 应当送达 wsA 的事件：wsA 模板、health:changed、显式 broadcast；以及确认 batch 取消 wsA+wsB 时 wsA 收不到 wsB 路径/ID
+        const batchTaskA = await TaskService.add({ name: '批量A', agent: 'build', prompt: 'a', cwd: wsA });
+        const batchTaskB = await TaskService.add({ name: '批量B', agent: 'build', prompt: 'b', cwd: wsB });
+        gatewayEvents.emitTemplateChanged({ templateId: 301, cwd: wsA, reason: 'updated' });
+        const batchCancelResp = await dashboardApp.request('http://127.0.0.1:4680/api/tasks/batch/cancel', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ ids: [batchTaskA.id, batchTaskB.id] }),
+        });
+        expect(batchCancelResp.status).toBe(200);
+        gatewayEvents.emitHealthChanged({ component: 'worker', healthy: true });
+        gatewayEvents.emitTaskChanged({ reason: 'database_cleared', broadcast: true });
+
+        let collected = '';
+        for (let i = 0; i < 4; i += 1) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            collected += decoder.decode(value, { stream: true });
+        }
+        controller.abort();
+        reader.releaseLock();
+
+        const frames = collected
+            .split('\n\n')
+            .map((chunk) => chunk.split('\n').find((line) => line.startsWith('data:'))?.slice(5).trim())
+            .filter((raw): raw is string => Boolean(raw))
+            .map((raw) => JSON.parse(raw) as Record<string, unknown>);
+
+        expect(collected).not.toContain(wsB);
+        expect(frames.some((f) => f.taskId === 101)).toBe(false);
+        expect(frames.some((f) => f.templateId === 201)).toBe(false);
+        expect(frames.some((f) => f.taskId === 102)).toBe(false);
+        expect(frames.some((f) => f.templateId === 202)).toBe(false);
+        expect(frames.some((f) => f.templateId === 301 && f.cwd === wsA)).toBe(true);
+        const batchEvt = frames.find((f) => f.reason === 'batch_cancelled') as { cwd?: string; taskIds?: number[] } | undefined;
+        expect(batchEvt?.cwd).toBe(wsA);
+        expect(batchEvt?.taskIds).toEqual([batchTaskA.id]);
+        expect(batchEvt?.taskIds).not.toContain(batchTaskB.id);
+        expect(frames.some((f) => f.component === 'worker')).toBe(true);
+        expect(frames.some((f) => f.reason === 'database_cleared')).toBe(true);
+    });
+
+    test('GET /api/runs/by-session/:sessionId 支持 ?cwd= 隔离并如实返回失败 run 状态', async () => {
+        const task = await TaskService.add({
+            name: '重试后成功任务',
+            agent: 'build',
+            prompt: '检查状态',
+            cwd: wsA,
+        });
+        const failedRun = await TaskRunService.create({
+            taskId: task.id,
+            status: 'running',
+            sessionId: 'ses_failed_first_001',
+        });
+        await TaskRunService.fail(failedRun.id, '首次执行超时');
+        await TaskRunService.create({
+            taskId: task.id,
+            status: 'done',
+            sessionId: 'ses_ok_second_002',
+            log: '重试成功',
+        });
+        getSqlite().query("UPDATE tasks SET status = 'done' WHERE id = ?").run(task.id);
+
+        const wrongCwd = await dashboardApp.request(
+            `http://127.0.0.1:4680/api/runs/by-session/ses_failed_first_001?cwd=${encodeURIComponent(wsB)}`,
+        );
+        expect(wrongCwd.status).toBe(404);
+
+        const rightCwd = await dashboardApp.request(
+            `http://127.0.0.1:4680/api/runs/by-session/ses_failed_first_001?cwd=${encodeURIComponent(wsA)}`,
+        );
+        expect(rightCwd.status).toBe(200);
+        const body = await rightCwd.json() as { status: string; runStatus: string; taskStatus: string };
+        expect(body.status).toBe('failed');
+        expect(body.runStatus).toBe('failed');
+        expect(body.taskStatus).toBe('done');
+
+        // 历史库 status=NULL 但 finished_at 非空的已结束 run 不得被误判为 running
+        const legacyFinishedRun = await TaskRunService.create({
+            taskId: task.id,
+            status: 'done',
+            sessionId: 'ses_null_finished_003',
+        });
+        getSqlite().query('UPDATE task_runs SET status = NULL, finished_at = ? WHERE id = ?')
+            .run(Math.floor(Date.now() / 1000), legacyFinishedRun.id);
+        const legacyResp = await dashboardApp.request(
+            `http://127.0.0.1:4680/api/runs/by-session/ses_null_finished_003?cwd=${encodeURIComponent(wsA)}`,
+        );
+        expect(legacyResp.status).toBe(200);
+        const legacyBody = await legacyResp.json() as { status: string; runStatus: string; taskStatus: string };
+        expect(legacyBody.status).toBe('done');
+        expect(legacyBody.runStatus).toBe('done');
+        expect(legacyBody.taskStatus).toBe('done');
+    });
+
+    test('GET /api/stats 正确累加 NULL/pending 状态、包含同秒耗时且不虚高串行短任务峰值并发', async () => {
+        const t1 = await TaskService.add({ name: '待办A', agent: 'build', prompt: 'p1', cwd: wsA });
+        const t2 = await TaskService.add({ name: '待办B', agent: 'build', prompt: 'p2', cwd: wsA });
+        // 模拟历史库中 status=NULL 的待执行任务
+        getSqlite().query('UPDATE tasks SET status = NULL WHERE id = ?').run(t2.id);
+
+        const baseSec = Math.floor(Date.now() / 1000) - 20;
+        const doneA = await TaskService.add({ name: '短任务1', agent: 'build', prompt: 'p3', cwd: wsA });
+        const doneB = await TaskService.add({ name: '短任务2', agent: 'build', prompt: 'p4', cwd: wsA });
+        getSqlite().query(
+            "UPDATE tasks SET status = 'done', started_at = ?, finished_at = ? WHERE id IN (?, ?)",
+        ).run(baseSec, baseSec, doneA.id, doneB.id);
+
+        const r1 = await TaskRunService.create({ taskId: doneA.id, status: 'done' });
+        const r2 = await TaskRunService.create({ taskId: doneB.id, status: 'done' });
+        getSqlite().query(
+            'UPDATE task_runs SET started_at = ?, finished_at = ? WHERE id = ?',
+        ).run(baseSec, baseSec, r1.id);
+        // 模拟同秒内先后串行的第二个任务 (baseSec.8 -> baseSec+1.4)，不应与同秒瞬时任务叠算为并发 2
+        getSqlite().query(
+            'UPDATE task_runs SET started_at = ?, finished_at = ? WHERE id = ?',
+        ).run(baseSec, baseSec + 1, r2.id);
+
+        const stats = await (await dashboardApp.request(
+            `http://127.0.0.1:4680/api/stats?cwd=${encodeURIComponent(wsA)}`,
+        )).json() as {
+            byStatus: Record<string, number>;
+            total: number;
+            peakConcurrency: number;
+            avgDurationMs: number;
+        };
+        expect(stats.total).toBe(4);
+        expect(stats.byStatus.pending).toBe(2);
+        expect(stats.byStatus.done).toBe(2);
+        expect(Object.values(stats.byStatus).reduce((a, b) => a + b, 0)).toBe(stats.total);
+        expect(stats.peakConcurrency).toBe(1);
+        expect(stats.avgDurationMs).toBe(0);
+
+        // 验证 /api/tasks 对 status=NULL 且有活跃 run 的任务正确返回 displayStatus='running'
+        await TaskRunService.create({ taskId: t2.id, status: 'running' });
+        const listResp = await (await dashboardApp.request(
+            `http://127.0.0.1:4680/api/tasks?cwd=${encodeURIComponent(wsA)}`,
+        )).json() as { tasks: Array<{ id: number; displayStatus: string }> };
+        expect(listResp.tasks.find((item) => item.id === t2.id)?.displayStatus).toBe('running');
+        expect(listResp.tasks.find((item) => item.id === t1.id)?.displayStatus).toBe('pending');
+    });
+
+    test('GET /api/templates 支持 limit/offset/page 分页并返回 total/totalPages', async () => {
+        for (let i = 1; i <= 3; i += 1) {
+            await TaskTemplateService.create({
+                name: `分页模板-${i}`,
+                agent: 'build',
+                prompt: `内容 ${i}`,
+                cwd: wsA,
+                scheduleType: 'cron',
+                cronExpr: '0 8 * * *',
+            });
+        }
+
+        const page2 = await (await dashboardApp.request(
+            `http://127.0.0.1:4680/api/templates?cwd=${encodeURIComponent(wsA)}&limit=2&page=2`,
+        )).json() as { templates: Array<{ name: string }>; total: number; page: number; totalPages: number; offset: number };
+        expect(page2.total).toBe(3);
+        expect(page2.page).toBe(2);
+        expect(page2.offset).toBe(2);
+        expect(page2.totalPages).toBe(2);
+        expect(page2.templates).toHaveLength(1);
+    });
+
+    test('Webhook 拒绝重定向、支持 2.4.3 tool_use 报错提取、可排空并覆盖取消/降预算/Watchdog/级联死信', async () => {
+        // 1) 2.4.3 tool_use error 摘要提取
+        const toolErrLog = JSON.stringify({
+            type: 'tool_use',
+            part: { tool: 'bash', state: { status: 'error', error: '数据库连接超时' } },
+        });
+        expect(extractOutputSummary(toolErrLog)).toContain('数据库连接超时');
+
+        // 2) redirect: 'error' 与 5xx 重试耗尽 + drainPendingWebhooks
+        let observedRedirect: string | undefined;
+        let attempts = 0;
+        const payload = buildTaskWebhookPayload(
+            'task.failed',
+            {
+                id: 99,
+                name: '测试任务',
+                agent: 'build',
+                model: null,
+                variant: null,
+                cwd: wsA,
+                templateId: null,
+                status: 'failed',
+                metadata: null,
+                startedAt: new Date(1000),
+                finishedAt: new Date(2000),
+                resultLog: '出错',
+            },
+            { id: 1, sessionId: null, status: 'failed' },
+        );
+        const ok = await dispatchTaskWebhook(payload, {
+            url: 'http://127.0.0.1:3999/hook',
+            maxAttempts: 2,
+            fetchImpl: async (_input, init) => {
+                observedRedirect = init?.redirect;
+                attempts += 1;
+                return new Response('server error', { status: 502 });
+            },
+        });
+        expect(ok).toBe(false);
+        expect(observedRedirect).toBe('error');
+        expect(attempts).toBe(2);
+
+        // 3) drainPendingWebhooks 等待在途回调完成
+        let finishedSlow = false;
+        void dispatchTaskWebhook(payload, {
+            url: 'http://127.0.0.1:3999/hook',
+            maxAttempts: 1,
+            fetchImpl: async () => {
+                await new Promise((r) => setTimeout(r, 60));
+                finishedSlow = true;
+                return new Response('ok', { status: 200 });
+            },
+        });
+        await drainPendingWebhooks(1_000);
+        expect(finishedSlow).toBe(true);
+
+        // 4) API 取消非运行任务 + 级联下游死信 + 降低重试预算死信 + Watchdog 恢复触发真实本地 Webhook 接收器
+        const receivedEvents: Array<{ event: string; taskId: number }> = [];
+        const webhookServer = Bun.serve({
+            hostname: '127.0.0.1',
+            port: 0,
+            async fetch(req) {
+                const body = await req.json() as { event: string; task: { id: number } };
+                receivedEvents.push({ event: body.event, taskId: body.task.id });
+                return new Response('ok', { status: 200 });
+            },
+        });
+        const prevWebhookUrl = process.env.SUPERTASK_WEBHOOK_URL;
+        process.env.SUPERTASK_WEBHOOK_URL = `http://127.0.0.1:${webhookServer.port}/hook`;
+        try {
+            const parent = await TaskService.add({ name: '前置任务', agent: 'build', prompt: 'p', cwd: wsA });
+            const child = await TaskService.add({
+                name: '下游任务',
+                agent: 'build',
+                prompt: 'c',
+                cwd: wsA,
+                dependsOn: parent.id,
+            });
+            const cancelResp = await dashboardApp.request(`http://127.0.0.1:4680/api/tasks/${parent.id}/cancel`, {
+                method: 'POST',
+            });
+            expect(cancelResp.status).toBe(200);
+
+            // 降低已失败任务重试预算至死信
+            const budgetTask = await TaskService.add({
+                name: '降预算任务',
+                agent: 'build',
+                prompt: 'b',
+                cwd: wsA,
+                maxRetries: 3,
+            });
+            getSqlite().query("UPDATE tasks SET status = 'failed', retry_count = 2 WHERE id = ?").run(budgetTask.id);
+            const putResp = await dashboardApp.request(`http://127.0.0.1:4680/api/tasks/${budgetTask.id}`, {
+                method: 'PUT',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({
+                    name: '降预算任务',
+                    agent: 'build',
+                    prompt: 'b',
+                    cwd: wsA,
+                    maxRetries: 1,
+                }),
+            });
+            expect(putResp.status).toBe(200);
+
+            // Watchdog 恢复 HTTP Runner 僵死 run 并发送 Webhook
+            const staleTask = await TaskService.add({
+                name: 'Watchdog 回调任务',
+                agent: 'build',
+                prompt: 'w',
+                cwd: wsA,
+                maxRetries: 0,
+            });
+            getSqlite().query("UPDATE tasks SET status = 'running' WHERE id = ?").run(staleTask.id);
+            await TaskRunService.create({
+                taskId: staleTask.id,
+                status: 'running',
+                workerPid: 99_999_999,
+                lockedAt: Date.now() - 120_000,
+                lockedBy: 'gateway-99999999:launch:test-webhook',
+                launchProtocol: HTTP_RUNNER_LAUNCH_PROTOCOL,
+            });
+            await checkHeartbeats(10_000);
+            await drainPendingWebhooks(2_000);
+
+            expect(receivedEvents).toContainEqual({ event: 'task.cancelled', taskId: parent.id });
+            expect(receivedEvents).toContainEqual({ event: 'task.dead_letter', taskId: child.id });
+            expect(receivedEvents).toContainEqual({ event: 'task.dead_letter', taskId: budgetTask.id });
+            expect(receivedEvents).toContainEqual({ event: 'task.dead_letter', taskId: staleTask.id });
+        } finally {
+            if (prevWebhookUrl === undefined) delete process.env.SUPERTASK_WEBHOOK_URL;
+            else process.env.SUPERTASK_WEBHOOK_URL = prevWebhookUrl;
+            webhookServer.stop(true);
+        }
+    });
+
+    test('PM2 刷新环境支持显式更新/清空平台密钥并保持 DB 作用域固定，sanitizedChildEnv 完整剥离敏感项', () => {
+        const savedApi = process.env.SUPERTASK_API_TOKEN;
+        const savedWebhook = process.env.SUPERTASK_WEBHOOK_URL;
+        const savedRunner = process.env.SUPERTASK_RUNNER;
+        const savedDb = process.env.SUPERTASK_DB_PATH;
+        try {
+            const oldRuntime = {
+                gatewayEntry: '/old/gateway.js',
+                bunPath: '/usr/local/bin/bun',
+                cwd: wsA,
+                env: {
+                    HOME: '/Users/old',
+                    PATH: '/usr/local/bin:/usr/bin',
+                    PM2_HOME: '/Users/old/.pm2',
+                    SUPERTASK_DB_PATH: '/old/tasks.db',
+                    SUPERTASK_API_TOKEN: 'old-token',
+                    SUPERTASK_WEBHOOK_URL: 'http://127.0.0.1:3001/old',
+                    SUPERTASK_RUNNER: 'opencode-server',
+                },
+            };
+
+            // 1) 终端未传平台变量时保留旧值，DB 作用域保持不变
+            delete process.env.SUPERTASK_API_TOKEN;
+            delete process.env.SUPERTASK_WEBHOOK_URL;
+            delete process.env.SUPERTASK_RUNNER;
+            process.env.SUPERTASK_DB_PATH = '/new/other.db';
+            const preserved = refreshGatewayExecutionEnvironment(oldRuntime, '/new/gateway.js');
+            expect(preserved.env.SUPERTASK_DB_PATH).toBe('/old/tasks.db');
+            expect(preserved.env.SUPERTASK_API_TOKEN).toBe('old-token');
+            expect(preserved.env.SUPERTASK_WEBHOOK_URL).toBe('http://127.0.0.1:3001/old');
+            expect(preserved.env.SUPERTASK_RUNNER).toBe('opencode-server');
+
+            // 2) 显式轮换与清空平台变量生效
+            process.env.SUPERTASK_API_TOKEN = 'rotated-token';
+            process.env.SUPERTASK_WEBHOOK_URL = '';
+            const rotated = refreshGatewayExecutionEnvironment(oldRuntime, '/new/gateway.js');
+            expect(rotated.env.SUPERTASK_API_TOKEN).toBe('rotated-token');
+            expect(rotated.env.SUPERTASK_WEBHOOK_URL).toBeUndefined();
+            expect(rotated.env.SUPERTASK_DB_PATH).toBe('/old/tasks.db');
+
+            // 3) sanitizedChildEnv 剥离全部 5 个网关与服务端密钥
+            const clean = sanitizedChildEnv({
+                PATH: '/usr/bin',
+                SUPERTASK_API_TOKEN: 't',
+                SUPERTASK_WEBHOOK_SECRET: 's',
+                SUPERTASK_WEBHOOK_URL: 'http://x',
+                OPENCODE_PASSWORD: 'p1',
+                OPENCODE_SERVER_PASSWORD: 'p2',
+            }, { PWD: wsA });
+            expect(clean.PATH).toBe('/usr/bin');
+            expect(clean.PWD).toBe(wsA);
+            expect(clean.SUPERTASK_API_TOKEN).toBeUndefined();
+            expect(clean.SUPERTASK_WEBHOOK_SECRET).toBeUndefined();
+            expect(clean.SUPERTASK_WEBHOOK_URL).toBeUndefined();
+            expect(clean.OPENCODE_PASSWORD).toBeUndefined();
+            expect(clean.OPENCODE_SERVER_PASSWORD).toBeUndefined();
+        } finally {
+            if (savedApi === undefined) delete process.env.SUPERTASK_API_TOKEN;
+            else process.env.SUPERTASK_API_TOKEN = savedApi;
+            if (savedWebhook === undefined) delete process.env.SUPERTASK_WEBHOOK_URL;
+            else process.env.SUPERTASK_WEBHOOK_URL = savedWebhook;
+            if (savedRunner === undefined) delete process.env.SUPERTASK_RUNNER;
+            else process.env.SUPERTASK_RUNNER = savedRunner;
+            if (savedDb === undefined) delete process.env.SUPERTASK_DB_PATH;
+            else process.env.SUPERTASK_DB_PATH = savedDb;
+        }
+    });
+
+    test('OpenCodeServerRunner 支持 OPENCODE_SERVER_PASSWORD 回退与跨分片 CRLF SSE 解析', async () => {
+        expect(resolveOpenCodeServerPassword(undefined, { OPENCODE_SERVER_PASSWORD: 'srv-pass' })).toBe('srv-pass');
+
+        const task = await TaskService.add({ name: 'CRLF SSE 测试', agent: 'build', prompt: 'hi', cwd: wsA });
+        const enc = new TextEncoder();
+        const splitCrlfStream = new ReadableStream<Uint8Array>({
+            start(controller) {
+                const ev1 = `data: ${JSON.stringify({ type: 'session.text.delta', data: { sessionID: 'ses_crlf', delta: '分段' } })}`;
+                const ev2 = `data: ${JSON.stringify({ type: 'session.text.delta', data: { sessionID: 'ses_crlf', delta: 'CR' } })}`;
+                const ev3 = `data: ${JSON.stringify({ type: 'session.execution.succeeded', data: { sessionID: 'ses_crlf' } })}`;
+                // 同时覆盖跨 chunk 的 \r + \n 边界与独立 \r\r 帧分隔
+                controller.enqueue(enc.encode(`${ev1}\r`));
+                controller.enqueue(enc.encode(`\n\r\n${ev2}\r\r${ev3}\r\r`));
+                controller.close();
+            },
+        });
+        const chunks: string[] = [];
+        const runner = new OpenCodeServerRunner({
+            baseUrl: 'http://127.0.0.1:5001',
+            password: 'pw',
+            fetchImpl: (async (input: string | URL, init?: RequestInit) => {
+                const url = new URL(String(input));
+                if (url.pathname === '/api/agent') {
+                    return new Response(JSON.stringify({ data: [{ id: 'build', mode: 'primary' }] }), { status: 200 });
+                }
+                if (url.pathname === '/api/session' && init?.method === 'POST') {
+                    return new Response(JSON.stringify({ data: { id: 'ses_crlf' } }), { status: 200 });
+                }
+                if (url.pathname === '/api/session/ses_crlf' && init?.method === 'PATCH') {
+                    return new Response(null, { status: 204 });
+                }
+                if (url.pathname === '/api/event') {
+                    return new Response(splitCrlfStream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+                }
+                if (url.pathname === '/api/session/ses_crlf/prompt') {
+                    return new Response(JSON.stringify({ data: { id: 'm1' } }), { status: 200 });
+                }
+                return new Response('not found', { status: 404 });
+            }) as typeof fetch,
+        });
+        const res = await runner.execute({
+            task,
+            runId: 1,
+            cwd: wsA,
+            agent: 'build',
+            model: null,
+            variant: null,
+            prompt: 'hi',
+            title: 'CRLF',
+            metadata: null,
+            signal: new AbortController().signal,
+            onSessionId: () => undefined,
+            onOutputChunk: (c) => chunks.push(c),
+        });
+        expect(res).toEqual({ ok: true, sessionId: 'ses_crlf' });
+        expect(chunks.join('')).toContain('分段');
+        expect(chunks.join('')).toContain('CR');
+    });
+
+    test('CLI logs SSE 与 wakeGateway 在开启 SUPERTASK_API_TOKEN 时先校验本机锁再附带 Bearer Token', async () => {
+        // 1) tryFollowViaSse 在开启 token 且本机锁与 /health 匹配时携带 Authorization 头
+        process.env.SUPERTASK_API_TOKEN = 'cli-secret-token';
+        const now = Date.now();
+        getSqlite().query(
+            'INSERT OR REPLACE INTO gateway_lock (id, pid, acquired_at, heartbeat_at, ready_at, version) VALUES (1, ?, ?, ?, ?, ?)',
+        ).run(process.pid, now, now, now, '0.3.2');
+
+        let seenStreamAuth = '';
+        const followed = await tryFollowViaSse(
+            1,
+            () => undefined,
+            new AbortController().signal,
+            {
+                baseUrl: 'http://127.0.0.1:4680',
+                fetchImpl: async (input, init) => {
+                    const url = new URL(String(input));
+                    if (url.pathname === '/health') {
+                        return new Response(JSON.stringify({
+                            pid: process.pid,
+                            dbPath: ':memory:',
+                            lock: { pid: process.pid, readyAt: now },
+                        }), { status: 200 });
+                    }
+                    const headers = (init?.headers ?? {}) as Record<string, string>;
+                    seenStreamAuth = headers.authorization ?? '';
+                    const enc = new TextEncoder();
+                    return new Response(new ReadableStream({
+                        start(controller) {
+                            controller.enqueue(enc.encode('event: done\ndata: {"runId":1,"status":"done"}\n\n'));
+                            controller.close();
+                        },
+                    }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+                },
+            },
+        );
+        expect(followed).toBe(true);
+        expect(seenStreamAuth).toBe('Bearer cli-secret-token');
+
+        // 2) wakeGateway 开启 token 时：先验 /health 匹配本地 DB 锁，不匹配则绝不发送 Bearer token
+        const dbPath = join(tempRoot, 'wake.db');
+        const cfgPath = join(tempRoot, 'supertask.json');
+        const lockDb = new Database(dbPath);
+        lockDb.exec(`
+            CREATE TABLE gateway_lock (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                pid INTEGER NOT NULL,
+                acquired_at INTEGER NOT NULL,
+                heartbeat_at INTEGER NOT NULL,
+                ready_at INTEGER,
+                version TEXT
+            );
+        `);
+        lockDb.query('INSERT INTO gateway_lock (id, pid, acquired_at, heartbeat_at, ready_at, version) VALUES (1, ?, ?, ?, ?, ?)')
+            .run(process.pid, now, now, now, '0.3.2');
+        lockDb.close();
+        writeFileSync(cfgPath, JSON.stringify({ dashboard: { enabled: true, port: 4680 } }));
+
+        let leakedAuth = '';
+        const wrongTarget = await wakeGateway('cli:add', {
+            env: {
+                SUPERTASK_DB_PATH: dbPath,
+                SUPERTASK_CONFIG_PATH: cfgPath,
+                SUPERTASK_API_TOKEN: 'wake-secret-token',
+            },
+            fetchImpl: async (input, init) => {
+                const url = new URL(String(input));
+                if (url.pathname === '/health') {
+                    return new Response(JSON.stringify({ pid: 99999, lock: { pid: 99999, readyAt: now } }), { status: 200 });
+                }
+                leakedAuth = ((init?.headers ?? {}) as Record<string, string>).authorization ?? '';
+                return new Response(null, { status: 204 });
+            },
+        });
+        expect(wrongTarget).toBe(false);
+        expect(leakedAuth).toBe('');
+
+        let verifiedAuth = '';
+        const rightTarget = await wakeGateway('cli:add', {
+            env: {
+                SUPERTASK_DB_PATH: dbPath,
+                SUPERTASK_CONFIG_PATH: cfgPath,
+                SUPERTASK_API_TOKEN: 'wake-secret-token',
+            },
+            fetchImpl: async (input, init) => {
+                const url = new URL(String(input));
+                if (url.pathname === '/health') {
+                    return new Response(JSON.stringify({
+                        pid: process.pid,
+                        dbPath,
+                        lock: { pid: process.pid, readyAt: now },
+                    }), { status: 200 });
+                }
+                verifiedAuth = ((init?.headers ?? {}) as Record<string, string>).authorization ?? '';
+                return new Response(null, { status: 204 });
+            },
+        });
+        expect(rightTarget).toBe(true);
+        expect(verifiedAuth).toBe('Bearer wake-secret-token');
+
+        // /health 缺失 dbPath 或返回非本库路径时，wakeGateway 也拒绝发送 Bearer Token
+        let missingDbPathAuth = '';
+        const missingDbTarget = await wakeGateway('cli:add', {
+            env: {
+                SUPERTASK_DB_PATH: dbPath,
+                SUPERTASK_CONFIG_PATH: cfgPath,
+                SUPERTASK_API_TOKEN: 'wake-secret-token',
+            },
+            fetchImpl: async (input, init) => {
+                const url = new URL(String(input));
+                if (url.pathname === '/health') {
+                    return new Response(JSON.stringify({
+                        pid: process.pid,
+                        lock: { pid: process.pid, readyAt: now },
+                    }), { status: 200 });
+                }
+                missingDbPathAuth = ((init?.headers ?? {}) as Record<string, string>).authorization ?? '';
+                return new Response(null, { status: 204 });
+            },
+        });
+        expect(missingDbTarget).toBe(false);
+        expect(missingDbPathAuth).toBe('');
+    });
+
+    test('Watchdog 对远端中断失败保持隔离，且关闭已取消任务的僵死 run 时补发 task.cancelled Webhook', async () => {
+        const received: Array<{ event: string; taskId: number }> = [];
+        const hookServer = Bun.serve({
+            hostname: '127.0.0.1',
+            port: 0,
+            async fetch(req) {
+                const body = await req.json() as { event: string; task: { id: number } };
+                received.push({ event: body.event, taskId: body.task.id });
+                return new Response('ok', { status: 200 });
+            },
+        });
+        const failingOpenCode = Bun.serve({
+            hostname: '127.0.0.1',
+            port: 0,
+            fetch() {
+                return new Response('upstream error', { status: 503 });
+            },
+        });
+        const prevUrl = process.env.OPENCODE_URL;
+        const prevPwd = process.env.OPENCODE_PASSWORD;
+        const prevHook = process.env.SUPERTASK_WEBHOOK_URL;
+        process.env.SUPERTASK_WEBHOOK_URL = `http://127.0.0.1:${hookServer.port}/hook`;
+        try {
+            // 1) 远端 OpenCode 中断返回 503 时，Watchdog 保持隔离而不是直接恢复双写
+            process.env.OPENCODE_URL = `http://127.0.0.1:${failingOpenCode.port}`;
+            process.env.OPENCODE_PASSWORD = 'secret';
+            const t1 = await TaskService.add({ name: '远端中断失败', agent: 'build', prompt: 'p', cwd: wsA });
+            getSqlite().query("UPDATE tasks SET status = 'running' WHERE id = ?").run(t1.id);
+            await TaskRunService.create({
+                taskId: t1.id,
+                status: 'running',
+                sessionId: 'ses_remote_503',
+                workerPid: 99_999_999,
+                lockedAt: Date.now() - 120_000,
+                lockedBy: 'gateway-99999999:launch:remote-503',
+                launchProtocol: HTTP_RUNNER_LAUNCH_PROTOCOL,
+            });
+            const qRes = await checkHeartbeats(10_000);
+            expect(qRes.quarantinedRuns).toBe(1);
+            expect(qRes.recoveredRuns).toBe(0);
+
+            // 2) 未配置远端地址时，已取消任务的僵死 run 被 Watchdog 关闭并补发 task.cancelled Webhook
+            delete process.env.OPENCODE_URL;
+            delete process.env.OPENCODE_PASSWORD;
+            const t2 = await TaskService.add({ name: '停机前取消', agent: 'build', prompt: 'p2', cwd: wsA });
+            getSqlite().query("UPDATE tasks SET status = 'cancelled' WHERE id = ?").run(t2.id);
+            await TaskRunService.create({
+                taskId: t2.id,
+                status: 'running',
+                sessionId: 'ses_cancelled_stale',
+                workerPid: 99_999_999,
+                lockedAt: Date.now() - 120_000,
+                lockedBy: 'gateway-99999999:launch:cancelled-stale',
+                launchProtocol: HTTP_RUNNER_LAUNCH_PROTOCOL,
+            });
+            await checkHeartbeats(10_000);
+            await drainPendingWebhooks(2_000);
+            expect(received).toContainEqual({ event: 'task.cancelled', taskId: t2.id });
+        } finally {
+            if (prevUrl === undefined) delete process.env.OPENCODE_URL;
+            else process.env.OPENCODE_URL = prevUrl;
+            if (prevPwd === undefined) delete process.env.OPENCODE_PASSWORD;
+            else process.env.OPENCODE_PASSWORD = prevPwd;
+            if (prevHook === undefined) delete process.env.SUPERTASK_WEBHOOK_URL;
+            else process.env.SUPERTASK_WEBHOOK_URL = prevHook;
+            hookServer.stop(true);
+            failingOpenCode.stop(true);
         }
     });
 });

@@ -25,15 +25,19 @@ import {
 } from '@core/services/database-maintenance.service';
 import { TaskRunService } from '@core/services/task-run.service';
 import {
+    batchIdMatchCondition,
     TaskDeletionConflictError,
     TaskService,
     type TaskListOptions,
 } from '@core/services/task.service';
+import { normalizeTaskBatchId } from '@core/task-batch';
 import { TaskTemplateService } from '@core/services/task-template.service';
 import { getConfigPath, loadConfig, validateConfig, type GatewayConfig } from '@gateway/config';
 import { gatewayEvents, type GatewayEvent, type RunFinishedEvent, type RunLogEvent } from '@gateway/events';
 import { getGatewayHealth } from '@gateway/health';
 import { triggerTaskFromTemplate } from '@gateway/scheduler/job-templates';
+import { buildTaskWebhookPayload, dispatchTaskWebhook } from '@gateway/webhook';
+import type { Task } from '@core/db/schema';
 import type { GatewayDiagnostic } from '../daemon/pm2';
 import { serveAppCss, serveAppJs, serveI18nJs } from './assets';
 import { getDashboardGatewayDiagnostic } from './gateway-diagnostic';
@@ -376,15 +380,59 @@ function isValidApiBearerToken(headerValue: string | undefined, expected: string
     return timingSafeEqual(provided, target);
 }
 
-// Optional Bearer token authentication for /api/* (enabled when SUPERTASK_API_TOKEN is set)
-app.use('/api/*', async (c, next) => {
+// Optional Bearer token authentication for all non-public routes (enabled when SUPERTASK_API_TOKEN is set).
+// /health and /assets/* remain public for liveness checks and static bundles; all /api/* and SSR pages require valid Bearer auth.
+app.use('*', async (c, next) => {
     const configured = process.env.SUPERTASK_API_TOKEN?.trim();
     if (!configured) return next();
+    const pathname = c.req.path;
+    if (pathname === '/health' || pathname.startsWith('/assets/')) return next();
     if (!isValidApiBearerToken(c.req.header('Authorization'), configured)) {
-        return c.json({ error: 'Unauthorized' }, 401);
+        c.header('WWW-Authenticate', 'Bearer');
+        if (pathname.startsWith('/api/')) {
+            return c.json({ error: 'Unauthorized' }, 401);
+        }
+        return c.text('Unauthorized', 401);
     }
     return next();
 });
+
+function notifyCascadedDeadLetters(cascaded: Task[]): void {
+    for (const dependent of cascaded) {
+        gatewayEvents.emitTaskChanged({
+            taskId: dependent.id,
+            cwd: dependent.cwd,
+            status: dependent.status,
+            reason: 'dependency-dead-letter',
+        });
+        void dispatchTaskWebhook(buildTaskWebhookPayload(
+            'task.dead_letter',
+            dependent,
+            { id: null, sessionId: null, status: 'failed' },
+            dependent.resultLog ?? undefined,
+        ));
+    }
+}
+
+function emitScopedTaskBatchChanged(
+    rows: Array<{ id?: number; cwd?: string | null }>,
+    reason: string,
+): void {
+    const grouped = new Map<string | null, number[]>();
+    for (const row of rows) {
+        const key = row.cwd?.trim() || null;
+        const list = grouped.get(key) ?? [];
+        if (row.id !== undefined) list.push(row.id);
+        grouped.set(key, list);
+    }
+    for (const [cwd, taskIds] of grouped) {
+        gatewayEvents.emitTaskChanged({
+            ...(taskIds.length > 0 ? { taskIds } : {}),
+            cwd,
+            reason,
+        });
+    }
+}
 
 // Static assets with content-hash ETag & immutable Cache-Control
 app.get('/assets/app.css', (c) => serveAppCss(c));
@@ -428,8 +476,14 @@ app.get('/api/events', (c) => {
             };
             const unsubscribe = gatewayEvents.subscribe((event: GatewayEvent) => {
                 if (scopeCwd) {
-                    const eventCwd = 'cwd' in event ? event.cwd : undefined;
-                    if (eventCwd !== undefined && eventCwd !== scopeCwd) return;
+                    if (event.type === 'health:changed') {
+                        // 全局健康状态对所有订阅方可见
+                    } else if ('broadcast' in event && event.broadcast) {
+                        // 显式全局广播事件（如清空数据库）
+                    } else {
+                        const eventCwd = 'cwd' in event ? event.cwd : undefined;
+                        if (eventCwd !== scopeCwd) return;
+                    }
                 }
                 safeEnqueue(formatSseFrame(event.type, event));
             }, { excludeRunLogs: true });
@@ -850,7 +904,9 @@ app.get('/api/tasks', async (c) => {
             const actualRetries = Math.max(0, runCount - 1);
             const displayStatus = task.status === 'cancelled' && run?.status === 'running'
                 ? 'cancelling'
-                : (task.status ?? 'pending');
+                : (task.status == null || task.status === 'pending') && run?.status === 'running'
+                    ? 'running'
+                    : (task.status ?? 'pending');
             return {
                 ...task,
                 actualRetries,
@@ -891,35 +947,70 @@ app.get('/api/stats', (c) => {
     ).all(...params) as Array<{ status: string | null; c: number }>;
     for (const row of statusRows) {
         const count = Number(row.c ?? 0);
-        byStatus[String(row.status ?? 'pending')] = count;
+        const key = String(row.status ?? 'pending');
+        byStatus[key] = (byStatus[key] ?? 0) + count;
         total += count;
     }
 
     const avgRow = sqlite.prepare(
-        `SELECT AVG((finished_at - started_at) * 1000) AS ms FROM tasks WHERE started_at > 0 AND finished_at > started_at ${andClause}`,
+        `SELECT AVG((finished_at - started_at) * 1000) AS ms FROM tasks WHERE started_at > 0 AND finished_at >= started_at ${andClause}`,
     ).get(...params) as { ms: number | null } | undefined;
 
-    const runRows = sqlite.prepare(
+    const runStmt = sqlite.prepare(
         `SELECT r.started_at AS startedAt, r.finished_at AS finishedAt, r.status AS status
          FROM task_runs r JOIN tasks t ON t.id = r.task_id
-         WHERE r.started_at > 0 ${joinAndClause}
-         ORDER BY r.started_at ASC, r.id ASC`,
-    ).all(...params) as Array<{ startedAt: number; finishedAt: number | null; status: string | null }>;
+         WHERE r.started_at > 0 ${joinAndClause}`,
+    );
 
+    // 扫描全量 run（流式迭代，无截断导致历史峰值下降）：
+    // - 跨秒区间 (end > s) 进入扫描线；
+    // - 同秒完成的短任务 (end <= s) 仅叠加在严格覆盖该秒的区间 (s < t < end) 上，
+    //   避免把同秒内先后串行的 (10.1-10.2) 与 (10.8-11.4) 误判为并发 2。
     const points: Array<{ t: number; delta: number }> = [];
+    const instantSeconds = new Set<number>();
     const nowMs = Date.now();
-    for (const row of runRows) {
+    let hasAnyRun = false;
+    for (const rawRow of runStmt.iterate(...params)) {
+        const row = rawRow as { startedAt: number; finishedAt: number | null; status: string | null };
+        hasAnyRun = true;
         const s = Number(row.startedAt) * 1000;
         const finished = row.finishedAt ? Number(row.finishedAt) * 1000 : 0;
         const end = finished || (row.status === 'running' ? nowMs : s);
-        points.push({ t: s, delta: 1 });
-        points.push({ t: Math.max(s + 1, end), delta: -1 });
+        if (end > s) {
+            points.push({ t: s, delta: 1 });
+            points.push({ t: end, delta: -1 });
+        } else {
+            instantSeconds.add(s);
+        }
     }
     points.sort((a, b) => a.t - b.t || a.delta - b.delta);
     let cur = 0;
-    let peakConcurrency = 0;
-    for (const point of points) {
-        cur += point.delta;
+    let peakConcurrency = hasAnyRun ? 1 : 0;
+    const sortedInstants = [...instantSeconds].sort((a, b) => a - b);
+    let instantIdx = 0;
+    let pIdx = 0;
+    while (pIdx < points.length) {
+        const currentT = points[pIdx].t;
+        // 处理所有严格位于上一事件点与当前事件点之间的瞬时点，以及在当前事件点处先结算完结 (-1) 后的严格覆盖并发
+        while (instantIdx < sortedInstants.length && sortedInstants[instantIdx] < currentT) {
+            if (cur + 1 > peakConcurrency) peakConcurrency = cur + 1;
+            instantIdx += 1;
+        }
+        // 先应用同一时间戳的所有结束事件 (-1)
+        while (pIdx < points.length && points[pIdx].t === currentT && points[pIdx].delta < 0) {
+            cur += points[pIdx].delta;
+            pIdx += 1;
+        }
+        // 此时 cur 恰好等于严格跨越 currentT（即 start < currentT < end）的活跃区间数
+        while (instantIdx < sortedInstants.length && sortedInstants[instantIdx] === currentT) {
+            if (cur + 1 > peakConcurrency) peakConcurrency = cur + 1;
+            instantIdx += 1;
+        }
+        // 再应用同一时间戳的开始事件 (+1)
+        while (pIdx < points.length && points[pIdx].t === currentT) {
+            cur += points[pIdx].delta;
+            pIdx += 1;
+        }
         if (cur > peakConcurrency) peakConcurrency = cur;
     }
 
@@ -936,42 +1027,60 @@ app.get('/api/stats', (c) => {
     });
 });
 
-// Lookup latest scheduled task run by OpenCode session ID
+// Lookup latest scheduled task run by OpenCode session ID (supports optional ?cwd= scope)
 app.get('/api/runs/by-session/:sessionId', (c) => {
     const sessionId = c.req.param('sessionId')?.trim() || '';
     if (!isValidSessionId(sessionId)) {
         return c.json({ error: 'invalid sessionId' }, 400);
     }
-    const row = sqlite.prepare(
-        `SELECT r.id AS runId, r.task_id AS taskId, r.status AS runStatus,
-                t.template_id AS templateId, t.cwd AS cwd, t.metadata AS metadata, t.status AS taskStatus
-         FROM task_runs r
-         JOIN tasks t ON t.id = r.task_id
-         WHERE r.session_id = ?
-         ORDER BY r.id DESC
-         LIMIT 1`,
-    ).get(sessionId) as {
-        runId: number;
-        taskId: number;
-        runStatus: string | null;
-        templateId: number | null;
-        cwd: string | null;
-        metadata: string | null;
-        taskStatus: string | null;
-    } | undefined;
+    const cwd = c.req.query('cwd')?.trim() || '';
+    const sqlQuery = cwd
+        ? `SELECT r.id AS runId, r.task_id AS taskId, r.status AS runStatus, r.finished_at AS runFinishedAt,
+                  t.template_id AS templateId, t.cwd AS cwd, t.metadata AS metadata, t.status AS taskStatus
+           FROM task_runs r
+           JOIN tasks t ON t.id = r.task_id
+           WHERE r.session_id = ? AND t.cwd = ?
+           ORDER BY r.id DESC
+           LIMIT 1`
+        : `SELECT r.id AS runId, r.task_id AS taskId, r.status AS runStatus, r.finished_at AS runFinishedAt,
+                  t.template_id AS templateId, t.cwd AS cwd, t.metadata AS metadata, t.status AS taskStatus
+           FROM task_runs r
+           JOIN tasks t ON t.id = r.task_id
+           WHERE r.session_id = ?
+           ORDER BY r.id DESC
+           LIMIT 1`;
+    const row = (cwd
+        ? sqlite.prepare(sqlQuery).get(sessionId, cwd)
+        : sqlite.prepare(sqlQuery).get(sessionId)) as {
+            runId: number;
+            taskId: number;
+            runStatus: string | null;
+            runFinishedAt: number | null;
+            templateId: number | null;
+            cwd: string | null;
+            metadata: string | null;
+            taskStatus: string | null;
+        } | undefined;
     if (!row) return c.json({ error: 'not found' }, 404);
     const templateId = row.templateId != null && Number(row.templateId) > 0 ? Number(row.templateId) : null;
+    const taskStatus = row.taskStatus ?? null;
+    const runStatus = row.runStatus
+        ?? (row.runFinishedAt != null && Number(row.runFinishedAt) > 0
+            ? (taskStatus === 'done' ? 'done' : 'failed')
+            : 'running');
     return c.json({
         runId: Number(row.runId),
         taskId: Number(row.taskId),
         templateId,
         cwd: row.cwd ?? null,
         metadata: parseTaskMetadata(row.metadata),
-        status: row.taskStatus ?? row.runStatus ?? 'running',
+        status: runStatus,
+        runStatus,
+        taskStatus,
     });
 });
 
-// List scheduled templates (supports optional cwd / enabled / limit filters)
+// List scheduled templates (supports optional cwd / enabled / limit / offset / page filters)
 app.get('/api/templates', async (c) => {
     const cwd = c.req.query('cwd')?.trim() || undefined;
     const enabledParam = c.req.query('enabled');
@@ -986,8 +1095,34 @@ app.get('/api/templates', async (c) => {
     const limit = parsePositiveInteger(limitParam);
     if (limit === null || limit > 500) return c.json({ error: 'invalid limit' }, 400);
 
-    const templates = await TaskTemplateService.listFiltered({ cwd, enabled, limit });
-    return c.json({ templates });
+    const offsetParam = c.req.query('offset');
+    const pageParam = c.req.query('page');
+    let offset = 0;
+    let page = 1;
+    if (offsetParam !== undefined && offsetParam !== '') {
+        const parsedOffset = parseNonNegativeInteger(offsetParam);
+        if (parsedOffset === null) return c.json({ error: 'invalid offset' }, 400);
+        offset = parsedOffset;
+        page = Math.floor(offset / limit) + 1;
+    } else if (pageParam !== undefined && pageParam !== '') {
+        const parsedPage = parsePositiveInteger(pageParam);
+        if (parsedPage === null) return c.json({ error: 'invalid page' }, 400);
+        page = parsedPage;
+        offset = (page - 1) * limit;
+    }
+
+    const [templates, total] = await Promise.all([
+        TaskTemplateService.listFiltered({ cwd, enabled, limit, offset }),
+        TaskTemplateService.countFiltered({ cwd, enabled }),
+    ]);
+    return c.json({
+        templates,
+        total,
+        page,
+        limit,
+        offset,
+        totalPages: Math.max(1, Math.ceil(total / limit)),
+    });
 });
 
 // Task mutations & batch APIs
@@ -1017,9 +1152,15 @@ app.post('/api/tasks/batch/retry', async (c) => {
         }
         const body = raw as Record<string, unknown>;
         if (typeof body.batchId === 'string' && body.batchId.trim()) {
-            const retriedCount = await TaskService.retryBatch(body.batchId.trim());
+            const batchId = normalizeTaskBatchId(body.batchId);
+            if (!batchId) return c.json({ error: 'invalid batchId' }, 400);
+            const affectedRows = await db
+                .select({ id: schema.tasks.id, cwd: schema.tasks.cwd })
+                .from(schema.tasks)
+                .where(batchIdMatchCondition(batchId));
+            const retriedCount = await TaskService.retryBatch(batchId);
             if (retriedCount > 0) {
-                gatewayEvents.emitTaskChanged({ reason: 'batch_retried' });
+                emitScopedTaskBatchChanged(affectedRows, 'batch_retried');
                 gatewayEvents.requestWake('dashboard:task:batch_retry');
             }
             return c.json({ success: true, retriedCount });
@@ -1027,7 +1168,11 @@ app.post('/api/tasks/batch/retry', async (c) => {
         const ids = parseIdArray(body.ids);
         const result = await TaskService.retryIds(ids);
         if (result.retriedIds.length > 0) {
-            gatewayEvents.emitTaskChanged({ taskIds: result.retriedIds, reason: 'batch_retried' });
+            const affectedRows = await db
+                .select({ id: schema.tasks.id, cwd: schema.tasks.cwd })
+                .from(schema.tasks)
+                .where(inArray(schema.tasks.id, result.retriedIds));
+            emitScopedTaskBatchChanged(affectedRows, 'batch_retried');
             gatewayEvents.requestWake('dashboard:task:batch_retry');
         }
         return c.json({
@@ -1048,9 +1193,31 @@ app.post('/api/tasks/batch/cancel', async (c) => {
             return c.json({ error: '请求内容必须是对象' }, 400);
         }
         const ids = parseIdArray((raw as Record<string, unknown>).ids);
-        const result = await TaskService.cancelBatch(ids);
+        const beforeRows = ids.length > 0
+            ? await db.select().from(schema.tasks).where(inArray(schema.tasks.id, ids))
+            : [];
+        const beforeMap = new Map(beforeRows.map((row) => [row.id, row]));
+        const result = await TaskService.cancelBatch(ids, {
+            onCascadedDeadLetter: notifyCascadedDeadLetters,
+        });
         if (result.cancelledCount > 0) {
-            gatewayEvents.emitTaskChanged({ taskIds: result.cancelledIds, reason: 'batch_cancelled' });
+            const cancelledRows = await db
+                .select()
+                .from(schema.tasks)
+                .where(inArray(schema.tasks.id, result.cancelledIds));
+            emitScopedTaskBatchChanged(cancelledRows, 'batch_cancelled');
+            for (const task of cancelledRows) {
+                const prev = beforeMap.get(task.id);
+                // running 任务由 Worker 终止子进程后统一派发 task.cancelled；非 running 任务在此直接派发。
+                if (prev?.status !== 'running') {
+                    void dispatchTaskWebhook(buildTaskWebhookPayload(
+                        'task.cancelled',
+                        task,
+                        { id: null, sessionId: null, status: 'failed' },
+                        '任务已取消',
+                    ));
+                }
+            }
         }
         return c.json({ success: true, ...result });
     } catch (error) {
@@ -1067,9 +1234,18 @@ app.post('/api/tasks/batch/delete', async (c) => {
             return c.json({ error: '请求内容必须是对象' }, 400);
         }
         const ids = parseIdArray((raw as Record<string, unknown>).ids);
+        const beforeRows = ids.length > 0
+            ? await db.select({ id: schema.tasks.id, cwd: schema.tasks.cwd })
+                .from(schema.tasks)
+                .where(inArray(schema.tasks.id, ids))
+            : [];
+        const cwdById = new Map(beforeRows.map((row) => [row.id, row.cwd]));
         const result = await TaskService.deleteBatch(ids);
         if (result.deletedCount > 0) {
-            gatewayEvents.emitTaskChanged({ taskIds: result.deletedIds, reason: 'batch_deleted' });
+            emitScopedTaskBatchChanged(
+                result.deletedIds.map((id) => ({ id, cwd: cwdById.get(id) })),
+                'batch_deleted',
+            );
         }
         return c.json({ success: true, ...result });
     } catch (error) {
@@ -1084,7 +1260,17 @@ app.put('/api/tasks/:id', async (c) => {
     if (id === null) return c.json({ error: 'invalid id' }, 400);
     try {
         const input = parseTaskPayload(await c.req.json());
-        const task = await TaskService.update(id, editableTaskPayload(input));
+        const task = await TaskService.update(id, editableTaskPayload(input), {
+            onExhaustedDeadLetter: (deadLettered) => {
+                void dispatchTaskWebhook(buildTaskWebhookPayload(
+                    'task.dead_letter',
+                    deadLettered,
+                    { id: null, sessionId: null, status: 'failed' },
+                    deadLettered.resultLog ?? '重试预算调整后已耗尽',
+                ));
+            },
+            onCascadedDeadLetter: notifyCascadedDeadLetters,
+        });
         if (task) {
             gatewayEvents.emitTaskChanged({
                 taskId: task.id,
@@ -1219,7 +1405,7 @@ app.post('/api/templates', async (c) => {
     try {
         const input = parseTemplatePayload(await c.req.json());
         const template = await TaskTemplateService.create(input);
-        gatewayEvents.emitTemplateChanged({ templateId: template.id, reason: 'created' });
+        gatewayEvents.emitTemplateChanged({ templateId: template.id, cwd: template.cwd, reason: 'created' });
         return c.json({ success: true, template }, 201);
     } catch (error) {
         return c.json({
@@ -1232,10 +1418,14 @@ app.put('/api/templates/:id', async (c) => {
     const id = parsePositiveInteger(c.req.param('id'));
     if (id === null) return c.json({ error: 'invalid id' }, 400);
     try {
+        const prev = await TaskTemplateService.getById(id);
         const input = parseTemplatePayload(await c.req.json());
         const template = await TaskTemplateService.update(id, input);
         if (template) {
-            gatewayEvents.emitTemplateChanged({ templateId: template.id, reason: 'updated' });
+            if (prev?.cwd && prev.cwd !== template.cwd) {
+                gatewayEvents.emitTemplateChanged({ templateId: template.id, cwd: prev.cwd, reason: 'updated' });
+            }
+            gatewayEvents.emitTemplateChanged({ templateId: template.id, cwd: template.cwd, reason: 'updated' });
             return c.json({ success: true, template });
         }
         return c.json({ error: 'not found' }, 404);
@@ -1263,9 +1453,20 @@ app.post('/api/tasks/:id/retry', async (c) => {
 app.post('/api/tasks/:id/cancel', async (c) => {
     const id = parsePositiveInteger(c.req.param('id'));
     if (id === null) return c.json({ error: 'invalid id' }, 400);
-    const task = await TaskService.cancel(id);
+    const prev = await TaskService.getById(id);
+    const task = await TaskService.cancel(id, {
+        onCascadedDeadLetter: notifyCascadedDeadLetters,
+    });
     if (task) {
         gatewayEvents.emitTaskChanged({ taskId: task.id, cwd: task.cwd, status: task.status, reason: 'cancelled' });
+        if (prev?.status !== 'running') {
+            void dispatchTaskWebhook(buildTaskWebhookPayload(
+                'task.cancelled',
+                task,
+                { id: null, sessionId: null, status: 'failed' },
+                '任务已取消',
+            ));
+        }
         return c.json({ success: true });
     }
     return await TaskService.getById(id)
@@ -1277,9 +1478,10 @@ app.delete('/api/tasks/:id', async (c) => {
     const id = parsePositiveInteger(c.req.param('id'));
     if (id === null) return c.json({ error: 'invalid id' }, 400);
     try {
+        const existing = await TaskService.getById(id);
         const deleted = await TaskService.delete(id);
         if (deleted) {
-            gatewayEvents.emitTaskChanged({ taskId: id, reason: 'deleted' });
+            gatewayEvents.emitTaskChanged({ taskId: id, cwd: existing?.cwd ?? null, reason: 'deleted' });
             return c.json({ success: true });
         }
         return c.json({ error: 'not found' }, 404);
@@ -1296,7 +1498,7 @@ app.post('/api/templates/:id/enable', async (c) => {
     if (id === null) return c.json({ error: 'invalid id' }, 400);
     const result = await TaskTemplateService.enable(id);
     if (result) {
-        gatewayEvents.emitTemplateChanged({ templateId: id, reason: 'enabled' });
+        gatewayEvents.emitTemplateChanged({ templateId: id, cwd: result.cwd, reason: 'enabled' });
         return c.json({ success: true });
     }
     return c.json({ error: 'not found' }, 404);
@@ -1307,7 +1509,7 @@ app.post('/api/templates/:id/disable', async (c) => {
     if (id === null) return c.json({ error: 'invalid id' }, 400);
     const result = await TaskTemplateService.disable(id);
     if (result) {
-        gatewayEvents.emitTemplateChanged({ templateId: id, reason: 'disabled' });
+        gatewayEvents.emitTemplateChanged({ templateId: id, cwd: result.cwd, reason: 'disabled' });
         return c.json({ success: true });
     }
     return c.json({ error: 'not found' }, 404);
@@ -1316,9 +1518,10 @@ app.post('/api/templates/:id/disable', async (c) => {
 app.delete('/api/templates/:id', async (c) => {
     const id = parsePositiveInteger(c.req.param('id'));
     if (id === null) return c.json({ error: 'invalid id' }, 400);
+    const existing = await TaskTemplateService.getById(id);
     const deleted = await TaskTemplateService.delete(id);
     if (deleted) {
-        gatewayEvents.emitTemplateChanged({ templateId: id, reason: 'deleted' });
+        gatewayEvents.emitTemplateChanged({ templateId: id, cwd: existing?.cwd ?? null, reason: 'deleted' });
         return c.json({ success: true });
     }
     return c.json({ error: 'not found' }, 404);
@@ -1330,7 +1533,7 @@ app.post('/api/templates/:id/trigger', async (c) => {
     const task = await triggerTaskFromTemplate(id);
     if (task) {
         gatewayEvents.emitTaskChanged({ taskId: task.id, cwd: task.cwd, status: task.status, reason: 'triggered' });
-        gatewayEvents.emitTemplateChanged({ templateId: id, reason: 'triggered' });
+        gatewayEvents.emitTemplateChanged({ templateId: id, cwd: task.cwd, reason: 'triggered' });
         gatewayEvents.requestWake('dashboard:template:trigger');
         return c.json({ success: true, taskId: task.id });
     }
@@ -1413,8 +1616,8 @@ app.post('/api/database/clear', async (c) => {
     }
     try {
         const result = DatabaseMaintenanceService.clear({ allowCurrentGateway: true });
-        gatewayEvents.emitTaskChanged({ reason: 'database_cleared' });
-        gatewayEvents.emitTemplateChanged({ reason: 'database_cleared' });
+        gatewayEvents.emitTaskChanged({ reason: 'database_cleared', broadcast: true });
+        gatewayEvents.emitTemplateChanged({ reason: 'database_cleared', broadcast: true });
         return c.json({ success: true, ...result });
     } catch (error) {
         const status = error instanceof DatabaseMaintenanceConflictError ? 409 : 500;

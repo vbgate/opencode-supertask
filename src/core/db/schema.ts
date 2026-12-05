@@ -111,6 +111,7 @@ export const taskRuns = sqliteTable('task_runs', {
     index('task_runs_status_heartbeat_idx').on(table.status, table.heartbeatAt),
     index('task_runs_started_id_idx').on(table.startedAt, table.id),
     index('task_runs_status_task_idx').on(table.status, table.taskId),
+    index('task_runs_session_id_idx').on(table.sessionId, table.id),
 ]);
 
 export type TaskRun = typeof taskRuns.$inferSelect;

@@ -8,6 +8,7 @@ const { tasks, taskRuns } = schema;
 export interface StaleRunInfo {
     runId: number;
     taskId: number;
+    sessionId: string | null;
     childPid: number | null;
     workerPid: number | null;
     launchProtocol: string | null;
@@ -475,6 +476,7 @@ export class TaskRunService {
             .select({
                 runId: taskRuns.id,
                 taskId: taskRuns.taskId,
+                sessionId: taskRuns.sessionId,
                 childPid: taskRuns.childPid,
                 workerPid: taskRuns.workerPid,
                 launchProtocol: taskRuns.launchProtocol,
@@ -501,6 +503,7 @@ export class TaskRunService {
         }).map((row) => ({
             runId: row.runId,
             taskId: row.taskId,
+            sessionId: row.sessionId ?? null,
             childPid: row.childPid,
             workerPid: row.workerPid,
             launchProtocol: row.launchProtocol,

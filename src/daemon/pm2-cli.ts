@@ -462,6 +462,7 @@ const REFRESHABLE_PLATFORM_ENV_KEYS = new Set([
     "SUPERTASK_WEBHOOK_SECRET",
     "SUPERTASK_RUNNER",
     "SUPERTASK_DEFAULT_MODEL",
+    "SUPERTASK_ALLOW_INSECURE_HTTP",
 ]);
 
 export function refreshGatewayExecutionEnvironment(

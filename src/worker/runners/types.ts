@@ -20,6 +20,7 @@ export interface RunnerExecutionResult {
     ok: boolean;
     sessionId: string | null;
     errorMessage?: string;
+    remoteInterruptFailed?: boolean;
 }
 
 /**

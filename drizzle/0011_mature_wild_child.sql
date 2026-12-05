@@ -1,0 +1,1 @@
+CREATE INDEX `task_runs_session_id_idx` ON `task_runs` (`session_id`,`id`);

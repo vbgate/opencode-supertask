@@ -1,16 +1,78 @@
-import { existsSync, readFileSync } from 'fs';
+import { Database } from 'bun:sqlite';
+import { existsSync, readFileSync, realpathSync } from 'fs';
 import { homedir } from 'os';
-import { join } from 'path';
+import { join, resolve } from 'path';
 
 const DEFAULT_DASHBOARD_PORT = 4680;
 const DEFAULT_WAKE_TIMEOUT_MS = 120;
 const MAX_WAKE_TIMEOUT_MS = 150;
+const GATEWAY_LOCK_STALE_MS = 30_000;
 
 export interface GatewayWakeOptions {
     timeoutMs?: number;
     env?: NodeJS.ProcessEnv;
     dbPath?: string;
     fetchImpl?: (input: string | URL, init?: RequestInit) => Promise<Response>;
+}
+
+function canonicalizePath(filePath: string): string {
+    if (filePath === ':memory:') return filePath;
+    try {
+        return realpathSync(filePath);
+    } catch {
+        return resolve(filePath);
+    }
+}
+
+function readLocalReadyGatewayLock(dbPath: string): { pid: number; readyAt: number } | null {
+    if (!dbPath || dbPath === ':memory:' || !existsSync(dbPath)) return null;
+    let database: Database | null = null;
+    try {
+        database = new Database(dbPath, { readonly: true });
+        const row = database.query(
+            'SELECT pid, heartbeat_at, ready_at FROM gateway_lock WHERE id = 1',
+        ).get() as { pid: number; heartbeat_at: number; ready_at: number | null } | null;
+        if (!row || row.ready_at == null) return null;
+        const ageMs = Date.now() - row.heartbeat_at;
+        if (ageMs < -5_000 || ageMs >= GATEWAY_LOCK_STALE_MS) return null;
+        return { pid: row.pid, readyAt: row.ready_at };
+    } catch {
+        return null;
+    } finally {
+        database?.close();
+    }
+}
+
+async function verifyGatewayBeforeSendingToken(
+    baseUrl: string,
+    dbPath: string,
+    timeoutMs: number,
+    fetchFn: (input: string | URL, init?: RequestInit) => Promise<Response>,
+): Promise<boolean> {
+    const localLock = readLocalReadyGatewayLock(dbPath);
+    if (!localLock) return false;
+    try {
+        const response = await fetchFn(`${baseUrl}/health`, {
+            headers: { accept: 'application/json' },
+            redirect: 'error',
+            signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (response.status !== 200 && response.status !== 503) return false;
+        const data = await response.json() as {
+            pid?: unknown;
+            dbPath?: unknown;
+            lock?: { pid?: unknown; readyAt?: unknown } | null;
+        };
+        if (typeof data.pid !== 'number' || data.pid !== localLock.pid) return false;
+        if (typeof data.dbPath !== 'string' || !data.dbPath.trim()
+            || canonicalizePath(data.dbPath) !== canonicalizePath(dbPath)) {
+            return false;
+        }
+        if (!data.lock || typeof data.lock !== 'object') return false;
+        return data.lock.pid === localLock.pid && data.lock.readyAt === localLock.readyAt;
+    } catch {
+        return false;
+    }
 }
 
 export function resolveDashboardBaseUrl(
@@ -69,8 +131,10 @@ export async function wakeGateway(
     reason = 'external-write',
     options: GatewayWakeOptions = {},
 ): Promise<boolean> {
-    const url = resolveWakeTargetUrl(options.env ?? process.env, options.dbPath);
-    if (!url) return false;
+    const env = options.env ?? process.env;
+    const baseUrl = resolveDashboardBaseUrl(env, options.dbPath);
+    if (!baseUrl) return false;
+    const url = `${baseUrl}/api/internal/wake`;
 
     const timeoutMs = Math.min(
         MAX_WAKE_TIMEOUT_MS,
@@ -78,12 +142,16 @@ export async function wakeGateway(
     );
     const fetchFn = options.fetchImpl ?? fetch;
 
-    const env = options.env ?? process.env;
     const apiToken = env.SUPERTASK_API_TOKEN?.trim();
     const headers: Record<string, string> = {
         'content-type': 'application/json',
     };
     if (apiToken) {
+        const dbPath = options.dbPath
+            ?? env.SUPERTASK_DB_PATH?.trim()
+            ?? join(homedir(), '.local/share/opencode/tasks.db');
+        const verified = await verifyGatewayBeforeSendingToken(baseUrl, dbPath, timeoutMs, fetchFn);
+        if (!verified) return false;
         headers.authorization = `Bearer ${apiToken}`;
     }
 
@@ -92,6 +160,7 @@ export async function wakeGateway(
             method: 'POST',
             headers,
             body: JSON.stringify({ reason }),
+            redirect: 'error',
             signal: AbortSignal.timeout(timeoutMs),
         });
         return response.ok || response.status === 204;

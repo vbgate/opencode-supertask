@@ -51,6 +51,7 @@ describe('数据库迁移入口', () => {
         for (const indexName of [
             'task_runs_started_id_idx',
             'task_runs_status_task_idx',
+            'task_runs_session_id_idx',
         ]) {
             expect(runIndexes.some((item) => item.name === indexName)).toBe(true);
         }
@@ -65,6 +66,16 @@ describe('数据库迁移入口', () => {
         `).all() as Array<{ detail: string }>;
         expect(dispatchPlan.some((row) => row.detail.includes('tasks_dispatch_order_idx'))).toBe(true);
         expect(dispatchPlan.some((row) => row.detail.includes('USE TEMP B-TREE'))).toBe(false);
+
+        const sessionPlan = sqlite.query(`
+            EXPLAIN QUERY PLAN
+            SELECT r.id FROM task_runs r
+            JOIN tasks t ON t.id = r.task_id
+            WHERE r.session_id = 'ses_test_001'
+            ORDER BY r.id DESC
+            LIMIT 1
+        `).all() as Array<{ detail: string }>;
+        expect(sessionPlan.some((row) => row.detail.includes('task_runs_session_id_idx'))).toBe(true);
 
         const uv = sqlite.query('PRAGMA user_version').get() as { user_version: number };
         const journal = JSON.parse(readFileSync(join(process.cwd(), 'drizzle/meta/_journal.json'), 'utf8')) as {

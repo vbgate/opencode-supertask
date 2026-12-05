@@ -66,6 +66,7 @@ export async function verifyGatewayMatchesLocalDb(
     try {
         const response = await fetchImpl(`${baseUrl}/health`, {
             headers: { accept: 'application/json' },
+            redirect: 'error',
             signal: controller.signal,
         });
         if (response.status !== 200 && response.status !== 503) return false;
@@ -75,7 +76,8 @@ export async function verifyGatewayMatchesLocalDb(
             lock?: { pid?: unknown; readyAt?: unknown } | null;
         };
         if (typeof data.pid !== 'number' || data.pid !== localLock.pid) return false;
-        if (typeof data.dbPath === 'string' && canonicalizeDbPath(data.dbPath) !== canonicalizeDbPath(DB_FILE_PATH)) {
+        if (typeof data.dbPath !== 'string' || !data.dbPath.trim()
+            || canonicalizeDbPath(data.dbPath) !== canonicalizeDbPath(DB_FILE_PATH)) {
             return false;
         }
         if (!data.lock || typeof data.lock !== 'object') return false;
@@ -192,8 +194,14 @@ export async function tryFollowViaSse(
     }
 
     try {
+        const headers: Record<string, string> = { accept: 'text/event-stream' };
+        const apiToken = process.env.SUPERTASK_API_TOKEN?.trim();
+        if (apiToken) {
+            headers.authorization = `Bearer ${apiToken}`;
+        }
         const response = await fetchImpl(`${baseUrl}/api/runs/${runId}/stream?${streamParams.toString()}`, {
-            headers: { accept: 'text/event-stream' },
+            headers,
+            redirect: 'error',
             signal,
         });
         if (!response.ok || !response.body) return false;

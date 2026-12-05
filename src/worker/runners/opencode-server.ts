@@ -73,6 +73,66 @@ function parseModelSpec(rawModel: string | null, explicitVariant: string | null)
  *      form.created / session.execution.{succeeded,failed,interrupted}，非交互交互请求立即中止
  *   8) 取消、超时或流异常中断时同步等待 POST /api/session/:id/interrupt（有界超时）
  */
+export function resolveOpenCodeServerPassword(explicit?: string, env: NodeJS.ProcessEnv = process.env): string {
+    return (explicit ?? env.OPENCODE_PASSWORD ?? env.OPENCODE_SERVER_PASSWORD ?? '').trim();
+}
+
+export type RemoteInterruptOutcome = 'interrupted' | 'not-found' | 'skipped' | 'failed';
+
+export async function interruptOpenCodeServerSession(
+    sessionId: string,
+    options: {
+        baseUrl?: string;
+        password?: string;
+        allowInsecureHttp?: boolean;
+        fetchImpl?: typeof fetch;
+    } = {},
+): Promise<RemoteInterruptOutcome> {
+    const baseUrl = (options.baseUrl ?? process.env.OPENCODE_URL ?? '').trim().replace(/\/+$/, '');
+    const password = resolveOpenCodeServerPassword(options.password);
+    const allowInsecureHttp = options.allowInsecureHttp ?? (process.env.SUPERTASK_ALLOW_INSECURE_HTTP === '1');
+    if (!baseUrl || !password) return 'skipped';
+    let parsed: URL;
+    try {
+        parsed = new URL(baseUrl);
+    } catch {
+        return 'failed';
+    }
+    if (parsed.protocol !== 'https:'
+        && !(parsed.protocol === 'http:' && (isLoopbackHost(parsed.hostname) || allowInsecureHttp))) {
+        return 'failed';
+    }
+    const fetchFn = options.fetchImpl ?? fetch;
+    try {
+        const resp = await fetchFn(`${baseUrl}/api/session/${encodeURIComponent(sessionId)}/interrupt`, {
+            method: 'POST',
+            headers: {
+                authorization: `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`,
+            },
+            signal: AbortSignal.timeout(3_000),
+        });
+        if (resp.ok) return 'interrupted';
+        if (resp.status === 404) return 'not-found';
+        console.warn(JSON.stringify({
+            ts: new Date().toISOString(),
+            level: 'warn',
+            msg: 'opencode-server session interrupt returned non-2xx',
+            sessionId,
+            status: resp.status,
+        }));
+        return 'failed';
+    } catch (error) {
+        console.warn(JSON.stringify({
+            ts: new Date().toISOString(),
+            level: 'warn',
+            msg: 'opencode-server session interrupt failed',
+            sessionId,
+            error: sanitizeErrorDetail(error instanceof Error ? error.message : String(error), 200),
+        }));
+        return 'failed';
+    }
+}
+
 export class OpenCodeServerRunner implements AgentRunner {
     readonly name = 'opencode-server';
     private readonly baseUrl: string;
@@ -84,7 +144,7 @@ export class OpenCodeServerRunner implements AgentRunner {
     constructor(options: OpenCodeServerRunnerOptions = {}) {
         const rawUrl = (options.baseUrl ?? process.env.OPENCODE_URL ?? '').trim();
         this.baseUrl = rawUrl.replace(/\/+$/, '');
-        this.password = (options.password ?? process.env.OPENCODE_PASSWORD ?? '').trim();
+        this.password = resolveOpenCodeServerPassword(options.password);
         this.defaultModel = (options.defaultModel ?? process.env.SUPERTASK_DEFAULT_MODEL ?? process.env.DEFAULT_MODEL ?? '').trim();
         this.allowInsecureHttp = options.allowInsecureHttp ?? (process.env.SUPERTASK_ALLOW_INSECURE_HTTP === '1');
         this.fetchFn = options.fetchImpl ?? fetch;
@@ -98,17 +158,13 @@ export class OpenCodeServerRunner implements AgentRunner {
         return headers;
     }
 
-    private async interruptSession(sessionId: string): Promise<boolean> {
-        try {
-            const resp = await this.fetchFn(`${this.baseUrl}/api/session/${encodeURIComponent(sessionId)}/interrupt`, {
-                method: 'POST',
-                headers: this.authHeaders(),
-                signal: AbortSignal.timeout(3_000),
-            });
-            return resp.ok;
-        } catch {
-            return false;
-        }
+    private async interruptSession(sessionId: string): Promise<RemoteInterruptOutcome> {
+        return interruptOpenCodeServerSession(sessionId, {
+            baseUrl: this.baseUrl,
+            password: this.password,
+            allowInsecureHttp: this.allowInsecureHttp,
+            fetchImpl: this.fetchFn,
+        });
     }
 
     async execute(ctx: RunnerExecutionContext): Promise<RunnerExecutionResult> {
@@ -143,16 +199,19 @@ export class OpenCodeServerRunner implements AgentRunner {
 
         let sessionId: string | null = null;
         let interruptedRemote = false;
-        const ensureInterrupt = async (targetIds?: Iterable<string>) => {
-            if (interruptedRemote && !targetIds) return;
+        let lastInterruptFailed = false;
+        const ensureInterrupt = async (targetIds?: Iterable<string>): Promise<boolean> => {
+            if (interruptedRemote && !targetIds) return !lastInterruptFailed;
             const ids = new Set<string>();
             if (targetIds) {
                 for (const id of targetIds) if (id) ids.add(id);
             }
             if (sessionId) ids.add(sessionId);
-            if (ids.size === 0) return;
+            if (ids.size === 0) return true;
             interruptedRemote = true;
-            await Promise.all([...ids].map((id) => this.interruptSession(id)));
+            const outcomes = await Promise.all([...ids].map((id) => this.interruptSession(id)));
+            lastInterruptFailed = outcomes.some((outcome) => outcome === 'failed');
+            return !lastInterruptFailed;
         };
 
         const sseController = new AbortController();
@@ -396,31 +455,54 @@ export class OpenCodeServerRunner implements AgentRunner {
                 return null;
             };
 
+            let pendingCr = false;
+            const drainFrames = async (): Promise<RunnerExecutionResult | null> => {
+                let sepIdx = buffer.indexOf('\n\n');
+                while (sepIdx >= 0) {
+                    const frame = buffer.slice(0, sepIdx);
+                    buffer = buffer.slice(sepIdx + 2);
+                    const dataLines: string[] = [];
+                    for (const line of frame.split('\n')) {
+                        if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+                    }
+                    if (dataLines.length > 0) {
+                        const terminal = await processEventPayload(dataLines.join('\n'));
+                        if (terminal) {
+                            sseController.abort();
+                            return terminal;
+                        }
+                    }
+                    sepIdx = buffer.indexOf('\n\n');
+                }
+                return null;
+            };
             try {
                 while (true) {
                     const { done, value } = await reader.read();
-                    if (done) break;
-                    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+                    if (done) {
+                        if (pendingCr) {
+                            buffer += '\n';
+                            pendingCr = false;
+                        }
+                        const tailTerminal = await drainFrames();
+                        if (tailTerminal) return tailTerminal;
+                        break;
+                    }
+                    let chunk = decoder.decode(value, { stream: true });
+                    if (pendingCr) {
+                        chunk = `\r${chunk}`;
+                        pendingCr = false;
+                    }
+                    if (chunk.endsWith('\r')) {
+                        pendingCr = true;
+                        chunk = chunk.slice(0, -1);
+                    }
+                    buffer += chunk.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
                     if (buffer.length > MAX_SSE_BUFFER_CHARS) {
                         buffer = buffer.slice(-MAX_SSE_BUFFER_CHARS);
                     }
-                    let sepIdx = buffer.indexOf('\n\n');
-                    while (sepIdx >= 0) {
-                        const frame = buffer.slice(0, sepIdx);
-                        buffer = buffer.slice(sepIdx + 2);
-                        const dataLines: string[] = [];
-                        for (const line of frame.split('\n')) {
-                            if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
-                        }
-                        if (dataLines.length > 0) {
-                            const terminal = await processEventPayload(dataLines.join('\n'));
-                            if (terminal) {
-                                sseController.abort();
-                                return terminal;
-                            }
-                        }
-                        sepIdx = buffer.indexOf('\n\n');
-                    }
+                    const terminal = await drainFrames();
+                    if (terminal) return terminal;
                 }
             } finally {
                 reader.releaseLock();
@@ -428,20 +510,40 @@ export class OpenCodeServerRunner implements AgentRunner {
 
             flushText();
             if (ctx.signal.aborted) {
-                await ensureInterrupt(trackedSessionIds);
-                return { ok: false, sessionId, errorMessage: '任务已取消' };
+                const confirmed = await ensureInterrupt(trackedSessionIds);
+                return {
+                    ok: false,
+                    sessionId,
+                    errorMessage: '任务已取消',
+                    ...(!confirmed ? { remoteInterruptFailed: true } : {}),
+                };
             }
             // 流提前断开且未收到终态：主动中止远端会话，避免后续重试产生双写副作用
-            await ensureInterrupt(trackedSessionIds);
-            return { ok: false, sessionId, errorMessage: 'OpenCode 事件流提前断开，已中止远端会话' };
+            const confirmed = await ensureInterrupt(trackedSessionIds);
+            return {
+                ok: false,
+                sessionId,
+                errorMessage: 'OpenCode 事件流提前断开，已中止远端会话',
+                ...(!confirmed ? { remoteInterruptFailed: true } : {}),
+            };
         } catch (error) {
             if (ctx.signal.aborted) {
-                await ensureInterrupt();
-                return { ok: false, sessionId, errorMessage: '任务已取消' };
+                const confirmed = await ensureInterrupt();
+                return {
+                    ok: false,
+                    sessionId,
+                    errorMessage: '任务已取消',
+                    ...(!confirmed ? { remoteInterruptFailed: true } : {}),
+                };
             }
-            if (sessionId) await ensureInterrupt();
+            const confirmed = sessionId ? await ensureInterrupt() : true;
             const msg = sanitizeErrorDetail(error instanceof Error ? error.message : String(error), 300) || 'Runner 执行异常';
-            return { ok: false, sessionId, errorMessage: msg };
+            return {
+                ok: false,
+                sessionId,
+                errorMessage: msg,
+                ...(!confirmed ? { remoteInterruptFailed: true } : {}),
+            };
         } finally {
             sseController.abort();
             ctx.signal.removeEventListener('abort', onOuterAbort);
