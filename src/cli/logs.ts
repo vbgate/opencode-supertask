@@ -1,4 +1,4 @@
-import { DB_FILE_PATH } from '@core/db';
+import { DB_FILE_PATH, getSqlite } from '@core/db';
 import { TaskService } from '@core/services/task.service';
 import { TaskRunService } from '@core/services/task-run.service';
 import { resolveDashboardBaseUrl } from './gateway-wake';
@@ -18,6 +18,60 @@ export interface CliLogsOptions {
 
 const TERMINAL_TASK_STATUSES = new Set(['done', 'dead_letter', 'cancelled']);
 const TERMINAL_RUN_STATUSES = new Set(['done', 'failed']);
+const GATEWAY_LOCK_STALE_MS = 30_000;
+const GATEWAY_VERIFY_TIMEOUT_MS = 1_000;
+
+interface LocalGatewayLock {
+    pid: number;
+    readyAt: number;
+}
+
+function readFreshReadyGatewayLock(): LocalGatewayLock | null {
+    try {
+        const row = getSqlite().query(
+            'SELECT pid, heartbeat_at, ready_at FROM gateway_lock WHERE id = 1',
+        ).get() as { pid: number; heartbeat_at: number; ready_at: number | null } | null;
+        if (!row || row.ready_at == null) return null;
+        if (Date.now() - row.heartbeat_at >= GATEWAY_LOCK_STALE_MS) return null;
+        return { pid: row.pid, readyAt: row.ready_at };
+    } catch {
+        return null;
+    }
+}
+
+export async function verifyGatewayMatchesLocalDb(
+    baseUrl: string,
+    signal: AbortSignal,
+    fetchImpl: (input: string | URL, init?: RequestInit) => Promise<Response> = fetch,
+): Promise<boolean> {
+    const localLock = readFreshReadyGatewayLock();
+    if (!localLock || signal.aborted) return false;
+
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    signal.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(() => controller.abort(), GATEWAY_VERIFY_TIMEOUT_MS);
+
+    try {
+        const response = await fetchImpl(`${baseUrl}/health`, {
+            headers: { accept: 'application/json' },
+            signal: controller.signal,
+        });
+        if (response.status !== 200 && response.status !== 503) return false;
+        const data = await response.json() as {
+            pid?: unknown;
+            lock?: { pid?: unknown; readyAt?: unknown } | null;
+        };
+        if (typeof data.pid !== 'number' || data.pid !== localLock.pid) return false;
+        if (!data.lock || typeof data.lock !== 'object') return false;
+        return data.lock.pid === localLock.pid && data.lock.readyAt === localLock.readyAt;
+    } catch {
+        return false;
+    } finally {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+    }
+}
 
 function sliceTailLines(
     content: string,
@@ -91,16 +145,26 @@ export async function resolveTaskLogs(options: {
     };
 }
 
-async function tryFollowViaSse(
+export async function tryFollowViaSse(
     runId: number,
     onChunk: (line: string) => void,
     signal: AbortSignal,
+    options: {
+        baseUrl?: string | null;
+        fetchImpl?: (input: string | URL, init?: RequestInit) => Promise<Response>;
+    } = {},
 ): Promise<boolean> {
-    const baseUrl = resolveDashboardBaseUrl(process.env, DB_FILE_PATH);
+    const baseUrl = options.baseUrl === undefined
+        ? resolveDashboardBaseUrl(process.env, DB_FILE_PATH)
+        : options.baseUrl;
     if (!baseUrl) return false;
 
+    const fetchImpl = options.fetchImpl ?? fetch;
+    const matched = await verifyGatewayMatchesLocalDb(baseUrl, signal, fetchImpl);
+    if (!matched) return false;
+
     try {
-        const response = await fetch(`${baseUrl}/api/runs/${runId}/stream`, {
+        const response = await fetchImpl(`${baseUrl}/api/runs/${runId}/stream`, {
             headers: { accept: 'text/event-stream' },
             signal,
         });
@@ -111,19 +175,39 @@ async function tryFollowViaSse(
         let buffer = '';
         let currentEvent = 'message';
         let dataLines: string[] = [];
+        let emittedAny = false;
+        let sawDone = false;
+
+        const emit = (chunk: string) => {
+            emittedAny = true;
+            onChunk(chunk);
+        };
 
         const flushEvent = () => {
             if (dataLines.length === 0) return;
             const raw = dataLines.join('\n');
             dataLines = [];
-            if (currentEvent === 'log' || currentEvent === 'line' || currentEvent === 'message') {
+            if (currentEvent === 'done') {
+                sawDone = true;
+            } else if (currentEvent === 'snapshot') {
+                try {
+                    const parsed = JSON.parse(raw) as { raw?: unknown; log?: unknown };
+                    const content = typeof parsed.raw === 'string'
+                        ? parsed.raw
+                        : typeof parsed.log === 'string'
+                            ? parsed.log
+                            : '';
+                    if (content) emit(content.endsWith('\n') ? content : `${content}\n`);
+                } catch {
+                }
+            } else if (currentEvent === 'log' || currentEvent === 'line' || currentEvent === 'message') {
                 try {
                     const parsed = JSON.parse(raw) as { line?: unknown; text?: unknown; log?: unknown };
-                    if (typeof parsed.line === 'string') onChunk(`${parsed.line}\n`);
-                    else if (typeof parsed.text === 'string') onChunk(`${parsed.text}\n`);
-                    else if (typeof parsed.log === 'string' && parsed.log) onChunk(parsed.log.endsWith('\n') ? parsed.log : `${parsed.log}\n`);
+                    if (typeof parsed.line === 'string') emit(`${parsed.line}\n`);
+                    else if (typeof parsed.text === 'string') emit(`${parsed.text}\n`);
+                    else if (typeof parsed.log === 'string' && parsed.log) emit(parsed.log.endsWith('\n') ? parsed.log : `${parsed.log}\n`);
                 } catch {
-                    onChunk(`${raw}\n`);
+                    emit(`${raw}\n`);
                 }
             }
             currentEvent = 'message';
@@ -146,7 +230,7 @@ async function tryFollowViaSse(
             }
         }
         flushEvent();
-        return true;
+        return sawDone || emittedAny;
     } catch {
         return false;
     }

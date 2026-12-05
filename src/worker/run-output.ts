@@ -75,6 +75,7 @@ export class RunOutput {
             const first = this.lines[this.head];
             if (this.totalChars - first.length >= this.maxChars) {
                 this.totalChars -= first.length;
+                this.lines[this.head] = '';
                 this.head += 1;
             } else {
                 const overflow = this.totalChars - this.maxChars;

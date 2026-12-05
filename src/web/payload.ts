@@ -120,7 +120,9 @@ export function parseCloneOverrides(value: unknown): TaskCloneOverrides {
         overrides.variant = optionalString('variant');
     }
     if (Object.hasOwn(input, 'cwd')) {
-        overrides.cwd = optionalString('cwd');
+        const cwd = optionalString('cwd');
+        if (!cwd) throw new Error('cwd 不能为空');
+        overrides.cwd = cwd;
     }
     if (Object.hasOwn(input, 'category')) {
         overrides.category = optionalString('category', 'general') ?? 'general';

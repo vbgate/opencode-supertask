@@ -40,14 +40,18 @@ function waitForRelease(): Promise<boolean> {
 function hasOtherProcessGroupMembersLinuxProc(): boolean | null {
     try {
         const entries = readdirSync('/proc');
+        let sawSelf = false;
         for (const entry of entries) {
             if (!/^\d+$/.test(entry)) continue;
             const pid = Number(entry);
-            if (pid === process.pid) continue;
             let stat: string;
             try {
                 stat = readFileSync(`/proc/${entry}/stat`, 'utf8');
             } catch {
+                continue;
+            }
+            if (pid === process.pid) {
+                sawSelf = true;
                 continue;
             }
             const closeParen = stat.lastIndexOf(')');
@@ -56,7 +60,7 @@ function hasOtherProcessGroupMembersLinuxProc(): boolean | null {
             const processGroupId = Number(fields[2]);
             if (processGroupId === process.pid) return true;
         }
-        return false;
+        return sawSelf ? false : null;
     } catch {
         return null;
     }

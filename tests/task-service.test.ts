@@ -1640,6 +1640,48 @@ describe('TaskService', () => {
             expect(deleteRes.conflicts[0].id).toBe(running.id);
         });
 
+        test('cancelBatch() 同批包含父子依赖链时全部取消而非受顺序影响误报跳过，未选中下游仍级联 dead_letter', async () => {
+            const parent = await TaskService.add({ name: '父任务', agent: 'build', prompt: 'p', cwd: process.cwd() });
+            const child = await TaskService.add({
+                name: '子任务', agent: 'build', prompt: 'p', cwd: process.cwd(), dependsOn: parent.id,
+            });
+            const grandchild = await TaskService.add({
+                name: '孙任务', agent: 'build', prompt: 'p', cwd: process.cwd(), dependsOn: child.id,
+            });
+
+            const res = await TaskService.cancelBatch([parent.id, child.id]);
+            expect(res.cancelledIds.sort((a, b) => a - b)).toEqual([parent.id, child.id].sort((a, b) => a - b));
+            expect(res.skippedIds).toEqual([]);
+            expect((await TaskService.getById(parent.id))?.status).toBe('cancelled');
+            expect((await TaskService.getById(child.id))?.status).toBe('cancelled');
+            expect((await TaskService.getById(grandchild.id))?.status).toBe('dead_letter');
+        });
+
+        test('retryIds() 按根到叶收敛，不受子先父后勾选顺序影响', async () => {
+            const parent = await TaskService.add({ name: '根任务', agent: 'build', prompt: 'p', cwd: process.cwd(), maxRetries: 0 });
+            const child = await TaskService.add({
+                name: '下游任务', agent: 'build', prompt: 'p', cwd: process.cwd(), dependsOn: parent.id, maxRetries: 0,
+            });
+            const orphanDep = await TaskService.add({ name: '已取消前置', agent: 'build', prompt: 'p', cwd: process.cwd() });
+            const blocked = await TaskService.add({
+                name: '依赖已取消', agent: 'build', prompt: 'p', cwd: process.cwd(), dependsOn: orphanDep.id,
+            });
+            await TaskService.start(parent.id);
+            await TaskService.fail(parent.id, 'boom');
+            await TaskService.cancel(orphanDep.id);
+
+            expect((await TaskService.getById(parent.id))?.status).toBe('dead_letter');
+            expect((await TaskService.getById(child.id))?.status).toBe('dead_letter');
+            expect((await TaskService.getById(blocked.id))?.status).toBe('dead_letter');
+
+            const res = await TaskService.retryIds([child.id, parent.id, blocked.id]);
+            expect(res.retriedIds.sort((a, b) => a - b)).toEqual([parent.id, child.id].sort((a, b) => a - b));
+            expect(res.skippedIds).toEqual([blocked.id]);
+            expect((await TaskService.getById(parent.id))?.status).toBe('pending');
+            expect((await TaskService.getById(child.id))?.status).toBe('pending');
+            expect((await TaskService.getById(blocked.id))?.status).toBe('dead_letter');
+        });
+
         test('同一连接连续调用 deleteOlderThan() 不会因临时表缓存语句触发 SQLITE_LOCKED', async () => {
             const t1 = await TaskService.add({ name: '旧1', agent: 'build', prompt: 'p', cwd: process.cwd() });
             await TaskService.start(t1.id);

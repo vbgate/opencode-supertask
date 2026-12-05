@@ -165,7 +165,13 @@ export class WorkerEngine {
 
         if (gracePeriodMs > 0 && this.runningTasks.size > 0) {
             const deadline = Date.now() + gracePeriodMs;
-            while (this.runningTasks.size > 0 && Date.now() < deadline) {
+            while (
+                [...this.runningTasks.values()].some((entry) => !(
+                    entry.termination?.kind === 'shutdown'
+                    && (entry.child.exitCode !== null || entry.child.signalCode !== null)
+                ))
+                && Date.now() < deadline
+            ) {
                 await Bun.sleep(Math.min(50, deadline - Date.now()));
             }
         }
@@ -212,9 +218,9 @@ export class WorkerEngine {
         if (base < 500 || this.consecutiveIdlePolls <= 1 || this.runningTasks.size > 0) {
             return base;
         }
-        const maxIdleMs = Math.min(base * 2, 2_500);
+        const maxIdleMs = Math.max(base, Math.min(base * 2, 2_500));
         const step = Math.min(this.consecutiveIdlePolls - 1, 3);
-        return Math.min(maxIdleMs, Math.round(base * (1 + step * 0.5)));
+        return Math.max(base, Math.min(maxIdleMs, Math.round(base * (1 + step * 0.5))));
     }
 
     private poll() {
@@ -590,6 +596,22 @@ export class WorkerEngine {
             return;
         }
 
+        const pid = entry.child.pid;
+        if (pid != null && inspectSpawnedProcessTreePresence(pid) !== 'not-running') {
+            if (entry.timeoutTimer) {
+                clearTimeout(entry.timeoutTimer);
+                entry.timeoutTimer = null;
+            }
+            const message = 'guardian 退出后受管进程组仍存活或状态不明';
+            entry.termination = { kind: 'failure', message };
+            entry.quarantined = true;
+            markGatewayFailure(
+                'worker',
+                new Error(`${message}；任务 #${entry.task.id} 保持隔离`),
+            );
+            return;
+        }
+
         const failure = code === 0
             ? undefined
             : `${spawnError ? '无法启动 opencode' : 'opencode 退出码'} ${spawnError?.message ?? code ?? 'null'}${signal ? `，信号 ${signal}` : ''}`
@@ -749,18 +771,25 @@ export class WorkerEngine {
                 `${log}${log ? '\n' : ''}任务状态已被其他操作改变`,
             );
             this.logError('task failure state transition rejected', failure ?? 'unknown failure', entry.task.id);
+            gatewayEvents.emitRunFinished({
+                runId: entry.runId,
+                taskId: entry.task.id,
+                status: 'failed',
+                cwd: entry.task.cwd,
+            });
+            return;
         }
         gatewayEvents.emitRunFinished({
             runId: entry.runId,
             taskId: entry.task.id,
             status: 'failed',
-            taskStatus: failed?.status ?? 'failed',
+            taskStatus: failed.status,
             cwd: entry.task.cwd,
         });
         gatewayEvents.emitTaskChanged({
             taskId: entry.task.id,
             cwd: entry.task.cwd,
-            status: failed?.status ?? 'failed',
+            status: failed.status,
             reason: 'run-failed',
         });
         console.error(JSON.stringify({

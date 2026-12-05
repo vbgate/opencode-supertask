@@ -1268,12 +1268,7 @@ program
                 process.exit(1);
                 break;
             case 'failed': {
-                let detail = result.error;
-                if (result.pluginRollbackError) {
-                    detail += result.phase === 'gateway-restart'
-                        ? `; Gateway 已回滚，但 OpenCode 插件回滚失败: ${result.pluginRollbackError}`
-                        : `; OpenCode 插件回滚失败: ${result.pluginRollbackError}`;
-                }
+                const detail = result.error;
                 if (result.phase === 'preflight') {
                     console.error(t('无法检查当前版本，已取消升级：', 'Could not check the current version; upgrade cancelled: ') + detail);
                 } else if (result.phase === 'plugin-install') {

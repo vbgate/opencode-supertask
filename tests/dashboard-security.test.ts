@@ -1259,4 +1259,157 @@ describe('Dashboard 安全边界', () => {
         const overviewBody = await overviewRes.json() as { overview: { global: { total: number } } };
         expect(overviewBody.overview.global.total).toBe(2);
     });
+
+    test('GET /api/runs/:id/stream 在读库与订阅之间结束时仍下发 snapshot/done 并关闭流', async () => {
+        const task = await TaskService.add({ name: 'SSE 竞态任务', agent: 'build', prompt: 'p', cwd: process.cwd() });
+        await TaskService.start(task.id);
+        const run = await TaskRunService.create({ taskId: task.id, status: 'running' });
+
+        // 模拟：route 读取到 running 后，在 subscribeRunLog 之前 Worker 已完成并触发 emitRunFinished
+        const originalGetLogById = TaskRunService.getLogById.bind(TaskRunService);
+        let calls = 0;
+        TaskRunService.getLogById = async (id, options) => {
+            calls += 1;
+            const slice = await originalGetLogById(id, options);
+            if (calls === 1 && id === run.id) {
+                await TaskRunService.done(run.id, 'final-race-output');
+                gatewayEvents.emitRunFinished({
+                    runId: run.id,
+                    taskId: task.id,
+                    status: 'done',
+                    taskStatus: 'done',
+                    cwd: task.cwd,
+                });
+            }
+            return slice;
+        };
+
+        try {
+            const response = await dashboardApp.request(`http://localhost/api/runs/${run.id}/stream`);
+            expect(response.status).toBe(200);
+            const bodyText = await Promise.race([
+                response.text(),
+                Bun.sleep(2_000).then(() => '__TIMEOUT__'),
+            ]);
+            expect(bodyText).not.toBe('__TIMEOUT__');
+            expect(bodyText).toContain('event: snapshot');
+            expect(bodyText).toContain('event: done');
+            expect(bodyText).toContain('final-race-output');
+
+            // 第二种竞态：存在活跃内存缓冲且 emitRunFinished 已触发（sub.finished === true）
+            const task2 = await TaskService.add({ name: 'SSE 内存结束竞态', agent: 'build', prompt: 'p', cwd: process.cwd() });
+            await TaskService.start(task2.id);
+            const run2 = await TaskRunService.create({ taskId: task2.id, status: 'running' });
+            gatewayEvents.emitRunStarted({ runId: run2.id, taskId: task2.id, cwd: task2.cwd });
+            gatewayEvents.emitRunLog(run2.id, task2.id, 'stdout', 'buffered-line');
+            calls = 0;
+            TaskRunService.getLogById = async (id, options) => {
+                calls += 1;
+                const slice = await originalGetLogById(id, options);
+                if (calls === 1 && id === run2.id) {
+                    await TaskRunService.done(run2.id, 'buffered-line\nfinal-mem-output');
+                    gatewayEvents.emitRunFinished({
+                        runId: run2.id,
+                        taskId: task2.id,
+                        status: 'done',
+                        taskStatus: 'done',
+                        cwd: task2.cwd,
+                    });
+                }
+                return slice;
+            };
+            const response2 = await dashboardApp.request(`http://localhost/api/runs/${run2.id}/stream`);
+            expect(response2.status).toBe(200);
+            const bodyText2 = await Promise.race([
+                response2.text(),
+                Bun.sleep(2_000).then(() => '__TIMEOUT__'),
+            ]);
+            expect(bodyText2).not.toBe('__TIMEOUT__');
+            expect(bodyText2).toContain('event: done');
+            expect(bodyText2).toContain('final-mem-output');
+        } finally {
+            TaskRunService.getLogById = originalGetLogById;
+        }
+    });
+
+    test('POST /api/tasks/:id/clone 拒绝空 cwd，且 /api/tasks/batch/retry 不受父子 ID 顺序影响', async () => {
+        const parent = await TaskService.add({
+            name: '批重试父任务',
+            agent: 'build',
+            prompt: 'p',
+            cwd: process.cwd(),
+            maxRetries: 0,
+        });
+        const child = await TaskService.add({
+            name: '批重试子任务',
+            agent: 'build',
+            prompt: 'p',
+            cwd: process.cwd(),
+            dependsOn: parent.id,
+            maxRetries: 0,
+        });
+
+        const blankCwdClone = await dashboardApp.request(`http://localhost/api/tasks/${parent.id}/clone`, {
+            method: 'POST',
+            headers: { Origin: 'http://localhost', 'Content-Type': 'application/json' },
+            body: JSON.stringify({ cwd: '   ' }),
+        });
+        expect(blankCwdClone.status).toBe(400);
+
+        await TaskService.start(parent.id);
+        await TaskService.fail(parent.id, 'failed');
+        expect((await TaskService.getById(parent.id))?.status).toBe('dead_letter');
+        expect((await TaskService.getById(child.id))?.status).toBe('dead_letter');
+
+        const retryRes = await dashboardApp.request('http://localhost/api/tasks/batch/retry', {
+            method: 'POST',
+            headers: { Origin: 'http://localhost', 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ids: [child.id, parent.id] }),
+        });
+        expect(retryRes.status).toBe(200);
+        const retryBody = await retryRes.json() as { retriedCount: number; retriedIds: number[] };
+        expect(retryBody.retriedCount).toBe(2);
+        expect(retryBody.retriedIds.sort((a, b) => a - b)).toEqual([parent.id, child.id].sort((a, b) => a - b));
+    });
+
+    test('PUT /api/config 并发修改不同配置段不会互相覆写丢更新', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'supertask-config-race-'));
+        const configPath = join(dir, 'supertask.json');
+        const prevConfigPath = process.env.SUPERTASK_CONFIG_PATH;
+        process.env.SUPERTASK_CONFIG_PATH = configPath;
+
+        try {
+            writeFileSync(configPath, JSON.stringify({
+                configVersion: 2,
+                worker: { maxConcurrency: 2, pollIntervalMs: 1000 },
+                scheduler: { enabled: true, checkIntervalMs: 1000 },
+            }));
+
+            const [r1, r2] = await Promise.all([
+                dashboardApp.request('http://localhost/api/config', {
+                    method: 'PUT',
+                    headers: { Origin: 'http://localhost', 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ worker: { maxConcurrency: 5 } }),
+                }),
+                dashboardApp.request('http://localhost/api/config', {
+                    method: 'PUT',
+                    headers: { Origin: 'http://localhost', 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ scheduler: { checkIntervalMs: 3000 } }),
+                }),
+            ]);
+            expect(r1.status).toBe(200);
+            expect(r2.status).toBe(200);
+
+            const saved = JSON.parse(readFileSync(configPath, 'utf8')) as {
+                worker: { maxConcurrency: number };
+                scheduler: { checkIntervalMs: number };
+            };
+            expect(saved.worker.maxConcurrency).toBe(5);
+            expect(saved.scheduler.checkIntervalMs).toBe(3000);
+        } finally {
+            if (prevConfigPath === undefined) delete process.env.SUPERTASK_CONFIG_PATH;
+            else process.env.SUPERTASK_CONFIG_PATH = prevConfigPath;
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
 });

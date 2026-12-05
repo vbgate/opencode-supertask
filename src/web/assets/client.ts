@@ -318,6 +318,7 @@ export const APP_JS = `
         const nextNode = doc.getElementById(id);
         const curNode = document.getElementById(id);
         if (nextNode && curNode) {
+          if (id === 'page-content') closeAllInlineRunStreams();
           curNode.innerHTML = nextNode.innerHTML;
         }
       }
@@ -717,6 +718,12 @@ export const APP_JS = `
 
   // Inline /runs log expand (on-demand + SSE if running)
   const inlineRunStreams = {};
+  function closeAllInlineRunStreams() {
+    for (const key of Object.keys(inlineRunStreams)) {
+      try { inlineRunStreams[key].close(); } catch (_) {}
+      delete inlineRunStreams[key];
+    }
+  }
   async function toggleRunLog(runId, button) {
     const row = document.getElementById('log-' + runId);
     if (!row) return;
@@ -738,6 +745,7 @@ export const APP_JS = `
     container.textContent = text('logs.loading');
     try {
       const logData = await readJson(await fetch('/api/runs/' + runId + '/log'));
+      if (!row.isConnected || row.hidden || !container.isConnected) return;
       if (logData.status === 'running' && window.EventSource) {
         attachLiveStreamToContainer(runId, container, inlineRunStreams);
       } else {
@@ -745,7 +753,7 @@ export const APP_JS = `
       }
       requestAnimationFrame(function () { row.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); });
     } catch (error) {
-      container.textContent = error.message;
+      if (container.isConnected) container.textContent = error.message;
     }
   }
 

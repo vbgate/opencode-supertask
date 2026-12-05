@@ -781,6 +781,29 @@ describe('统一升级编排 executeUpgrade', () => {
             pluginRolledBack: false,
             pluginRollbackError: null,
         });
+
+        const dualRollbackFailed = executeUpgrade({
+            deps: createDeps({
+                installPluginVersion: (version) => {
+                    if (version === '0.1.40') throw new Error('plugin rollback denied');
+                    return { gatewayEntry: `/cache/${version}/dist/gateway/index.js`, version };
+                },
+                upgradeGateway: () => {
+                    throw new Error('新 Gateway 未就绪；旧 Gateway 回滚也失败: pm2 crashed');
+                },
+            }),
+        });
+        expect(dualRollbackFailed).toMatchObject({
+            status: 'failed',
+            phase: 'gateway-restart',
+            pluginRolledBack: false,
+            pluginRollbackError: 'plugin rollback denied',
+        });
+        if (dualRollbackFailed.status === 'failed') {
+            expect(dualRollbackFailed.error).toContain('旧 Gateway 回滚也失败: pm2 crashed');
+            expect(dualRollbackFailed.error).toContain('OpenCode 插件回滚失败: plugin rollback denied');
+            expect(dualRollbackFailed.error).not.toContain('Gateway 已回滚，但 OpenCode 插件回滚失败');
+        }
     });
 
     test('全局 CLI 同步失败时返回 partial 且不回滚插件和 Gateway', () => {

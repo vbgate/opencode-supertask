@@ -11,6 +11,16 @@ import { identifyGatewayProcess, isProcessAlive } from '@core/process-control';
 import { getPackageVersion } from '@core/package-version';
 
 const STALE_THRESHOLD_MS = 30_000;
+export const GATEWAY_DASHBOARD_IDLE_TIMEOUT_SECONDS = 60;
+
+export function assertNoOrphanRunningTaskRuns(): void {
+    const orphanRunningRun = sqlite.query(
+        "SELECT 1 AS found FROM task_runs AS r LEFT JOIN tasks AS t ON t.id = r.task_id WHERE r.status = 'running' AND t.id IS NULL LIMIT 1",
+    ).get() as { found: number } | null;
+    if (orphanRunningRun) {
+        throw new Error('检测到失去父任务的孤立 running 执行记录，请先修复数据库再启动 Gateway');
+    }
+}
 
 export interface GatewayShutdownFailure {
     step: string;
@@ -244,6 +254,7 @@ async function main() {
     heartbeatTimer.unref();
 
     try {
+        assertNoOrphanRunningTaskRuns();
         const recoveredOrphans = await TaskService.resetOrphanRunningToPending();
         if (recoveredOrphans > 0) {
             console.log(JSON.stringify({
@@ -274,6 +285,7 @@ async function main() {
                 hostname: '127.0.0.1',
                 port: cfg.dashboard.port,
                 fetch: dashboardApp.fetch,
+                idleTimeout: GATEWAY_DASHBOARD_IDLE_TIMEOUT_SECONDS,
             });
             console.log(JSON.stringify({
                 ts: new Date().toISOString(),

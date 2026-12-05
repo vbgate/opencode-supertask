@@ -799,7 +799,7 @@ export function executeUpgrade(options: ExecuteUpgradeOptions = {}): UpgradeExec
                 pluginRolledBack = true;
             } catch (rollbackError) {
                 pluginRollbackError = errorMessage(rollbackError);
-                detail += `; Gateway 已回滚，但 OpenCode 插件回滚失败: ${pluginRollbackError}`;
+                detail += `; OpenCode 插件回滚失败: ${pluginRollbackError}`;
             }
         }
         return {

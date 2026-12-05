@@ -373,6 +373,7 @@ export class GatewayEventBus {
             && buffer.head < buffer.entries.length - 1
         ) {
             buffer.totalBytes -= buffer.entries[buffer.head].bytes;
+            buffer.entries[buffer.head] = undefined as unknown as BufferedLogEntry;
             buffer.head += 1;
         }
 

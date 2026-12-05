@@ -1132,4 +1132,60 @@ process.kill(process.pid, 'SIGTERM');
         expect((await TaskService.getById(t1.id))?.status).toBe('done');
         expect(Date.now() - startedAt).toBeLessThan(4_000);
     });
+
+    test('pollIntervalMs 大于 2500ms 时空闲退避绝不会反向缩短轮询间隔', () => {
+        const cfg = createConfig();
+        cfg.worker.pollIntervalMs = 30_000;
+        const worker = new WorkerEngine(cfg, { opencodeBin: '/usr/bin/true' });
+        const internals = worker as unknown as {
+            consecutiveIdlePolls: number;
+            nextPollDelayMs: () => number;
+        };
+        for (const idleCount of [0, 1, 2, 5, 20]) {
+            internals.consecutiveIdlePolls = idleCount;
+            expect(internals.nextPollDelayMs()).toBeGreaterThanOrEqual(30_000);
+        }
+    });
+
+    test('任务已取消后触发非零失败结算不会广播错误的 failed 任务状态事件', async () => {
+        const fake = createFakeOpencode({ exitCode: 1, delayMs: 250 });
+        const cfg = createConfig();
+        cfg.worker.pollIntervalMs = 30;
+        const worker = new WorkerEngine(cfg, { opencodeBin: fake.executable });
+        workers.push(worker);
+
+        const task = await TaskService.add({
+            name: '取消与失败竞态',
+            agent: 'test-agent',
+            prompt: '竞态验证',
+            maxRetries: 0,
+        });
+
+        const failedTaskEvents: Array<{ taskId?: number; status?: string | null; reason?: string }> = [];
+        const unsub = gatewayEvents.subscribe((event) => {
+            if (event.type === 'task:changed' && event.taskId === task.id && event.status === 'failed') {
+                failedTaskEvents.push(event);
+            }
+        });
+
+        try {
+            worker.start();
+            await waitForStatus(task.id, ['running'], 3_000);
+            await TaskService.cancel(task.id);
+            await Bun.sleep(450);
+            expect((await TaskService.getById(task.id))?.status).toBe('cancelled');
+            expect(failedTaskEvents).toEqual([]);
+        } finally {
+            unsub();
+        }
+    });
+
+    test('Linux /proc 扫描要求观测到自身 PID 且 handleChildClose 在退出后复核内核进程组', () => {
+        const launcherSrc = readFileSync(join(process.cwd(), 'src/worker/launcher.ts'), 'utf8');
+        expect(launcherSrc).toContain('let sawSelf = false');
+        expect(launcherSrc).toContain('return sawSelf ? false : null');
+
+        const workerSrc = readFileSync(join(process.cwd(), 'src/worker/index.ts'), 'utf8');
+        expect(workerSrc).toContain("inspectSpawnedProcessTreePresence(pid) !== 'not-running'");
+    });
 });

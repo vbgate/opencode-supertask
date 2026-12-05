@@ -243,7 +243,7 @@ function addLegacyManagementLock(
 }
 
 function collectLegacyLockFromProcess(paths: Set<string>, gateway: Pm2Process | undefined): void {
-    const cwd = gateway?.pm2_env?.pm_cwd;
+    const cwd = gateway?.pm2_env?.pm_cwd ?? gateway?.pm_cwd;
     if (typeof cwd === "string") {
         addLegacyManagementLock(paths, gateway?.pm2_env?.env ?? gateway?.env, cwd);
     }

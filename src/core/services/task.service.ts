@@ -643,9 +643,11 @@ export class TaskService {
     }
 
     static async next(scope: TaskQueueScope = {}): Promise<Task | null> {
-        const candidateId = this.findNextCandidateId(scope);
-        if (candidateId === null) return null;
-        return db.select().from(tasks).where(eq(tasks.id, candidateId)).get() ?? null;
+        return db.transaction((tx) => {
+            const candidateId = this.findNextCandidateId(scope);
+            if (candidateId === null) return null;
+            return tx.select().from(tasks).where(eq(tasks.id, candidateId)).get() ?? null;
+        }, { behavior: 'deferred' });
     }
 
     static async claimNext(scope: TaskQueueScope = {}): Promise<Task | null> {
@@ -1168,10 +1170,12 @@ export class TaskService {
                     .get();
                 if (task) {
                     cancelledIds.push(task.id);
-                    this.cascadeDeadLetterDependents(tx, task.id, finishedAt);
                 } else {
                     skippedIds.push(id);
                 }
+            }
+            for (const cancelledId of cancelledIds) {
+                this.cascadeDeadLetterDependents(tx, cancelledId, finishedAt);
             }
             return {
                 cancelledIds,
@@ -1199,6 +1203,57 @@ export class TaskService {
             .where(and(...conditions, hasViableDependency()))
             .returning()
             .get() ?? null, { behavior: 'immediate' });
+    }
+
+    static async retryIds(
+        ids: number[],
+        scope: { cwd?: string } = {},
+    ): Promise<{ retriedIds: number[]; skippedIds: number[]; retriedCount: number }> {
+        const uniqueIds = [...new Set(ids.filter((id) => Number.isInteger(id) && id > 0))];
+        if (uniqueIds.length === 0) {
+            return { retriedIds: [], skippedIds: [], retriedCount: 0 };
+        }
+        return db.transaction((tx) => {
+            const retriedIds: number[] = [];
+            let remaining = [...uniqueIds].sort((a, b) => a - b);
+            // 按根到叶收敛：批内包含父子依赖链时，先恢复前置任务再恢复下游任务，不受勾选顺序影响。
+            while (remaining.length > 0) {
+                let progressed = false;
+                const nextRemaining: number[] = [];
+                for (const id of remaining) {
+                    const retried = tx
+                        .update(tasks)
+                        .set({
+                            status: 'pending',
+                            startedAt: null,
+                            finishedAt: null,
+                            retryAfter: null,
+                            retryCount: 0,
+                        })
+                        .where(and(
+                            eq(tasks.id, id),
+                            or(eq(tasks.status, 'failed'), eq(tasks.status, 'dead_letter')),
+                            ...this.buildScopeWhere(scope),
+                            hasViableDependency(),
+                        ))
+                        .returning({ id: tasks.id })
+                        .get();
+                    if (retried) {
+                        retriedIds.push(retried.id);
+                        progressed = true;
+                    } else {
+                        nextRemaining.push(id);
+                    }
+                }
+                remaining = nextRemaining;
+                if (!progressed) break;
+            }
+            return {
+                retriedIds,
+                skippedIds: remaining,
+                retriedCount: retriedIds.length,
+            };
+        }, { behavior: 'immediate' });
     }
 
     static async retryBatch(batchId: string, scope: { cwd?: string } = {}): Promise<number> {

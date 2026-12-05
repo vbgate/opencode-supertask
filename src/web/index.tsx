@@ -476,6 +476,48 @@ app.get('/api/runs/:id/stream', async (c) => {
                 return;
             }
 
+            // Not active in memory (either finished in memory or transitioned in DB between read and subscribe)
+            if (!sub.active) {
+                keepalive = setInterval(() => {
+                    safeEnqueue(encoder.encode(': keepalive\n\n'));
+                }, SSE_KEEPALIVE_MS);
+                keepalive.unref?.();
+                void TaskRunService.getLogById(id).then((finalSlice) => {
+                    if (closed) return;
+                    const finalLog = finalSlice?.log ?? run.log;
+                    const finalStatus = finalSlice?.status ?? run.status;
+                    if (sub.finished || !finalSlice || finalStatus !== 'running') {
+                        safeEnqueue(formatSseFrame('snapshot', {
+                            runId: id,
+                            status: finalStatus,
+                            raw: finalLog,
+                        }));
+                        safeEnqueue(formatSseFrame('done', {
+                            runId: id,
+                            status: finalStatus,
+                            presentation: presentRunLog(finalLog, finalStatus !== 'done'),
+                            raw: finalLog,
+                        }));
+                        teardown();
+                        return;
+                    }
+                    if (finalLog) {
+                        safeEnqueue(formatSseFrame('snapshot', {
+                            runId: id,
+                            status: finalStatus,
+                            raw: finalLog,
+                        }));
+                    }
+                }).catch(() => {
+                    if (closed) return;
+                    if (sub.finished) {
+                        safeEnqueue(formatSseFrame('done', { runId: id, status: run.status }));
+                        teardown();
+                    }
+                });
+                return;
+            }
+
             // Replay buffered lines
             if (sub.snapshot.length > 0) {
                 for (const entry of sub.snapshot) {
@@ -714,22 +756,14 @@ app.post('/api/tasks/batch/retry', async (c) => {
             return c.json({ success: true, retriedCount });
         }
         const ids = parseIdArray(body.ids);
-        const retriedIds: number[] = [];
-        const skippedIds: number[] = [];
-        for (const id of ids) {
-            const retried = await TaskService.retry(id);
-            if (retried) retriedIds.push(id);
-            else skippedIds.push(id);
-        }
-        if (retriedIds.length > 0) {
-            gatewayEvents.emitTaskChanged({ taskIds: retriedIds, reason: 'batch_retried' });
+        const result = await TaskService.retryIds(ids);
+        if (result.retriedIds.length > 0) {
+            gatewayEvents.emitTaskChanged({ taskIds: result.retriedIds, reason: 'batch_retried' });
             gatewayEvents.requestWake('dashboard:task:batch_retry');
         }
         return c.json({
             success: true,
-            retriedIds,
-            skippedIds,
-            retriedCount: retriedIds.length,
+            ...result,
         });
     } catch (error) {
         return c.json({
@@ -1034,18 +1068,8 @@ app.post('/api/templates/:id/trigger', async (c) => {
     return c.json({ error: 'not found' }, 404);
 });
 
-// Fixed PUT /api/config: uses loadConfig() for v1->v2 migration & fail-closed on corrupt disk JSON
+// Fixed PUT /api/config: reads request body first, then synchronously loads/merges/validates/writes to prevent lost updates
 app.put('/api/config', async (c) => {
-    let current: GatewayConfig;
-    try {
-        current = loadConfig();
-    } catch (error) {
-        return c.json({
-            success: false,
-            error: error instanceof Error ? error.message : String(error),
-        }, 400);
-    }
-
     try {
         const rawBody: unknown = await c.req.json();
         if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
@@ -1065,6 +1089,7 @@ app.put('/api/config', async (c) => {
         const bodyWatchdog = section('watchdog');
         const bodyDashboard = section('dashboard');
 
+        const current = loadConfig();
         const merged = {
             configVersion: 2 as const,
             worker: { ...current.worker, ...bodyWorker },
