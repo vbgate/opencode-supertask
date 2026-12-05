@@ -371,12 +371,20 @@ async function main(): Promise<void> {
         if (receivedSignal) {
             result = { code: null, signal: receivedSignal };
         } else {
-            const child = spawn(executable, args, {
-                stdio: ['ignore', 'pipe', 'pipe'],
-            });
-            child.stdout?.pipe(process.stdout, { end: false });
-            child.stderr?.pipe(process.stderr, { end: false });
             result = await new Promise((resolve) => {
+                let child: ReturnType<typeof spawn>;
+                try {
+                    child = spawn(executable, args, {
+                        stdio: ['ignore', 'pipe', 'pipe'],
+                    });
+                } catch (error) {
+                    const message = error instanceof Error ? error.message : String(error);
+                    console.error(`supertask launcher: ${message}`);
+                    resolve({ code: 127, signal: null });
+                    return;
+                }
+                child.stdout?.pipe(process.stdout, { end: false });
+                child.stderr?.pipe(process.stderr, { end: false });
                 child.once('error', (error) => {
                     console.error(`supertask launcher: ${error.message}`);
                     resolve({ code: 127, signal: null });
