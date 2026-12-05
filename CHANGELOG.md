@@ -4,6 +4,34 @@ All notable user-facing changes are recorded here. This project follows semantic
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-05
+
+### Added
+
+- **Expand-Only Session Lookup Index (`drizzle/0011_mature_wild_child.sql`)**:
+  - Added non-unique index `task_runs_session_id_idx (session_id, id)` (`PRAGMA user_version = 12`, N-1 rollback compatible) so `GET /api/runs/by-session/:sessionId` avoids full table scans.
+- **Template Pagination & Scoped Session Lookup**:
+  - Added `offset` and `page` pagination parameters (with `total` and `totalPages`) to `GET /api/templates`.
+  - Added optional `?cwd=` workspace scoping to `GET /api/runs/by-session/:sessionId` and separated `runStatus` / `taskStatus` (inferring terminal state for legacy `status=NULL` rows with non-null `finished_at`) so failed historical runs are never masked as `done` by a later retry.
+
+### Fixed
+
+- **Security & Auth Surface Hardening**:
+  - Extended `SUPERTASK_API_TOKEN` Bearer authentication in `src/web/index.tsx` to protect SSR pages (`/`, `/templates`, `/runs`, `/system`) alongside `/api/*`, keeping `/health` and `/assets/*` public (returning `401` + `WWW-Authenticate: Bearer` when unauthenticated).
+  - Updated `supertask logs --follow` (`src/cli/logs.ts`) to forward `Authorization: Bearer` after verifying `/health` against the local fresh ready `gateway_lock`, and updated both `src/cli/logs.ts` and `src/cli/gateway-wake.ts` to enforce `redirect: 'error'` and mandatory canonical `dbPath` matching before sending Bearer tokens.
+  - Centralized child-process secret stripping in `src/core/env-sanitize.ts` (stripping `SUPERTASK_API_TOKEN`, `SUPERTASK_WEBHOOK_SECRET`, `SUPERTASK_WEBHOOK_URL`, `OPENCODE_PASSWORD`, and `OPENCODE_SERVER_PASSWORD`) across Worker spawns, OpenCode version probes (`src/core/opencode-cli.ts`), and catalog probes (`src/core/opencode-catalog.ts`).
+  - Updated `refreshGatewayExecutionEnvironment()` (`src/daemon/pm2-cli.ts`) so explicit `install`/`upgrade`/`upgrade --force` can update or clear platform env keys (`SUPERTASK_API_TOKEN`, `SUPERTASK_WEBHOOK_URL`, `SUPERTASK_WEBHOOK_SECRET`, `SUPERTASK_RUNNER`, `SUPERTASK_DEFAULT_MODEL`, `SUPERTASK_ALLOW_INSECURE_HTTP`) when passed in the shell while preserving saved values when omitted and keeping DB/config/PM2 scope pinned.
+- **SSE Cross-Project Isolation (`GET /api/events?cwd=`)**:
+  - Made `?cwd=` event filtering strictly fail-closed (delivering only matching `cwd`, `health:changed`, and explicit `broadcast: true` global resets like `database_cleared`).
+  - Emitted per-`cwd` scoped events for batch retry/cancel/delete (using `batchIdMatchCondition` for whitespace-normalized batch retries) and emitted separate old/new `cwd` template events when a template moves workspaces, ensuring no cross-project paths or task IDs ever leak across subscribers.
+- **Webhook Completeness, Safety & Graceful Drain**:
+  - Added `redirect: 'error'`, final 5xx/429 retry-exhaustion warning logs, OpenCode 2.4.3 `tool_use` error extraction (`part.state.error`), and `drainPendingWebhooks()` invoked during Gateway shutdown (`src/gateway/index.ts`).
+  - Wired webhook delivery for non-running task cancellations (`POST /api/tasks/:id/cancel`, `POST /api/tasks/batch/cancel`), atomic budget-exhaustion dead letters (`PUT /api/tasks/:id` via `TaskService.update` `onExhaustedDeadLetter`), Watchdog recoveries (using the committed task snapshot and covering stale runs of already-cancelled tasks), Worker `FORBIDDEN_AGENT` dead letters, and recursively cascaded downstream `dead_letter` dependents.
+- **Worker Pre-Check, HTTP Runner & Stats Accuracy**:
+  - Fixed Worker pre-check `failRun()` races (`FORBIDDEN_AGENT`, invalid `cwd`, `OpenCodeInvocationError`) to close the run row when concurrent cancellation wins (preventing orphaned `running` runs from wedging concurrency) and to suppress false `task.dead_letter` webhooks.
+  - Hardened `OpenCodeServerRunner` (`OPENCODE_SERVER_PASSWORD` fallback, chunk-boundary-safe LF/CRLF/CR SSE framing, remote interrupt confirmation) and Watchdog/Worker quarantine when remote `POST /api/session/:id/interrupt` returns a non-404 error.
+  - Fixed `GET /api/stats` (`NULL` + `pending` status accumulation, `finished_at >= started_at` average duration, full-history streaming `peakConcurrency` without 50K truncation or same-second serial inflation) and `GET /api/tasks` `displayStatus` for legacy `status=NULL` running tasks.
+
 ## [0.3.1] - 2026-12-05
 
 ### Added
@@ -243,5 +271,10 @@ This release contains the full 0.1.32 change set plus a deterministic database-r
 - Global same-`batchId` serialization across projects and Gateway restarts, while independent batches can execute concurrently.
 - Safe task deletion, dependency-aware retry, legacy quarantined-run recovery tooling, and stronger end-to-end diagnostics.
 
+[0.3.2]: https://github.com/vbgate/opencode-supertask/compare/v0.3.1...v0.3.2
+[0.3.1]: https://github.com/vbgate/opencode-supertask/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/vbgate/opencode-supertask/compare/v0.2.1...v0.3.0
+[0.2.1]: https://github.com/vbgate/opencode-supertask/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/vbgate/opencode-supertask/compare/v0.1.34...v0.2.0
 [0.1.34]: https://github.com/vbgate/opencode-supertask/compare/v0.1.33...v0.1.34
 [0.1.33]: https://github.com/vbgate/opencode-supertask/compare/v0.1.31...v0.1.33
