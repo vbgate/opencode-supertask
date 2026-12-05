@@ -2,7 +2,7 @@ import { createHash } from 'crypto';
 import type { Context } from 'hono';
 import { APP_CSS } from './assets/styles';
 import { APP_JS } from './assets/client';
-import { clientMessages, type Locale } from './i18n';
+import { clientMessages, SUPPORTED_LOCALES, type Locale } from './i18n';
 import { icon } from './icons';
 
 function hashContent(content: string): string {
@@ -44,10 +44,9 @@ function buildI18nBundle(locale: Locale): StaticBundle {
     };
 }
 
-const I18N_BUNDLES: Record<Locale, StaticBundle> = {
-    'zh-CN': buildI18nBundle('zh-CN'),
-    en: buildI18nBundle('en'),
-};
+const I18N_BUNDLES = Object.fromEntries(
+    SUPPORTED_LOCALES.map((locale) => [locale, buildI18nBundle(locale)]),
+) as Record<Locale, StaticBundle>;
 
 export const CSS_HASH = hashContent(APP_CSS);
 export const JS_HASH = hashContent(APP_JS);

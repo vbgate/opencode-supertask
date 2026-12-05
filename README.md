@@ -174,7 +174,7 @@ Interactive terminals render compact human-readable output, while non-TTY pipes 
 
 ## Dashboard
 
-The three-pane Control Plane Dashboard supports English and Chinese, light and dark themes, live SSE updates (`/api/events` & `/api/runs/:id/stream`), and four focused views:
+The three-pane Control Plane Dashboard supports Chinese (`zh-CN`), English (`en`), and Spanish (`es`) via a single-file locale registry (`src/web/locales/`), light and dark themes, live SSE updates (`/api/events` & `/api/runs/:id/stream`), and four focused views:
 
 | Page | Purpose |
 | --- | --- |

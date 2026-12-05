@@ -5,6 +5,8 @@ import { CSS_URL, i18nAssetUrl, JS_URL } from './assets';
 import {
     esc,
     formatInterval,
+    getLocaleDefinition,
+    LOCALE_REGISTRY,
     t,
     type ActiveTab,
     type Locale,
@@ -85,7 +87,7 @@ function renderSidebarProjects(locale: Locale, activeTab: ActiveTab, sidebar: Si
 export function renderLayout(options: LayoutOptions): string {
     const { locale, activeTab, topbar, body, sidebar } = options;
     const pageTitle = options.title || t(locale, PAGE_TITLE_KEYS[activeTab]);
-    const language = locale === 'en' ? 'en' : 'zh-CN';
+    const language = getLocaleDefinition(locale).htmlLang;
     const runningCount = sidebar.overview.global.activeExecution;
     const issueCount = sidebar.overview.global.failed + sidebar.overview.global.dead_letter;
     const healthOk = sidebar.health.status === 'ok';
@@ -150,10 +152,11 @@ export function renderLayout(options: LayoutOptions): string {
         + `<div class="pulse-row"><span class="pulse-status"><span class="pulse-dot${healthOk ? '' : ' degraded'}"></span>${t(locale, healthOk ? 'system.healthy' : 'system.degraded')}</span>`
         + `<span class="pulse-meta" title="${esc(t(locale, 'system.concurrency'))}">${runningCount} / ${sidebar.maxConcurrency}</span></div>`
         + `<div class="pulse-bar"><div class="pulse-bar-fill" style="width:${concurrencyPct}%"></div></div></a>`
-        + `<div class="sidebar-controls"><div class="lang-switch" role="group" aria-label="${t(locale, 'language.label')}">`
-        + `<button type="button" class="${locale === 'zh-CN' ? 'active' : ''}" onclick="setLocale('zh-CN')" aria-pressed="${locale === 'zh-CN'}">中</button>`
-        + `<button type="button" class="${locale === 'en' ? 'active' : ''}" onclick="setLocale('en')" aria-pressed="${locale === 'en'}">EN</button></div>`
-        + `<label class="theme-select-wrap" aria-label="${t(locale, 'theme.label')}">${icon('sun')}`
+        + `<div class="sidebar-controls"><label class="sidebar-select-wrap lang-select-wrap" aria-label="${t(locale, 'language.label')}">${icon('globe')}`
+        + `<select id="lang-select" onchange="setLocale(this.value)" title="${t(locale, 'language.label')}">`
+        + LOCALE_REGISTRY.map((entry) => `<option value="${esc(entry.code)}"${entry.code === locale ? ' selected' : ''}>${esc(entry.nativeLabel)}</option>`).join('')
+        + `</select></label>`
+        + `<label class="sidebar-select-wrap theme-select-wrap" aria-label="${t(locale, 'theme.label')}">${icon('sun')}`
         + `<select id="theme-select" onchange="setTheme(this.value)" title="${t(locale, 'theme.label')}">`
         + `<option value="system">${t(locale, 'theme.system')}</option>`
         + `<option value="light">${t(locale, 'theme.light')}</option>`

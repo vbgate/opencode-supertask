@@ -35,7 +35,7 @@ import { triggerTaskFromTemplate } from '@gateway/scheduler/job-templates';
 import type { GatewayDiagnostic } from '../daemon/pm2';
 import { serveAppCss, serveAppJs, serveI18nJs } from './assets';
 import { getDashboardGatewayDiagnostic } from './gateway-diagnostic';
-import { t, type Locale } from './i18n';
+import { negotiateLocale, parseLocale, SUPPORTED_LOCALES, t, type Locale } from './i18n';
 import { LEGACY_PROJECT_FILTER, renderLayout, type SidebarContext } from './layout';
 import {
     findRunCommandMetadata,
@@ -187,22 +187,21 @@ function parseRunStatus(value: string): TaskRunStatus | null {
 }
 
 function resolveLocale(c: Context): Locale {
-    const requested = c.req.query('lang');
-    if (requested === 'en' || requested === 'zh-CN') return requested;
+    const requested = parseLocale(c.req.query('lang'));
+    if (requested) return requested;
 
     const cookie = c.req.header('Cookie') ?? '';
     const match = /(?:^|;\s*)supertask_locale=([^;]+)/.exec(cookie);
     if (match) {
         try {
-            const saved = decodeURIComponent(match[1]);
-            if (saved === 'en' || saved === 'zh-CN') return saved;
+            const saved = parseLocale(decodeURIComponent(match[1]));
+            if (saved) return saved;
         } catch {
             // Ignore malformed client cookies.
         }
     }
 
-    const accepted = c.req.header('Accept-Language')?.toLowerCase() ?? '';
-    return accepted.startsWith('en') ? 'en' : 'zh-CN';
+    return negotiateLocale(c.req.header('Accept-Language'));
 }
 
 function listChildDirectories(path: string): Array<{ name: string; path: string; hidden: boolean }> {
@@ -368,8 +367,9 @@ app.use('/api/*', async (c, next) => {
 // Static assets with content-hash ETag & immutable Cache-Control
 app.get('/assets/app.css', (c) => serveAppCss(c));
 app.get('/assets/app.js', (c) => serveAppJs(c));
-app.get('/assets/i18n-zh-CN.js', (c) => serveI18nJs(c, 'zh-CN'));
-app.get('/assets/i18n-en.js', (c) => serveI18nJs(c, 'en'));
+for (const locale of SUPPORTED_LOCALES) {
+    app.get(`/assets/i18n-${locale}.js`, (c) => serveI18nJs(c, locale));
+}
 
 // Health endpoint
 app.get('/health', (c) => {

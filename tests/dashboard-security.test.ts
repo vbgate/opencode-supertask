@@ -1103,7 +1103,7 @@ describe('Dashboard 安全边界', () => {
         expect(jsRes.status).toBe(200);
         expect(jsRes.headers.get('Content-Type')).toContain('application/javascript');
 
-        for (const locale of ['zh-CN', 'en'] as const) {
+        for (const locale of ['zh-CN', 'en', 'es'] as const) {
             const i18nRes = await dashboardApp.request(`http://localhost/assets/i18n-${locale}.js`);
             expect(i18nRes.status).toBe(200);
             expect(i18nRes.headers.get('Content-Type')).toContain('application/javascript');
@@ -1124,6 +1124,25 @@ describe('Dashboard 安全边界', () => {
             });
             expect(i18n304.status).toBe(304);
         }
+
+        const esByQuery = await dashboardApp.request('http://localhost/?lang=es');
+        expect(esByQuery.status).toBe(200);
+        const esHtml = await esByQuery.text();
+        expect(esHtml).toContain('<html lang="es">');
+        expect(esHtml).toContain('Cola de tareas');
+        expect(esHtml).toContain('/assets/i18n-es.js?v=');
+
+        const esByAccept = await dashboardApp.request('http://localhost/', {
+            headers: { 'Accept-Language': 'es-MX,es;q=0.9,en;q=0.8' },
+        });
+        expect(esByAccept.status).toBe(200);
+        expect(await esByAccept.text()).toContain('<html lang="es">');
+
+        const esByCookie = await dashboardApp.request('http://localhost/', {
+            headers: { Cookie: 'supertask_locale=es' },
+        });
+        expect(esByCookie.status).toBe(200);
+        expect(await esByCookie.text()).toContain('<html lang="es">');
     });
 
     test('POST /api/internal/wake 支持无 Origin 本机唤醒并拒绝跨站请求', async () => {

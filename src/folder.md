@@ -42,6 +42,7 @@
 | `web/log-presenter.ts` | OpenCode 1.x/2.x JSONL 结构化解析（步骤、Token、费用、工具调用与报错） |
 | `web/payload.ts` | Web API 任务/模板/克隆载荷校验 |
 | `web/assets/` | 独立 ETag 缓存的 `styles.ts` 与 `client.ts` |
+| `web/locales/` | 声明式多语言注册表与单文件词典（`en.ts` / `zh-CN.ts` / `es.ts`，缺失键自动回退 `en`） |
 | `daemon/pm2-{cli,scope,startup,lifecycle}.ts` | PM2 命令封装、作用域/锁解析、LaunchAgent 启动项与安全替换回滚 |
 | `daemon/update.ts` | `executeUpgrade()` 升级状态机、OpenCode 插件同步与全局 CLI 同步 |
 

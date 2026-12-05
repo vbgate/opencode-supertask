@@ -4,6 +4,12 @@ All notable user-facing changes are recorded here. This project follows semantic
 
 ## [Unreleased]
 
+### Added
+
+- **Declarative Multi-Language Web Dashboard (`zh-CN`, `en`, `es`)**:
+  - Replaced binary `zh-CN`/`en` branching with a declarative locale registry (`src/web/locales/index.ts`) and per-locale message files (`en.ts`, `zh-CN.ts`, `es.ts`) with automatic fallback to `en`, `Accept-Language` `q`-weight negotiation, auto-registered `/assets/i18n-<locale>.js` ETag bundles, and a scalable sidebar `#lang-select` dropdown.
+  - Added full Spanish (`es`) Web Dashboard localization adapted from PR #1 by `@xunilzita-git` and extended for the `v0.2.0` workbench. Adding another language now requires only a single file under `src/web/locales/` plus one registry entry.
+
 ## [0.2.0] - 2026-12-05
 
 ### Added

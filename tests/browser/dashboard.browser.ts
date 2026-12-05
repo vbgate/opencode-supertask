@@ -12,7 +12,11 @@ test('Dashboard 核心客户端交互可在真实浏览器执行', async ({ page
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
     expect(await page.evaluate(() => localStorage.getItem('supertask-theme'))).toBe('dark');
 
-    await page.getByRole('button', { name: '中', exact: true }).click();
+    await page.locator('#lang-select').selectOption('es');
+    await expect(page.locator('html')).toHaveAttribute('lang', 'es');
+    await expect(page.getByText('Cola de tareas', { exact: true }).first()).toBeVisible();
+
+    await page.locator('#lang-select').selectOption('zh-CN');
     await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
     await expect(page.getByText('任务队列', { exact: true }).first()).toBeVisible();
 

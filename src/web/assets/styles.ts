@@ -328,36 +328,28 @@ code, pre, .mono, .m {
   align-items: center;
   gap: 6px;
 }
-.lang-switch {
-  display: inline-flex;
-  padding: 2px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-}
-.lang-switch button {
-  height: 24px; min-width: 28px; padding: 0 6px;
-  border: 0; border-radius: 5px; background: transparent;
-  color: var(--text-3); font-size: 11px; font-weight: 650; cursor: pointer;
-}
-.lang-switch button.active { background: var(--surface-3); color: var(--text); }
-.theme-select-wrap {
+.sidebar-select-wrap {
   position: relative;
   flex: 1;
   min-width: 0;
   display: flex;
   align-items: center;
 }
-.theme-select-wrap .icon {
+.sidebar-select-wrap .icon {
   position: absolute; left: 8px; width: 13px; height: 13px;
   color: var(--text-3); pointer-events: none;
 }
-.theme-select-wrap select {
+.sidebar-select-wrap select {
   width: 100%; height: 28px;
-  padding: 0 22px 0 25px;
+  padding: 0 18px 0 25px;
   border: 1px solid var(--border); border-radius: var(--radius-sm);
   background: var(--surface); color: var(--text-2);
   font-size: 11.5px; appearance: none; cursor: pointer;
+  text-overflow: ellipsis;
+}
+.sidebar-select-wrap select:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
 }
 
 /* Main area */

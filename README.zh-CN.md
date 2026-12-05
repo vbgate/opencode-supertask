@@ -174,7 +174,7 @@ supertask cancel --id 42
 
 ## Web 控制台
 
-三段式控制中枢 Dashboard 支持中英文、深浅主题、实时 SSE 推送（`/api/events` 与 `/api/runs/:id/stream`），包含四个聚焦页面：
+三段式控制中枢 Dashboard 通过声明式单文件多语言注册表（`src/web/locales/`）支持简体中文（`zh-CN`）、英文（`en`）与西班牙语（`es`），同时提供深浅主题与实时 SSE 推送（`/api/events` 与 `/api/runs/:id/stream`），包含四个聚焦页面：
 
 | 页面 | 用途 |
 | --- | --- |

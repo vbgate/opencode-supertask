@@ -10,7 +10,13 @@ export {
     formatDuration,
     formatCountdown,
     esc,
+    LOCALE_REGISTRY,
+    SUPPORTED_LOCALES,
+    parseLocale,
+    negotiateLocale,
+    getLocaleDefinition,
     type Locale,
+    type LocaleDefinition,
     type ActiveTab,
     type MessageKey,
 } from './i18n';
