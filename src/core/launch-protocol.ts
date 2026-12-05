@@ -1,5 +1,6 @@
 export const LEGACY_GUARDIAN_LAUNCH_PROTOCOL = 'gated-v2-guardian';
 export const TOKEN_GUARDIAN_LAUNCH_PROTOCOL = 'gated-v3-token-guardian';
+export const HTTP_RUNNER_LAUNCH_PROTOCOL = 'runner:opencode-server';
 export const LAUNCH_IDENTITY_ARGUMENT = '--supertask-launch-identity';
 export const DRAIN_PROOF_MESSAGE_TYPE = 'supertask-drained';
 export const DRAIN_PROOF_ACK_MESSAGE_TYPE = 'supertask-drained-ack';

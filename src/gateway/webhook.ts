@@ -44,6 +44,28 @@ export interface WebhookDispatchOptions {
 const DEFAULT_TIMEOUT_MS = 5_000;
 const DEFAULT_MAX_ATTEMPTS = 2;
 const MAX_SUMMARY_CHARS = 2_000;
+const pendingWebhooks = new Set<Promise<boolean>>();
+
+export async function drainPendingWebhooks(timeoutMs = 3_000): Promise<void> {
+    if (pendingWebhooks.size === 0) return;
+    const all = Promise.allSettled([...pendingWebhooks]).then(() => undefined);
+    if (timeoutMs <= 0) {
+        await all;
+        return;
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+        await Promise.race([
+            all,
+            new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, timeoutMs);
+                timer.unref?.();
+            }),
+        ]);
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
+}
 
 export function signWebhookPayload(secret: string, timestamp: number, body: string): string {
     const digest = createHmac('sha256', secret)
@@ -62,7 +84,10 @@ export function extractOutputSummary(rawLog: string | null | undefined, maxChars
         try {
             const event = JSON.parse(trimmed) as {
                 type?: string;
-                part?: { text?: string };
+                part?: {
+                    text?: string;
+                    state?: { status?: string; error?: string };
+                };
                 error?: { message?: string; data?: { message?: string } };
             };
             if (event.type) framed = true;
@@ -71,6 +96,13 @@ export function extractOutputSummary(rawLog: string | null | undefined, maxChars
             } else if (event.type === 'error') {
                 const msg = event.error?.data?.message || event.error?.message;
                 if (typeof msg === 'string' && msg.trim()) texts.push(msg.trim());
+            } else if (
+                event.type === 'tool_use'
+                && event.part?.state?.status === 'error'
+                && typeof event.part.state.error === 'string'
+                && event.part.state.error.trim()
+            ) {
+                texts.push(event.part.state.error.trim());
             }
         } catch {
             if (!framed) texts.push(trimmed);
@@ -123,7 +155,19 @@ export function buildTaskWebhookPayload(
  * 异步投递任务生命周期 Webhook（best-effort，绝不抛错、绝不阻塞 Worker 主循环）。
  * 仅在配置了 SUPERTASK_WEBHOOK_URL 时生效；配置 SUPERTASK_WEBHOOK_SECRET 时自动附加 HMAC-SHA256 签名。
  */
-export async function dispatchTaskWebhook(
+export function dispatchTaskWebhook(
+    payload: TaskWebhookPayload,
+    options: WebhookDispatchOptions = {},
+): Promise<boolean> {
+    const task = deliverTaskWebhook(payload, options);
+    pendingWebhooks.add(task);
+    void task.finally(() => {
+        pendingWebhooks.delete(task);
+    });
+    return task;
+}
+
+async function deliverTaskWebhook(
     payload: TaskWebhookPayload,
     options: WebhookDispatchOptions = {},
 ): Promise<boolean> {
@@ -157,6 +201,7 @@ export async function dispatchTaskWebhook(
                 method: 'POST',
                 headers,
                 body,
+                redirect: 'error',
                 signal: AbortSignal.timeout(timeoutMs),
             });
             if (resp.ok) return true;
@@ -168,6 +213,18 @@ export async function dispatchTaskWebhook(
                     event: payload.event,
                     taskId: payload.task.id,
                     status: resp.status,
+                }));
+                return false;
+            }
+            if (attempt >= maxAttempts) {
+                console.warn(JSON.stringify({
+                    ts: new Date().toISOString(),
+                    level: 'warn',
+                    msg: 'task webhook delivery exhausted',
+                    event: payload.event,
+                    taskId: payload.task.id,
+                    status: resp.status,
+                    attempts: maxAttempts,
                 }));
                 return false;
             }

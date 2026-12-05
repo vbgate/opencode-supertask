@@ -193,6 +193,7 @@ SuperTask can also run as a decoupled scheduling engine behind an upper-layer AI
 - **Workspace-Scoped APIs**: `GET /api/templates?cwd=...`, `GET /api/tasks?cwd=...`, `GET /api/stats?cwd=...`, `GET /api/runs/by-session/:sessionId`, `GET /api/events?cwd=...`, and `GET /api/runs/:id/stream`.
 - **Opaque `metadata`**: Attach up to 16 KB of caller-defined JSON metadata (e.g., tenant/app/owner identifiers) to tasks and templates; scheduled and manually triggered runs inherit template metadata automatically.
 - **Lifecycle Webhooks**: Set `SUPERTASK_WEBHOOK_URL` (and optionally `SUPERTASK_WEBHOOK_SECRET` for HMAC-SHA256 `X-SuperTask-Signature`) to receive asynchronous notifications on `task.done`, `task.failed`, `task.dead_letter`, and `task.cancelled`. Gateway secrets are stripped before spawning task child processes.
+- **Persistent OpenCode 2.x Server Runner (Opt-in)**: Set `SUPERTASK_RUNNER=opencode-server` together with `OPENCODE_URL`, `OPENCODE_PASSWORD`, and optional `SUPERTASK_DEFAULT_MODEL` to execute tasks directly against a running OpenCode 2.x HTTP/SSE server (`v2.0.32`–`v2.4.x`) with zero cold-start overhead, subagent permission/form interception, and Watchdog crash recovery. Default remains `opencode-cli`.
 
 ## Reliability Without Hand-Waving
 

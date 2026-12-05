@@ -456,6 +456,14 @@ export function currentGatewayRuntime(gatewayEntry = resolveGatewayEntry()): Gat
     };
 }
 
+const REFRESHABLE_PLATFORM_ENV_KEYS = new Set([
+    "SUPERTASK_API_TOKEN",
+    "SUPERTASK_WEBHOOK_URL",
+    "SUPERTASK_WEBHOOK_SECRET",
+    "SUPERTASK_RUNNER",
+    "SUPERTASK_DEFAULT_MODEL",
+]);
+
 export function refreshGatewayExecutionEnvironment(
     runtime: GatewayRuntime,
     gatewayEntry: string,
@@ -466,7 +474,9 @@ export function refreshGatewayExecutionEnvironment(
     // Gateway to pick up the same OpenCode/provider environment as their shell.
     // Keep daemon identity and SuperTask scope pinned to the proven old runtime;
     // everything else (including OPENCODE_*, XDG_* and provider credentials)
-    // comes from the invoking environment.
+    // comes from the invoking environment. Platform auth/webhook/runner keys
+    // update when explicitly passed in the invoking shell (empty string clears),
+    // and otherwise preserve the saved runtime value across normal upgrades.
     for (const key of new Set([
         ...Object.keys(runtime.env).filter((name) => name.startsWith("SUPERTASK_")),
         ...Object.keys(env).filter((name) => name.startsWith("SUPERTASK_")),
@@ -474,6 +484,18 @@ export function refreshGatewayExecutionEnvironment(
         "PATH",
         "PM2_HOME",
     ])) {
+        if (REFRESHABLE_PLATFORM_ENV_KEYS.has(key)) {
+            if (Object.prototype.hasOwnProperty.call(process.env, key)) {
+                const incoming = process.env[key];
+                if (!incoming) delete env[key];
+                else env[key] = incoming;
+            } else if (runtime.env[key] !== undefined) {
+                env[key] = runtime.env[key];
+            } else {
+                delete env[key];
+            }
+            continue;
+        }
         const value = runtime.env[key];
         if (value === undefined) delete env[key];
         else env[key] = value;

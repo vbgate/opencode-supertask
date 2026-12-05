@@ -193,6 +193,7 @@ SuperTask 除了独立使用，也可以作为底层 AI Agent 调度引擎被上
 - **按工作目录隔离的 REST / SSE 接口**：`GET /api/templates?cwd=...`、`GET /api/tasks?cwd=...`、`GET /api/stats?cwd=...`、`GET /api/runs/by-session/:sessionId`、`GET /api/events?cwd=...` 与 `GET /api/runs/:id/stream`。
 - **不透明 `metadata` 字段**：任务与模板支持挂载不超过 16 KB 的调用方自定义 JSON（如归属人、应用标识等），定时触发与手动试跑时自动继承模板元数据。
 - **生命周期 Webhook 回调**：配置 `SUPERTASK_WEBHOOK_URL`（可选配 `SUPERTASK_WEBHOOK_SECRET` 启用 HMAC-SHA256 `X-SuperTask-Signature` 签名）后，在 `task.done`、`task.failed`、`task.dead_letter`、`task.cancelled` 时异步回调上层平台。Worker 启动任务子进程前会自动剥离所有网关级密钥。
+- **常驻 OpenCode 2.x Server 执行器（可选开关）**：配置 `SUPERTASK_RUNNER=opencode-server`、`OPENCODE_URL`、`OPENCODE_PASSWORD`（及可选 `SUPERTASK_DEFAULT_MODEL`）后，Worker 直接复用常驻 OpenCode 2.x HTTP/SSE 服务（兼容 `v2.0.32`–`v2.4.x`）执行任务，零冷启动、支持子代理权限/提问拦截与 Watchdog 崩溃恢复；默认仍为 `opencode-cli`。
 
 ## 可靠不是一句口号
 

@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from 'child_process';
+import { sanitizedChildEnv } from './env-sanitize';
 
 /**
  * OpenCode 1.x 与 2.x 的命令行差异集中在此处：
@@ -51,7 +52,7 @@ export function detectOpenCodeVersion(
     const result = new Promise<OpenCodeVersion>((resolve, reject) => {
         const child = spawn(executable, ['--version'], {
             cwd: options.cwd,
-            env: process.env,
+            env: sanitizedChildEnv(process.env),
             stdio: ['ignore', 'pipe', 'pipe'],
         });
         let output = '';
@@ -86,7 +87,7 @@ export function detectOpenCodeVersion(
 export function detectOpenCodeVersionSync(executable = openCodeExecutable()): OpenCodeVersion {
     const result = spawnSync(executable, ['--version'], {
         encoding: 'utf8',
-        env: process.env,
+        env: sanitizedChildEnv(process.env),
         timeout: VERSION_TIMEOUT_MS,
         stdio: ['ignore', 'pipe', 'pipe'],
     });

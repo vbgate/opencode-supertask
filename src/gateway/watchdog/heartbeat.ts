@@ -9,6 +9,7 @@ import {
 } from '@core/process-control';
 import { gatewayEvents } from '@gateway/events';
 import {
+    HTTP_RUNNER_LAUNCH_PROTOCOL,
     LEGACY_GUARDIAN_LAUNCH_PROTOCOL,
     TOKEN_GUARDIAN_LAUNCH_PROTOCOL,
 } from '@core/launch-protocol';
@@ -36,7 +37,8 @@ export async function checkHeartbeats(
         try {
             if (run.launchProtocol != null
                 && run.launchProtocol !== LEGACY_GUARDIAN_LAUNCH_PROTOCOL
-                && run.launchProtocol !== TOKEN_GUARDIAN_LAUNCH_PROTOCOL) {
+                && run.launchProtocol !== TOKEN_GUARDIAN_LAUNCH_PROTOCOL
+                && run.launchProtocol !== HTTP_RUNNER_LAUNCH_PROTOCOL) {
                 console.warn(JSON.stringify({
                     ts: new Date().toISOString(),
                     level: 'warn',
@@ -48,6 +50,21 @@ export async function checkHeartbeats(
                 }));
                 result.quarantinedRuns += 1;
                 continue;
+            }
+            if (run.launchProtocol === HTTP_RUNNER_LAUNCH_PROTOCOL) {
+                if (run.ownerAlive) {
+                    console.warn(JSON.stringify({
+                        ts: new Date().toISOString(),
+                        level: 'warn',
+                        msg: 'stale http runner run still has live owner pid; run remains quarantined',
+                        taskId: run.taskId,
+                        runId: run.runId,
+                        workerPid: run.workerPid,
+                    }));
+                    result.quarantinedRuns += 1;
+                    continue;
+                }
+                // HTTP Runner 没有本地子进程，原 Worker 进程已退出时直接收敛数据库状态避免并发槽位永久卡死。
             }
             if (run.childPid != null
                 && run.launchProtocol !== TOKEN_GUARDIAN_LAUNCH_PROTOCOL) {

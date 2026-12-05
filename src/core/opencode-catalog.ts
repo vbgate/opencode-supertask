@@ -1,6 +1,7 @@
 import { spawn } from 'child_process';
 import { validateTaskWorkingDirectory } from './task-working-directory';
 import { detectOpenCodeVersion, openCodeExecutable } from './opencode-cli';
+import { sanitizedChildEnv } from './env-sanitize';
 
 const CATALOG_CACHE_MS = 30_000;
 const COMMAND_TIMEOUT_MS = 20_000;
@@ -54,7 +55,7 @@ function runOpenCode(
         const child = spawn(executable, args, {
             cwd,
             // OpenCode 以 PWD 优先解析项目目录（2.x run/api 与 1.x TUI 均如此），必须与 cwd 一致。
-            env: { ...process.env, PWD: cwd },
+            env: sanitizedChildEnv(process.env, { PWD: cwd }),
             stdio: ['ignore', 'pipe', 'pipe'],
             detached: process.platform !== 'win32',
         });

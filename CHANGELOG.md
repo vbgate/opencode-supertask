@@ -4,6 +4,21 @@ All notable user-facing changes are recorded here. This project follows semantic
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-05
+
+### Added
+
+- **Persistent OpenCode 2.x Server Runner (`SUPERTASK_RUNNER=opencode-server`)**:
+  - Wired `OpenCodeServerRunner` into `WorkerEngine` behind the opt-in `SUPERTASK_RUNNER=opencode-server` switch (keeping `opencode-cli` as the zero-breaking default), using `OPENCODE_URL`, `OPENCODE_PASSWORD`, and optional `SUPERTASK_DEFAULT_MODEL`.
+  - Aligned `OpenCodeServerRunner` with the real OpenCode 2.x HTTP/SSE protocol (verified against `v2.0.32` and `v2.4.x`): `GET /api/agent` verification, `POST /api/session` + `PATCH /api/session/:id` title, `POST /api/session/:id/model` (strict validation for explicit model/variant), pre-prompt `GET /api/event` SSE subscription with `text/event-stream` validation and CRLF/LF framing, `POST /api/session/:id/prompt`, and bounded `POST /api/session/:id/interrupt` on cancel/timeout/disconnect.
+  - Added subagent session tree tracking (`session.created` `parentID`) so non-interactive `permission.asked` and `form.created` events triggered by subagents immediately interrupt both child and root sessions.
+  - Registered `runner:opencode-server` (`HTTP_RUNNER_LAUNCH_PROTOCOL`) in Watchdog heartbeat recovery (`src/gateway/watchdog/heartbeat.ts`) so stale runs left by a crashed Gateway recover cleanly without permanently wedging concurrency slots.
+
+### Security
+
+- Rejected cleartext `http://` Basic auth to non-loopback hosts in `OpenCodeServerRunner` unless `SUPERTASK_ALLOW_INSECURE_HTTP=1` is explicitly set.
+- Redacted sensitive headers/tokens/keys (`Authorization`, `Basic`, `Bearer`, `token`, `secret`, `password`, `sk-*`) from upstream HTTP and SSE failure messages before persisting logs or dispatching webhooks.
+
 ## [0.3.0] - 2026-12-05
 
 ### Added

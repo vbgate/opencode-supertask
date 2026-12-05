@@ -11,6 +11,11 @@ import { cloneTaskFromTemplate, triggerTaskFromTemplate } from '../src/gateway/s
 import { initializeGatewayHealth, resetGatewayHealth } from '../src/gateway/health';
 import { buildTaskWebhookPayload, dispatchTaskWebhook, signWebhookPayload } from '../src/gateway/webhook';
 import { OpenCodeServerRunner } from '../src/worker/runners/opencode-server';
+import { WorkerEngine } from '../src/worker/index';
+import { checkHeartbeats } from '../src/gateway/watchdog/heartbeat';
+import { HTTP_RUNNER_LAUNCH_PROTOCOL } from '../src/core/launch-protocol';
+import type { AgentRunner } from '../src/worker/runners/types';
+import type { GatewayConfig } from '../src/gateway/config';
 import { normalizeTaskMetadata, parseTaskMetadata } from '../src/core/metadata';
 
 describe('SuperTask 0.3.0 平台契约与扩展能力', () => {
@@ -195,7 +200,7 @@ describe('SuperTask 0.3.0 平台契约与扩展能力', () => {
         expect(parsed.task.metadata.ownerUserId).toBe('u_owner_1');
     });
 
-    test('OpenCodeServerRunner 通过常驻 HTTP API 创建会话并收集输出', async () => {
+    test('OpenCodeServerRunner 遵循真实 2.x 协议（建会话/切模型/SSE/拦截非交互权限/interrupt）', async () => {
         const task = await TaskService.add({
             name: '常驻运行时测试',
             agent: 'build',
@@ -204,40 +209,312 @@ describe('SuperTask 0.3.0 平台契约与扩展能力', () => {
         });
         const seenSessions: string[] = [];
         const chunks: string[] = [];
+        const calls: string[] = [];
+
+        const makeSseStream = (events: Array<Record<string, unknown>>) => new ReadableStream<Uint8Array>({
+            start(controller) {
+                const enc = new TextEncoder();
+                for (const ev of events) {
+                    controller.enqueue(enc.encode(`data: ${JSON.stringify(ev)}\n\n`));
+                }
+                controller.close();
+            },
+        });
+
+        const makeMockFetch = (sseEvents: Array<Record<string, unknown>>) => (async (input: string | URL, init?: RequestInit) => {
+            const url = new URL(String(input));
+            calls.push(`${init?.method || 'GET'} ${url.pathname}`);
+            if (url.pathname === '/api/agent') {
+                return new Response(JSON.stringify({
+                    data: [{ id: 'build', mode: 'primary', hidden: false, model: { providerID: 'zhipuai-coding-plan', id: 'glm-5.4' } }],
+                }), { status: 200 });
+            }
+            if (url.pathname === '/api/session' && init?.method === 'POST') {
+                return new Response(JSON.stringify({ data: { id: 'ses_srv_001' } }), { status: 200 });
+            }
+            if (url.pathname === '/api/session/ses_srv_001' && init?.method === 'PATCH') {
+                return new Response(null, { status: 204 });
+            }
+            if (url.pathname === '/api/session/ses_srv_001/model' && init?.method === 'POST') {
+                return new Response(null, { status: 204 });
+            }
+            if (url.pathname === '/api/event') {
+                return new Response(makeSseStream(sseEvents), {
+                    status: 200,
+                    headers: { 'content-type': 'text/event-stream' },
+                });
+            }
+            if (url.pathname === '/api/session/ses_srv_001/prompt' && init?.method === 'POST') {
+                return new Response(JSON.stringify({ data: { id: 'msg_1' } }), { status: 200 });
+            }
+            if (url.pathname === '/api/session/ses_srv_001/interrupt' && init?.method === 'POST') {
+                return new Response(JSON.stringify({ interrupted: true }), { status: 200 });
+            }
+            return new Response('not found', { status: 404 });
+        }) as typeof fetch;
+
+        // 1) 正常执行完成
         const runner = new OpenCodeServerRunner({
             baseUrl: 'http://127.0.0.1:5001',
             password: 'test-password',
-            fetchImpl: (async (input: string | URL) => {
-                const url = String(input);
-                if (url.endsWith('/api/session')) {
-                    return new Response(JSON.stringify({ data: { id: 'ses_srv_001' } }), { status: 200 });
-                }
-                if (url.endsWith('/api/session/ses_srv_001/message')) {
-                    return new Response(JSON.stringify({
-                        data: { parts: [{ type: 'text', text: '常驻运行时执行完成' }] },
-                    }), { status: 200 });
-                }
-                return new Response('not found', { status: 404 });
-            }) as typeof fetch,
+            fetchImpl: makeMockFetch([
+                { type: 'server.connected', data: {} },
+                { type: 'session.text.delta', data: { sessionID: 'ses_srv_001', delta: '常驻运行时执行完成' } },
+                { type: 'session.execution.succeeded', data: { sessionID: 'ses_srv_001' } },
+            ]),
         });
-
-        const controller = new AbortController();
         const res = await runner.execute({
             task,
             runId: 1,
             cwd: wsA,
             agent: 'build',
-            model: 'zhipuai-coding-plan/glm-5.4',
+            model: null,
             variant: null,
             prompt: '汇报状态',
             title: '常驻运行时测试',
             metadata: { appId: 'ops' },
-            signal: controller.signal,
+            signal: new AbortController().signal,
             onSessionId: (sid) => seenSessions.push(sid),
             onOutputChunk: (chunk) => chunks.push(chunk),
         });
         expect(res).toEqual({ ok: true, sessionId: 'ses_srv_001' });
         expect(seenSessions).toEqual(['ses_srv_001']);
         expect(chunks.join('')).toContain('常驻运行时执行完成');
+        expect(calls).toContain('POST /api/session/ses_srv_001/model');
+        expect(calls).toContain('POST /api/session/ses_srv_001/prompt');
+
+        // 2) 非交互权限请求立即拦截并调用 /interrupt
+        calls.length = 0;
+        const blockedChunks: string[] = [];
+        const runnerBlocked = new OpenCodeServerRunner({
+            baseUrl: 'http://127.0.0.1:5001',
+            password: 'test-password',
+            fetchImpl: makeMockFetch([
+                { type: 'permission.asked', data: { sessionID: 'ses_srv_001' } },
+            ]),
+        });
+        const resBlocked = await runnerBlocked.execute({
+            task,
+            runId: 2,
+            cwd: wsA,
+            agent: 'build',
+            model: 'zhipuai-coding-plan/glm-5.4',
+            variant: null,
+            prompt: '执行受限操作',
+            title: '权限拦截测试',
+            metadata: null,
+            signal: new AbortController().signal,
+            onSessionId: () => undefined,
+            onOutputChunk: (chunk) => blockedChunks.push(chunk),
+        });
+        expect(resBlocked.ok).toBe(false);
+        expect(resBlocked.errorMessage).toContain('人工批准');
+        expect(blockedChunks.join('')).toContain('InteractionRequired');
+        expect(calls).toContain('POST /api/session/ses_srv_001/interrupt');
+
+        // 3) 子代理权限请求拦截 + CRLF SSE 帧解析
+        calls.length = 0;
+        const makeCrlfFetch = (events: Array<Record<string, unknown>>) => (async (input: string | URL, init?: RequestInit) => {
+            const url = new URL(String(input));
+            calls.push(`${init?.method || 'GET'} ${url.pathname}`);
+            if (url.pathname === '/api/event') {
+                const stream = new ReadableStream<Uint8Array>({
+                    start(controller) {
+                        const enc = new TextEncoder();
+                        for (const ev of events) {
+                            controller.enqueue(enc.encode(`data: ${JSON.stringify(ev)}\r\n\r\n`));
+                        }
+                        controller.close();
+                    },
+                });
+                return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+            }
+            if (url.pathname.endsWith('/interrupt') && init?.method === 'POST') {
+                return new Response(JSON.stringify({ interrupted: true }), { status: 200 });
+            }
+            return makeMockFetch([])(input, init);
+        }) as typeof fetch;
+
+        const runnerSubagent = new OpenCodeServerRunner({
+            baseUrl: 'http://127.0.0.1:5001',
+            password: 'test-password',
+            fetchImpl: makeCrlfFetch([
+                { type: 'session.created', data: { id: 'ses_child_001', parentID: 'ses_srv_001' } },
+                { type: 'permission.asked', data: { sessionID: 'ses_child_001' } },
+            ]),
+        });
+        const resSubagent = await runnerSubagent.execute({
+            task,
+            runId: 3,
+            cwd: wsA,
+            agent: 'build',
+            model: null,
+            variant: null,
+            prompt: '派发子代理',
+            title: '子代理权限拦截测试',
+            metadata: null,
+            signal: new AbortController().signal,
+            onSessionId: () => undefined,
+            onOutputChunk: () => undefined,
+        });
+        expect(resSubagent.ok).toBe(false);
+        expect(resSubagent.errorMessage).toContain('人工批准');
+        expect(calls).toContain('POST /api/session/ses_child_001/interrupt');
+        expect(calls).toContain('POST /api/session/ses_srv_001/interrupt');
+
+        // 4) 非回环明文 HTTP 拒绝 & 显式非法模型格式拒绝
+        const insecureRunner = new OpenCodeServerRunner({
+            baseUrl: 'http://192.168.1.10:5001',
+            password: 'test-password',
+            fetchImpl: makeMockFetch([]),
+        });
+        const resInsecure = await insecureRunner.execute({
+            task,
+            runId: 4,
+            cwd: wsA,
+            agent: 'build',
+            model: null,
+            variant: null,
+            prompt: 'test',
+            title: '安全校验',
+            metadata: null,
+            signal: new AbortController().signal,
+            onSessionId: () => undefined,
+            onOutputChunk: () => undefined,
+        });
+        expect(resInsecure.ok).toBe(false);
+        expect(resInsecure.errorMessage).toContain('安全限制');
+
+        const resBadModel = await runner.execute({
+            task,
+            runId: 5,
+            cwd: wsA,
+            agent: 'build',
+            model: 'invalid-model-no-slash',
+            variant: null,
+            prompt: 'test',
+            title: '模型格式校验',
+            metadata: null,
+            signal: new AbortController().signal,
+            onSessionId: () => undefined,
+            onOutputChunk: () => undefined,
+        });
+        expect(resBadModel.ok).toBe(false);
+        expect(resBadModel.errorMessage).toContain('无效的模型格式');
+
+        // 5) Watchdog 恢复已退出 Gateway 的 runner:opencode-server 遗留 run
+        const staleTask = await TaskService.add({
+            name: 'Watchdog 恢复 HTTP Runner 遗留 run',
+            agent: 'build',
+            prompt: '恢复测试',
+            cwd: wsA,
+            maxRetries: 1,
+        });
+        await TaskService.start(staleTask.id);
+        await TaskRunService.create({
+            taskId: staleTask.id,
+            status: 'running',
+            workerPid: 99999999,
+            lockedAt: Date.now() - 120_000,
+            heartbeatAt: Date.now() - 120_000,
+            lockedBy: 'gateway-99999999:launch:test',
+            launchProtocol: HTTP_RUNNER_LAUNCH_PROTOCOL,
+        });
+        const hbResult = await checkHeartbeats(10_000);
+        expect(hbResult.recoveredRuns).toBeGreaterThanOrEqual(1);
+        expect(hbResult.quarantinedRuns).toBe(0);
+    });
+
+    test('WorkerEngine 接入自定义 AgentRunner：完成态落库与取消信号透传', async () => {
+        const testCfg: GatewayConfig = {
+            configVersion: 2,
+            worker: {
+                maxConcurrency: 1,
+                pollIntervalMs: 30,
+                heartbeatIntervalMs: 60_000,
+                taskTimeoutMs: 30_000,
+                shutdownGracePeriodMs: 1_000,
+            },
+            scheduler: { enabled: false, checkIntervalMs: 1_000 },
+            watchdog: { heartbeatTimeoutMs: 60_000, checkIntervalMs: 60_000, cleanupIntervalMs: 86_400_000, retentionDays: 30 },
+            dashboard: { enabled: false, port: 4680 },
+        };
+        const waitForStatus = async (taskId: number, expected: string, timeoutMs = 4000) => {
+            const deadline = Date.now() + timeoutMs;
+            while (Date.now() < deadline) {
+                const t = await TaskService.getById(taskId);
+                if (t?.status === expected) return t;
+                await new Promise((r) => setTimeout(r, 25));
+            }
+            return TaskService.getById(taskId);
+        };
+
+        // 1) 成功路径
+        const okRunner: AgentRunner = {
+            name: 'opencode-server',
+            async execute(ctx) {
+                ctx.onSessionId('ses_worker_ok');
+                ctx.onOutputChunk(`${JSON.stringify({ type: 'text', part: { text: '巡检完成：一切正常' } })}\n`);
+                return { ok: true, sessionId: 'ses_worker_ok' };
+            },
+        };
+        const workerOk = new WorkerEngine(testCfg, { runner: okRunner });
+        const t1 = await TaskService.add({
+            name: 'Runner 集成成功测试',
+            agent: 'build',
+            prompt: '执行检查',
+            cwd: wsA,
+        });
+        workerOk.start();
+        try {
+            const doneTask = await waitForStatus(t1.id, 'done');
+            expect(doneTask?.status).toBe('done');
+            expect(doneTask?.resultLog).toContain('巡检完成：一切正常');
+            const runs = await TaskRunService.listByTaskId(t1.id);
+            expect(runs[0]?.sessionId).toBe('ses_worker_ok');
+            expect(runs[0]?.status).toBe('done');
+        } finally {
+            await workerOk.stop();
+        }
+
+        // 2) 取消路径：TaskService.cancel + wake 应触发 runner AbortSignal
+        let aborted = false;
+        let startedResolve: (() => void) | null = null;
+        const started = new Promise<void>((resolve) => { startedResolve = resolve; });
+        const slowRunner: AgentRunner = {
+            name: 'opencode-server',
+            async execute(ctx) {
+                ctx.onSessionId('ses_worker_cancel');
+                startedResolve?.();
+                return new Promise((resolve) => {
+                    ctx.signal.addEventListener('abort', () => {
+                        aborted = true;
+                        resolve({ ok: false, sessionId: 'ses_worker_cancel', errorMessage: '已取消' });
+                    }, { once: true });
+                });
+            },
+        };
+        const workerCancel = new WorkerEngine(testCfg, { runner: slowRunner });
+        const t2 = await TaskService.add({
+            name: 'Runner 集成取消测试',
+            agent: 'build',
+            prompt: '长时间任务',
+            cwd: wsA,
+        });
+        workerCancel.start();
+        try {
+            await started;
+            await TaskService.cancel(t2.id);
+            workerCancel.wake('test-cancel');
+            const deadline = Date.now() + 4000;
+            while (!aborted && Date.now() < deadline) {
+                await new Promise((r) => setTimeout(r, 25));
+            }
+            const cancelled = await waitForStatus(t2.id, 'cancelled');
+            expect(aborted).toBe(true);
+            expect(cancelled?.status).toBe('cancelled');
+        } finally {
+            await workerCancel.stop();
+        }
     });
 });

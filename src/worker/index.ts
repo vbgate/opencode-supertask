@@ -10,6 +10,9 @@ import {
 } from '@gateway/health';
 import { gatewayEvents } from '@gateway/events';
 import { buildTaskWebhookPayload, dispatchTaskWebhook } from '@gateway/webhook';
+import { parseTaskMetadata } from '@core/metadata';
+import { OpenCodeServerRunner } from './runners/opencode-server';
+import type { AgentRunner } from './runners/types';
 import {
     inspectSpawnedProcessTreePresence,
     signalRecordedProcessTreeWithResult,
@@ -40,8 +43,9 @@ import {
 const DEFAULT_MAX_OUTPUT_CHARS = 64 * 1024;
 const FORBIDDEN_AGENT = 'supertask-runner';
 
-interface WorkerEngineOptions {
+export interface WorkerEngineOptions {
     opencodeBin?: string;
+    runner?: AgentRunner;
     maxOutputChars?: number;
     settlementRetryDelaysMs?: number[];
     settlementRetryIntervalMs?: number;
@@ -57,7 +61,9 @@ interface RunningTask {
     runId: number;
     sessionId: string | null;
     launchIdentity: string;
-    child: ChildProcess;
+    child: ChildProcess | null;
+    runnerAbort?: AbortController;
+    runnerDone?: Promise<void>;
     commandContext: string;
     output: RunOutput;
     timeoutTimer: ReturnType<typeof setTimeout> | null;
@@ -107,6 +113,7 @@ export class WorkerEngine {
     private settlementRetryWakeups = new Set<() => void>();
     private cfg: GatewayConfig['worker'];
     private opencodeBin: string;
+    private runner: AgentRunner | null;
     private maxOutputChars: number;
     private settlementRetryDelaysMs: number[];
     private settlementRetryIntervalMs: number;
@@ -114,6 +121,11 @@ export class WorkerEngine {
     constructor(cfg: GatewayConfig, options: WorkerEngineOptions = {}) {
         this.cfg = cfg.worker;
         this.opencodeBin = options.opencodeBin ?? openCodeExecutable();
+        this.runner = options.runner ?? (
+            process.env.SUPERTASK_RUNNER?.trim() === 'opencode-server'
+                ? new OpenCodeServerRunner()
+                : null
+        );
         this.maxOutputChars = options.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS;
         this.settlementRetryDelaysMs = options.settlementRetryDelaysMs ?? [250, 1_000, 4_000];
         this.settlementRetryIntervalMs = options.settlementRetryIntervalMs ?? 5_000;
@@ -170,7 +182,7 @@ export class WorkerEngine {
             while (
                 [...this.runningTasks.values()].some((entry) => !(
                     entry.termination?.kind === 'shutdown'
-                    && (entry.child.exitCode !== null || entry.child.signalCode !== null)
+                    && (!entry.child || entry.child.exitCode !== null || entry.child.signalCode !== null)
                 ))
                 && Date.now() < deadline
             ) {
@@ -275,9 +287,8 @@ export class WorkerEngine {
         while (!this.stopped && this.runningTasks.size < this.cfg.maxConcurrency) {
             const databaseRunningCount = await TaskService.countRunning();
             if (databaseRunningCount >= this.cfg.maxConcurrency) break;
-            // 先确认 OpenCode 可用且版本可识别再抢占任务：不可用时不消耗任务重试次数，
-            // 也不会在“数据库已 running、Worker 尚未登记”的窗口里等待外部命令。
-            const openCode = await detectOpenCodeVersion(this.opencodeBin);
+            // CLI 模式下先确认 OpenCode 二进制可用且版本可识别再抢占任务；Runner 模式直连服务端，不依赖本地 CLI。
+            const openCode = this.runner ? null : await detectOpenCodeVersion(this.opencodeBin);
             if (this.stopped) break;
 
             let task: Task | null;
@@ -314,7 +325,7 @@ export class WorkerEngine {
                     workerPid: process.pid,
                     lockedAt: Date.now(),
                     lockedBy: launchIdentity,
-                    launchProtocol: TOKEN_GUARDIAN_LAUNCH_PROTOCOL,
+                    launchProtocol: this.runner ? `runner:${this.runner.name}` : TOKEN_GUARDIAN_LAUNCH_PROTOCOL,
                 });
                 runId = run.id;
 
@@ -347,9 +358,14 @@ export class WorkerEngine {
                     continue;
                 }
 
+                if (this.runner) {
+                    this.executeViaRunner(task, run.id, launchIdentity, this.runner);
+                    continue;
+                }
+
                 let args: string[];
                 try {
-                    args = buildOpenCodeRunArgs(openCode.major, {
+                    args = buildOpenCodeRunArgs(openCode!.major, {
                         agent: task.agent,
                         model: this.resolveModel(task.model),
                         variant: this.resolveVariant(task.variant),
@@ -358,7 +374,7 @@ export class WorkerEngine {
                     });
                 } catch (error) {
                     if (!(error instanceof OpenCodeInvocationError)) throw error;
-                    const message = `${error.message}（OpenCode ${openCode.version}）`;
+                    const message = `${error.message}（OpenCode ${openCode!.version}）`;
                     await TaskService.failRun(task.id, run.id, message, { setDeadLetter: true });
                     void dispatchTaskWebhook(buildTaskWebhookPayload(
                         'task.dead_letter',
@@ -405,6 +421,105 @@ export class WorkerEngine {
         const entry = candidates.find((candidate) => existsSync(candidate));
         if (!entry) throw new Error(`Worker launcher 不存在：${candidates.join(', ')}`);
         return entry;
+    }
+
+    private executeViaRunner(
+        task: Task,
+        runId: number,
+        launchIdentity: string,
+        runner: AgentRunner,
+    ): void {
+        const cwd = task.cwd || process.cwd();
+        const abortController = new AbortController();
+        const model = this.resolveModel(task.model);
+        const variant = this.resolveVariant(task.variant);
+        const entry: RunningTask = {
+            task,
+            runId,
+            sessionId: null,
+            launchIdentity,
+            child: null,
+            runnerAbort: abortController,
+            commandContext: runCommandContext(`runner:${runner.name}`, [task.agent], cwd),
+            output: new RunOutput(
+                this.maxOutputChars,
+                (sessionId) => {
+                    entry.sessionId = sessionId;
+                    TaskRunService.updateSessionId(runId, sessionId).catch((err) => {
+                        this.logError('sessionId update failed', err, task.id);
+                    });
+                },
+                (stream, line) => {
+                    gatewayEvents.emitRunLog(runId, task.id, stream, line);
+                },
+            ),
+            timeoutTimer: null,
+            termination: null,
+            terminationPromise: null,
+            settlementPromise: null,
+            guardianDrained: true,
+            quarantined: false,
+            settled: false,
+        };
+        this.runningTasks.set(task.id, entry);
+
+        gatewayEvents.emitRunStarted({
+            runId,
+            taskId: task.id,
+            cwd: task.cwd,
+            model,
+            variant,
+        });
+
+        const timeoutMs = task.timeoutMs ?? this.cfg.taskTimeoutMs;
+        if (timeoutMs > 0) {
+            entry.timeoutTimer = setTimeout(() => {
+                this.runDetached(
+                    this.terminateForFailure(entry, `任务超时（${timeoutMs}ms）`, 'SIGKILL'),
+                    'runner timeout termination failed',
+                    entry.task.id,
+                );
+            }, timeoutMs);
+            entry.timeoutTimer.unref?.();
+        }
+
+        const runnerPromise = runner.execute({
+            task,
+            runId,
+            cwd,
+            agent: task.agent,
+            model,
+            variant,
+            prompt: task.prompt,
+            title: task.name,
+            metadata: parseTaskMetadata(task.metadata),
+            signal: abortController.signal,
+            onSessionId: (sessionId) => {
+                entry.sessionId = sessionId;
+                TaskRunService.updateSessionId(runId, sessionId).catch((err) => {
+                    this.logError('sessionId update failed', err, task.id);
+                });
+            },
+            onOutputChunk: (chunk) => {
+                entry.output.push('stdout', chunk);
+            },
+        }).then((result) => {
+            if (entry.settled || entry.termination) return;
+            this.runDetached(
+                this.settleEntry(entry, result.ok ? 0 : 1, result.ok ? undefined : (result.errorMessage || 'Runner 执行失败')),
+                'runner settlement failed',
+                entry.task.id,
+            );
+        }).catch((error) => {
+            if (entry.settled || entry.termination) return;
+            const msg = error instanceof Error ? error.message : String(error);
+            this.runDetached(
+                this.settleEntry(entry, 1, `Runner 执行异常：${msg}`),
+                'runner error settlement failed',
+                entry.task.id,
+            );
+        });
+        entry.runnerDone = runnerPromise;
     }
 
     private async spawnTask(task: Task, runId: number, launchIdentity: string, args: string[]): Promise<void> {
@@ -592,7 +707,7 @@ export class WorkerEngine {
         if (entry.settled || entry.termination) return;
 
         if (!entry.guardianDrained) {
-            const pid = entry.child.pid;
+            const pid = entry.child?.pid;
             const presence = pid == null
                 ? spawnError == null ? 'unknown' : 'not-running'
                 : inspectSpawnedProcessTreePresence(pid);
@@ -618,7 +733,7 @@ export class WorkerEngine {
             return;
         }
 
-        const pid = entry.child.pid;
+        const pid = entry.child?.pid;
         if (pid != null && inspectSpawnedProcessTreePresence(pid) !== 'not-running') {
             if (entry.timeoutTimer) {
                 clearTimeout(entry.timeoutTimer);
@@ -942,6 +1057,17 @@ export class WorkerEngine {
         entry: RunningTask,
         initialSignal: NodeJS.Signals = 'SIGTERM',
     ): Promise<boolean> {
+        if (entry.runnerAbort) {
+            entry.runnerAbort.abort();
+            if (entry.runnerDone) {
+                await Promise.race([
+                    entry.runnerDone.catch(() => undefined),
+                    new Promise((resolve) => setTimeout(resolve, 5_000)),
+                ]);
+            }
+            return true;
+        }
+        if (!entry.child) return true;
         const pid = entry.child.pid;
         // 只有绑定当前 run 身份的独立 IPC 证明且内核确认进程组不存在时，才可直接视为排空。
         if (entry.guardianDrained
@@ -965,7 +1091,7 @@ export class WorkerEngine {
     }
 
     private signalEntry(entry: RunningTask, signal: NodeJS.Signals) {
-        const pid = entry.child.pid;
+        const pid = entry.child?.pid;
         if (!pid) return 'not-running' as const;
 
         return signalRecordedProcessTreeWithResult(
