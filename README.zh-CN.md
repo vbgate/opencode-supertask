@@ -185,6 +185,15 @@ supertask cancel --id 42
 
 项目选择器会读取目标目录真实的 OpenCode 能力目录（1.x：`agent list` / `models --verbose`；2.x：`api agent.list` / `api model.list` 并过滤 `enabled === false` 模型且短时缓存 30s），表单只展示本机可用模型、各模型声明的 variants 和可以直接运行的 Agent。variant 留在默认值时不会传 `--variant`，继续跟随 Agent/模型配置。
 
+## 平台级集成（纯 HTTP / SSE / Webhook 契约）
+
+SuperTask 除了独立使用，也可以作为底层 AI Agent 调度引擎被上层平台（例如多租户企业级 Agent OS）通过单一 HTTP / SSE / Webhook 契约集成——上层平台无需直读 `supertask.db`、无需 `execFile` 调 CLI、也无需读磁盘配置文件：
+
+- **可选 Bearer 鉴权**：配置 `SUPERTASK_API_TOKEN` 后，所有 `/api/*` 接口与 SSE 流均强制校验 `Authorization: Bearer <token>`；`GET /health` 保持公开并直接透出 `maxConcurrency`。
+- **按工作目录隔离的 REST / SSE 接口**：`GET /api/templates?cwd=...`、`GET /api/tasks?cwd=...`、`GET /api/stats?cwd=...`、`GET /api/runs/by-session/:sessionId`、`GET /api/events?cwd=...` 与 `GET /api/runs/:id/stream`。
+- **不透明 `metadata` 字段**：任务与模板支持挂载不超过 16 KB 的调用方自定义 JSON（如归属人、应用标识等），定时触发与手动试跑时自动继承模板元数据。
+- **生命周期 Webhook 回调**：配置 `SUPERTASK_WEBHOOK_URL`（可选配 `SUPERTASK_WEBHOOK_SECRET` 启用 HMAC-SHA256 `X-SuperTask-Signature` 签名）后，在 `task.done`、`task.failed`、`task.dead_letter`、`task.cancelled` 时异步回调上层平台。Worker 启动任务子进程前会自动剥离所有网关级密钥。
+
 ## 可靠不是一句口号
 
 - SQLite `BEGIN IMMEDIATE` 保护单 Gateway 锁和全局批次串行。

@@ -185,6 +185,15 @@ The three-pane Control Plane Dashboard supports Chinese (`zh-CN`), English (`en`
 
 The project picker reads the selected directory's real OpenCode catalog (`agent list` / `models --verbose` on 1.x; `api agent.list` / `api model.list` filtering disabled models on 2.x with 30s caching), so forms offer only locally available models, each model's declared variants, and directly runnable Agents. Leaving variant at its default omits `--variant` and follows the Agent/model configuration.
 
+## Platform Integration (HTTP / SSE / Webhook)
+
+SuperTask can also run as a decoupled scheduling engine behind an upper-layer AI platform (such as multi-tenant Agent OS deployments) through a single HTTP/SSE/Webhook contract — no direct SQLite reads, CLI subprocesses, or config file parsing required:
+
+- **Optional Bearer Auth**: Set `SUPERTASK_API_TOKEN` to enforce `Authorization: Bearer <token>` on all `/api/*` endpoints (including SSE streams), while `GET /health` remains public and includes `maxConcurrency`.
+- **Workspace-Scoped APIs**: `GET /api/templates?cwd=...`, `GET /api/tasks?cwd=...`, `GET /api/stats?cwd=...`, `GET /api/runs/by-session/:sessionId`, `GET /api/events?cwd=...`, and `GET /api/runs/:id/stream`.
+- **Opaque `metadata`**: Attach up to 16 KB of caller-defined JSON metadata (e.g., tenant/app/owner identifiers) to tasks and templates; scheduled and manually triggered runs inherit template metadata automatically.
+- **Lifecycle Webhooks**: Set `SUPERTASK_WEBHOOK_URL` (and optionally `SUPERTASK_WEBHOOK_SECRET` for HMAC-SHA256 `X-SuperTask-Signature`) to receive asynchronous notifications on `task.done`, `task.failed`, `task.dead_letter`, and `task.cancelled`. Gateway secrets are stripped before spawning task child processes.
+
 ## Reliability Without Hand-Waving
 
 - SQLite `BEGIN IMMEDIATE` protects the single-Gateway lock and global batch serialization.

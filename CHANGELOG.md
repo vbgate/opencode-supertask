@@ -4,6 +4,25 @@ All notable user-facing changes are recorded here. This project follows semantic
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-05
+
+### Added
+
+- **Platform-Grade HTTP / SSE / Webhook Contract**:
+  - Added optional Bearer token authentication (`SUPERTASK_API_TOKEN`, constant-time verification) protecting all `/api/*` endpoints while keeping `GET /health` public and exposing `maxConcurrency` directly in `/health`. CLI gateway wake calls (`src/cli/gateway-wake.ts`) automatically attach the Bearer token when configured.
+  - Added workspace-scoped REST endpoints: `GET /api/templates?cwd=&enabled=&limit=`, `GET /api/stats?cwd=` (queue status breakdown, active runs, peak concurrency, and average duration), `GET /api/runs/by-session/:sessionId` (session-to-task reverse lookup), and `GET /api/events?cwd=` (workspace-isolated global SSE stream).
+  - Enriched `GET /api/tasks` responses with `actualRetries` and `displayStatus` (including `cancelling`).
+- **Opaque Task & Template Metadata (`drizzle/0010_task_metadata.sql`)**:
+  - Added expand-only `metadata` JSON text columns to `tasks` and `task_templates` (validated up to 16 KB JSON object via `src/core/metadata.ts`), automatically inherited when scheduled or manually triggered tasks are cloned from templates.
+- **Lifecycle Webhooks (`src/gateway/webhook.ts`)**:
+  - Added asynchronous best-effort webhook notifications (`SUPERTASK_WEBHOOK_URL`) on terminal task transitions (`task.done`, `task.failed`, `task.dead_letter`, `task.cancelled`) with optional HMAC-SHA256 signing (`SUPERTASK_WEBHOOK_SECRET` → `X-SuperTask-Timestamp` & `X-SuperTask-Signature`), retry backoff, and clean JSONL output summary extraction.
+- **Pluggable Runner Abstraction (`src/worker/runners/`)**:
+  - Introduced the `AgentRunner` interface (`src/worker/runners/types.ts`) and `OpenCodeServerRunner` (`src/worker/runners/opencode-server.ts`) for connecting to a persistent OpenCode 2.x HTTP server, laying the foundation for multi-agent runtime adapters while keeping `opencode-cli` as the default zero-breaking runner.
+
+### Security
+
+- Stripped `SUPERTASK_API_TOKEN`, `SUPERTASK_WEBHOOK_SECRET`, and `SUPERTASK_WEBHOOK_URL` from child process environments before spawning task launchers in `src/worker/index.ts`, preventing task commands from reading gateway-level secrets.
+
 ## [0.2.1] - 2026-12-05
 
 ### Added
