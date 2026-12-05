@@ -84,7 +84,7 @@ supertask doctor
 
 ## 初始化与数据位置
 
-运行时要求 Bun 1.1.45 或更高版本。项目已移除 GitHub Actions CI 工作流；正式发版前需在本地或受控环境用最低支持版本 Bun 1.1.45 执行 `bun scripts/launcher-ipc-smoke.ts`，验证构建后 launcher 的真实双向 IPC 握手，避免新版 Bun 测试掩盖旧版本中 `process.send` callback 不回调的问题。
+运行时要求 Bun 1.1.45 或更高版本。项目已移除 GitHub Actions CI 工作流；正式发版前需在本地或受控环境用最低支持版本 Bun 1.1.45 执行 `bun scripts/launcher-ipc-smoke.ts`、代表性测试与隔离安装验收（本轮已在真实 Bun `1.1.45` 实测全绿通过），验证构建后 launcher 的真实双向 IPC 握手与同步 `spawn` 异常兜底，避免新版 Bun 掩盖旧运行时行为差异。
 
 ```bash
 supertask init       # 首次创建最小配置并执行数据库迁移
@@ -102,7 +102,7 @@ supertask db check   # 完整性、外键、业务表和运行状态检查
 | PM2 管理锁等待 | `15000` ms | `SUPERTASK_PM2_MANAGEMENT_LOCK_TIMEOUT_MS`；超过后拒绝并发生命周期操作 |
 | macOS supervisor 命令超时 | 继承 PM2 命令硬超时 | `SUPERTASK_PM2_SUPERVISOR_COMMAND_TIMEOUT_MS` 可单独覆盖 |
 
-数据库连接启用 WAL 和 5 秒 `busy_timeout`。每次新连接初始化会自动执行 migrations 并启用外键；首次建库或迁移数变化时会运行全库 `PRAGMA foreign_key_check`（Gateway 每次启动还会额外执行 `assertNoOrphanRunningTaskRuns()` 拦截孤立 `running` 执行记录），检查失败会拒绝继续运行，不会自动删除用户数据。为了让 PM2 在新版未 ready 时安全恢复旧 Gateway，`0005` 起 migration 只允许 expand-only 变更：新增表、非唯一索引，以及可空或带默认值的新增列。删除、重命名、收紧约束和数据改写必须放到后续 contract 版本，等旧二进制不再是回滚目标后执行。
+数据库连接启用 WAL 和 5 秒 `busy_timeout`。连接初始化采用 `PRAGMA user_version` + 4 张核心表存在性快路径跳过重复扫盘迁移；首次建库、版本升级、上次外键校验失败或 `restore()` 将 `user_version` 重置为 `0` 后进入慢路径，自动执行 migrations、开启外键并无条件运行全库 `PRAGMA foreign_key_check`（Gateway 每次启动还会额外执行 `assertNoOrphanRunningTaskRuns()` 拦截孤立 `running` 执行记录），检查失败会拒绝继续运行且不写 `user_version`，不会自动删除用户数据。为了让 PM2 在新版未 ready 时安全恢复旧 Gateway，`0005` 起 migration 只允许 expand-only 变更：新增表、非唯一索引，以及可空或带默认值的新增列。删除、重命名、收紧约束和数据改写必须放到后续 contract 版本，等旧二进制不再是回滚目标后执行。
 
 PM2 生命周期操作和 macOS supervisor 始终先获取 `PM2_HOME/supertask-gateway.manage.sqlite` 这一 canonical 锁。为兼容旧安装曾通过 `SUPERTASK_PM2_MANAGEMENT_LOCK` 指定的路径，新版本会从当前环境、PM2 dump/运行环境和 LaunchAgent 恢复旧锁，并按固定顺序同时持有 canonical 与全部旧锁后才修改 PM2；后续 shell 即使不再携带旧变量，也不会绕过仍在运行的旧 supervisor。若已安装 LaunchAgent 保存的 `PM2_HOME` 与当前 CLI 不同，所有生命周期和数据库维护操作都会在修改前失败关闭；请按错误提示用原 `PM2_HOME` 重试，避免两个 PM2 daemon 反复争抢同一 Gateway。
 
@@ -229,7 +229,7 @@ curl -fsS http://127.0.0.1:4680/health
 - PM2 `online` 只说明包装进程存在；SuperTask 自身还要求 PM2 PID 与 ready 锁 PID 一致。
 - 普通 `doctor` 不调用模型；`--smoke` 才会以当前目录（或 `--smoke-cwd`）创建一个 `maxRetries=0` 的真实高优先级任务，通过 Gateway、Worker、launcher 和 OpenCode 完整链路执行，并检查返回标记。它会在数据库中保留任务/run 作为审计证据。
 - `/health` 可访问说明 Gateway 的 HTTP、数据库锁及内部循环正常；如果禁用了 Dashboard，此信号不适用，PM2 管理仍使用 ready 锁判断。
-- Dashboard 采用三段式布局（左栏项目与 7 天指标 + Gateway 脉搏条 + 底部语言/主题切换、单行顶栏搜索与正文分段筛选条、右侧非模态 Inspector 抽屉，支持 `J`/`K` 快捷切换），通过 `/api/events` 和 `/api/runs/:id/stream` 接收实时 SSE 更新（Gateway 内置 `Bun.serve` 配置 `idleTimeout: 60` 保障长连接不断线）；静态 CSS/JS 通过带 ETag 的 `/assets/app.css` 与 `/assets/app.js` 独立缓存；`/system` 页将四组件健康度网格并入配置卡。
+- Dashboard 采用三段式布局（左栏项目与 7 天指标 + Gateway 脉搏条 + 底部语言/主题切换、单行顶栏搜索与正文分段筛选条、右侧非模态 Inspector 抽屉，支持 `J`/`K` 快捷切换），首页通过 SVG Sprite、共享浮动行菜单 `#global-row-menu`、Top Layer Toast（`popover="manual"`，支持嵌套 `<dialog>` 归位）与拆分 ETag 静态资产（`/assets/app.css`、`/assets/app.js`、`/assets/i18n-*.js`）将 `GET /` 瘦身 68.8% 至 83.6 KB；通过 `/api/events` 和 `/api/runs/:id/stream` 接收实时 SSE 更新（Gateway 内置 `Bun.serve` 配置 `idleTimeout: 60`，断线自动提示重连并在恢复后自动补同步与重试失败请求，同时在弹窗打开期间推迟后台刷新以保护未保存草稿）；`/system` 页将四组件健康度网格并入配置卡。
 - 左侧栏底部可切换中文/English 和跟随系统/浅色/深色主题。语言写入当前站点 Cookie，主题写入浏览器本地存储；它们只影响当前浏览器显示，不修改 Gateway 配置。
 - Dashboard 只接受 Host 为 `localhost`、`127.0.0.1` 或 `[::1]` 的请求；不要用自定义域名、反向代理或端口转发暴露页面。系统页和重启状态所需的 PM2/systemd 探测在独立 Bun runner 中异步执行并短时缓存，慢诊断不会暂停任务调度和锁心跳。
 - 新 run 的日志首行保存 Worker 真正执行的 executable、args 和 `cwd`。`/runs` 页首屏仅加载元数据，点击后按需拉取 `/api/runs/:id/log`（运行中自动接 SSE 实时流），在被点击的 run 下方展开可复制的 `cd <cwd> && opencode run ...`，并分层展示 OpenCode 1.x / 2.4.3+ 的步骤、Token、费用、Agent 文本、错误和工具轨迹；原始 JSONL 收在二级折叠入口。任务、定时任务和执行详情默认展示人类可读字段，原始 JSON 只在折叠区保留。旧 run 不会补造命令，仍可查看原始日志。

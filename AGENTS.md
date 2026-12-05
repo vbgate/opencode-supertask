@@ -21,7 +21,8 @@ Gateway ─ Worker + Scheduler + Watchdog + Dashboard
 - Worker 先启动等待握手的 launcher，持久化 launcher PID 后才通过参数数组执行 `opencode run [--standalone] --agent <task.agent> --format json [-m <model>] [--variant <variant>] <task.prompt>`（版本形态见上条）；新 run 使用 `gated-v3-token-guardian`，每 run UUID 必须同时写入 `task_runs.locked_by` 和 launcher argv。launcher 只能在整个受管进程组排空后通过不传递给 OpenCode 的 IPC 发回绑定 UUID 的证明；无证明退出必须隔离，不得结算或释放批次。退出码决定成功或失败，Gateway 统一写任务状态和执行记录。Unix 独立进程组只能证明仍属于该组的进程排空，不得描述为任意后代的整树退出证明；主动调用 `setsid()` 或以 detached/daemon 方式离组的进程必须自行管理。Windows 在引入 Job Object 前必须拒绝启动 Worker，不得退回不完整的父子 PID 扫描。
 - Worker 校验 drain proof 后必须通过同一 IPC 回送绑定 UUID 的确认，launcher 收件后才退出；不得依赖旧 Bun 不可靠的 `process.send` callback。最低支持 Bun 1.1.45，发布前必须在本地或已授权的受控环境用该版本真实执行构建后的 launcher IPC smoke test。
 - 进程组排空后的结算失败不得立即释放内存所有权或丢失已知退出结果；Gateway 存活时必须保持任务、批次和心跳并重试，停机时也必须用完整 shutdown grace 继续结算，只有宽限期耗尽后才可停止持有并交给 Watchdog。
-- Worker 启动的受管 OpenCode 进程设置 `SUPERTASK_MANAGED_RUN=1`；该上下文必须拒绝 `supertask_upgrade`，避免升级流程删除并等待承载自己的 Gateway。升级只能从外部 CLI 或非队列 OpenCode 会话发起。
+- Worker 启动的受管 OpenCode 进程设置 `SUPERTASK_MANAGED_RUN=1`；该上下文必须同时拒绝 `supertask_upgrade` 与插件初始化阶段的 `ensureGateway()` 自动替换，避免升级或插件加载删除承载自己的宿主 Gateway。`supertask_logs` 必须通过单条联表 SQL 原子完成 `cwd` 授权与日志读取（防跨项目 Oracle 与并发 `restore()` TOCTOU）；热会话对 `ready` 且版本为 `NULL` 或漂移的 Gateway 必须 fail-closed，同版本修复不锁死当前会话。升级只能从外部 CLI 或非队列 OpenCode 会话发起。
+- launcher 启动目标可执行文件与 `ps` 探测必须捕获同步 `spawn` 异常（兼容 Bun 1.1.45 同步 `ENOENT` 及受限 `EPERM`），被忽略的 `SIGPIPE` 终止不得返回退出码 0；Linux `/proc` 排空扫描遇 `ENOENT`/`ESRCH` 竞态必须重扫稳定，兜底 `ps -axo` 同样校验 `sawSelf`。
 - pm2 是可选守护层：仅显式运行 `supertask install` 时允许安装；插件加载不得静默安装全局依赖。前台运行使用 `supertask gateway`。
 
 ## 技术栈
@@ -57,9 +58,10 @@ bun run dev -- db check  # 检查数据库完整性与业务统计
 
 - 数据库默认位于 `~/.local/share/opencode/tasks.db`；测试或隔离运行通过 `SUPERTASK_DB_PATH` 覆盖。
 - 配置文件位于 `~/.config/opencode/supertask.json`，默认值在 `src/gateway/config.ts`。
-- 数据库初始化时启用 WAL、创建 `gateway_lock` 并自动执行 `drizzle/` migrations。
+- 数据库初始化时启用 WAL、创建 `gateway_lock` 并自动执行 `drizzle/` migrations：`PRAGMA user_version` 精确匹配且 4 张核心表均存在时走冷启动快路径；慢路径（新库、升级、上次外键失败或 `restore()` 重置 `user_version = 0`）必须无条件执行 `PRAGMA foreign_key_check`，通过后才写回 `user_version`。
+- `TaskService.dashboardOverview()` 进程内缓存基于 `WeakMap<Database>` + `BEGIN DEFERRED` 同读快照 `PRAGMA data_version` / `total_changes()` + `next7dExpirySec`，外层事务内不读写缓存；`countRunning()` 与 `dashboardOverview()` 必须包含 `tasks.status IS NULL` 且存在活跃 running run 的记录；`batchIdMatchCondition()` 在 UTF-8 库走窄空白码点区间，在非 UTF-8 库自动回退。
 - 从 `0005` 起 migration 必须遵循 expand/contract 并保持 N-1 二进制兼容：只允许新增表、非唯一索引，以及可空或带默认值的新增列。删除、重命名、收紧约束和数据改写必须延后到旧版本不再是自动回滚目标后执行；测试会拒绝破坏该约束的 SQL。
-- Gateway 用 SQLite `BEGIN IMMEDIATE` + `gateway_lock` 保证单实例；进程身份必须同时识别直接 Gateway 入口与公开的 `supertask gateway`/CLI 入口。Dashboard 默认只监听 `127.0.0.1:4680`。
+- Gateway 用 SQLite `BEGIN IMMEDIATE` + `gateway_lock` 保证单实例（`loadConfig()` 前置于 `acquireLock()`，避免坏配置占锁）；进程身份必须同时识别直接 Gateway 入口与公开的 `supertask gateway`/CLI 入口；锁心跳仅对 `SQLITE_BUSY`/`SQLITE_LOCKED` 瞬态错误在陈旧阈值内允许有限重试，锁行丢失或锁表缺失/损坏等致命错误必须立即自停。Dashboard 默认只监听 `127.0.0.1:4680`。
 - Gateway 启动前必须先运行 `assertNoOrphanRunningTaskRuns()` 拦截失去父任务的孤立 `running` `task_runs`，再完成恢复收敛、Scheduler 初始化和 Dashboard 绑定（内置 `Bun.serve` 必须配置 `idleTimeout >= 60` 防止 SSE 10s 强断），最后才启动 Watchdog 与 Worker，并把包版本与 `gateway_lock.ready_at` 一起写入；PM2 `online` 不能单独作为就绪依据，进程 PID、版本和运行作用域必须匹配新鲜 ready 锁。
 - Gateway 内部通过 `GatewayEventBus`（`src/gateway/events.ts`）驱动零轮询空等唤醒、全局 SSE（`/api/events`）与单 run 实时日志 SSE（`/api/runs/:id/stream`，配合按需 `/api/runs/:id/log` 与 `POST /api/internal/wake`）。`supertask logs --follow` 连接 SSE 前必须经 `/health` 核对目标进程 `pid`、`dbPath` 与 `lock.readyAt` 均匹配本库新鲜 ready `gateway_lock`，并在 `/api/runs/:id/stream` 请求上原子附带 `expectedPid`/`expectedReadyAt`/`expectedDb` 校验，不匹配或未收到 `done` 提前断流时回退本库轮询，杜绝跨实例/备份库串读与提前退出。
 - PM2 替换已有 Gateway 前必须先用保存的运行环境验证管理命令可执行，并用目标 Gateway 环境真实执行 `opencode --version`；若 OpenCode 不可执行，或新旧进程无法共用同一可回滚的 PM2 管理路径，必须在删除旧进程前失败关闭。

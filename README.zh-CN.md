@@ -114,8 +114,10 @@ flowchart LR
 | `TaskService.claimNext()`（含写事务） | 5,157.94 ms | **0.336 ms** | **15,351x** |
 | `TaskRunService.listMeta({ limit: 50 })` | 188.46 ms | **0.224 ms** | **841x** |
 | `TaskService.list({ activeExecution })` | 51.70 ms | **0.076 ms** | **680x** |
+| `Dashboard SSR GET /`（首页 HTML 体积） | 268.1 KB | **83.6 KB**（Sprite + 共享菜单 + 拆分 i18n） | 体积 **-68.8%** |
 | `Dashboard SSR GET /runs` | 188.46 ms（634.9 KB） | **4.94 ms（105.6 KB）** | **38.2x**（体积 **-83.4%**） |
-| `initDb()` 盘上库重开 | 24.70 ms | **0.429 ms** | **57.6x** |
+| `TaskService.dashboardOverview()`（缓存命中） | ~50 ms 冷聚合 | **~0.04 ms**（同快照事务缓存） | 热命中 **1,000x+** |
+| `initDb()` 盘上库重开（`PRAGMA user_version` 快路径） | 24.70 ms | **0.429 ms** | **57.6x** |
 | 入队 → OpenCode 启动延迟（`pollIntervalMs=1000`） | ~500 ms 平均 / 1,000 ms 最坏 | **33 ms**（轮询空等归零） | **~15x** 端到端 |
 | CLI 入口体积（`dist/cli/index.js`）与 `--version` | 992.3 KB / 28.9 ms | **181.1 KB / 17.6 ms** | 体积 **-81.7%** / 启动 **-39%** |
 

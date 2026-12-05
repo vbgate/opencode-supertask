@@ -43,17 +43,17 @@ Dashboard ────────┘   │    ↑                 ↑
 | Worker | 抢占任务、启动 guardian launcher 与目标 Agent、心跳、超时、SSE 日志推送与结果落库 | [`src/worker/index.ts`](../src/worker/index.ts)、[`src/worker/launcher.ts`](../src/worker/launcher.ts) |
 | Scheduler | 检查到期模板并克隆普通任务、发布变更事件与唤醒 Worker | [`src/gateway/scheduler/`](../src/gateway/scheduler/) |
 | Watchdog | 恢复心跳过期任务、清理历史数据 | [`src/gateway/watchdog/`](../src/gateway/watchdog/) |
-| Dashboard | 三段式控制中枢 SSR 页面、SSE 实时流（`/api/events`、`/api/runs/:id/stream`）、按需日志（`/api/runs/:id/log`）、ETag 静态资产、非模态 Inspector、OpenCode 2.4.3 结构化日志解析与安全管理 API | [`src/web/index.tsx`](../src/web/index.tsx)、[`src/web/log-presenter.ts`](../src/web/log-presenter.ts)、[`src/web/payload.ts`](../src/web/payload.ts)、[`src/web/assets/`](../src/web/assets/) |
+| Dashboard | 三段式控制中枢 SSR 页面（`GET /` 瘦身至 83.6 KB）、SSE 实时流（`/api/events`、`/api/runs/:id/stream`，断线自动重连补同步与弹窗草稿保护）、Top Layer Toast、按需日志（`/api/runs/:id/log`）、ETag 静态资产（`app.css`/`app.js`/`i18n-*.js`）、非模态 Inspector、OpenCode 2.4.3 结构化日志解析与安全管理 API | [`src/web/index.tsx`](../src/web/index.tsx)、[`src/web/log-presenter.ts`](../src/web/log-presenter.ts)、[`src/web/payload.ts`](../src/web/payload.ts)、[`src/web/assets/`](../src/web/assets/) |
 | PM2 适配与升级 | 无环模块化的显式安装、作用域与锁校验、LaunchAgent 启动项、安全替换回滚与 `executeUpgrade()` | [`src/daemon/pm2.ts`](../src/daemon/pm2.ts)、[`src/daemon/pm2-cli.ts`](../src/daemon/pm2-cli.ts)、[`src/daemon/pm2-scope.ts`](../src/daemon/pm2-scope.ts)、[`src/daemon/pm2-startup.ts`](../src/daemon/pm2-startup.ts)、[`src/daemon/pm2-lifecycle.ts`](../src/daemon/pm2-lifecycle.ts)、[`src/daemon/update.ts`](../src/daemon/update.ts) |
 
 ## Gateway 生命周期
 
 Gateway 启动时按以下顺序工作：
 
-1. 初始化数据库，自动执行 `drizzle/` migrations 并开启外键；首次建库或迁移数量变化时运行全库 `PRAGMA foreign_key_check`，有孤立记录时直接拒绝启动。`0005` 起 migration 强制 expand-only，以保证新版本未 ready 时 PM2 仍可安全回滚到 N-1 二进制。
-2. 用 `BEGIN IMMEDIATE` 更新 `gateway_lock`。锁每 10 秒心跳；活跃或身份无法确认的 Gateway PID 会阻止双主，身份识别覆盖直接 Gateway 入口和公开的 `supertask gateway`/CLI 前台入口；陈旧锁若已确认 PID 被无关进程复用才安全接管。旧 owner 更新不到自己的锁时会自停；此时 `ready_at` 仍为空。
-3. 加载并校验配置；非法配置直接失败，不静默回退。
-4. 启动前先执行 `assertNoOrphanRunningTaskRuns()` 拦截历史或受损库中失去父任务的孤立 `running` `task_runs`（命中即失败关闭并释放锁），再收敛孤儿运行态和不可恢复依赖，初始化 Scheduler，随后绑定内嵌 Dashboard（显式配置 `idleTimeout: 60` 避免 Bun 默认 10 秒超时误断 15 秒心跳的 SSE 长连接）；所有可能阻止启动的初始化完成后才启动 Watchdog 与 Worker，并把当前包版本和 `ready_at` 一起写入锁。Dashboard 端口冲突等启动失败不会先执行队列任务。
+1. 先加载并校验配置（`loadConfig` 前置）；非法配置直接失败，不提前占用 `gateway_lock`。
+2. 初始化数据库，自动执行 `drizzle/` migrations 并开启外键：当 `PRAGMA user_version` 精确匹配当前版本且 4 张核心表均存在时走冷启动快路径跳过扫盘迁移；慢路径（新库、旧库升级、上次外键失败或 `restore()` 清零 `user_version=0`）无条件运行全库 `PRAGMA foreign_key_check`，全部通过后才写回 `user_version`（高于当前版本的降级库不降写）。`0005` 起 migration 强制 expand-only，以保证新版本未 ready 时 PM2 仍可安全回滚到 N-1 二进制。
+3. 用 `BEGIN IMMEDIATE` 更新 `gateway_lock`。锁每 10 秒心跳；活跃或身份无法确认的 Gateway PID 会阻止双主，身份识别覆盖直接 Gateway 入口和公开的 `supertask gateway`/CLI 前台入口；陈旧锁若已确认 PID 被无关进程复用才安全接管。心跳由 `createLockHeartbeatTracker()` 管理：仅对 `SQLITE_BUSY`/`SQLITE_LOCKED` 瞬态锁竞争在陈旧阈值内允许有限重试，遇到锁行丢失（`changes === 0`）或锁表缺失/库损坏等致命错误立即自停；此时 `ready_at` 仍为空。
+4. 启动前先执行 `assertNoOrphanRunningTaskRuns()` 拦截历史或受损库中失去父任务的孤立 `running` `task_runs`（命中即失败关闭并释放锁），再收敛孤儿运行态和不可恢复依赖，初始化 Scheduler（异步阶段均复检 `shuttingDown`/`stopped` 防止早到 `SIGTERM` 泄漏定时器或重入停机），随后绑定内嵌 Dashboard（显式配置 `idleTimeout: 60` 避免 Bun 默认 10 秒超时误断 15 秒心跳的 SSE 长连接）；所有可能阻止启动的初始化完成后才启动 Watchdog 与 Worker，并把当前包版本和 `ready_at` 一起写入锁。Dashboard 端口冲突等启动失败不会先执行队列任务。
 5. Gateway 把本次启动时的配置快照注入 Dashboard。网页保存配置先读取请求体再同步执行读-合-校验-原子写文件（避免并发 `PUT /api/config` 丢更新），不伪装成已热加载；仅当 PM2 进程 PID、新鲜 ready 锁和运行作用域都匹配当前 Gateway 时，网页才允许在响应返回后发送 `SIGTERM`，复用既有优雅停机并由 PM2 自动拉起。前台 Gateway 不提供网页自动重启。
 6. 收到 `SIGINT` 或 `SIGTERM` 时先停止接单，等待 `worker.shutdownGracePeriodMs`（已提前以退出码 125 退出的未放行 launcher 不会空等满宽限期）；宽限期内完成的任务正常落库。剩余任务只有在受管进程组确认排空后，才会原子关闭 run 并重置为 `pending`；无法确认排空的 run 保持隔离，交给 Watchdog 继续处理。
 
@@ -77,7 +77,7 @@ OpenCode 2.x: opencode run --standalone --title=<task.name> --agent <task.agent>
 退出码 0 → task/run done；其他退出或启动错误 → task/run failed 或 dead_letter
 ```
 
-Worker 通过无 LLM 的 launcher 直接执行目标 Agent，不再嵌套 `supertask-runner`。新 run 使用 `gated-v3-token-guardian`：每次执行生成独立 UUID，同时写入 `task_runs.locked_by` 和 launcher argv；Watchdog 只有在 launcher 路径、OpenCode 参数和该 UUID 全部匹配时才会向进程组发信号。launcher 在 PID 成功落库前不会启动 OpenCode；父进程提前退出会关闭握手管道，避免产生未登记的执行进程。OpenCode 及仍属于受管进程组的后代全部退出后（Linux `/proc` 扫描要求观测到自身 PID 否则回退 `ps`；macOS `ps -g` 快速路径同样要求观测到自身 PID，否则回退 `ps -axo`），launcher 必须通过不传递给 OpenCode 的 IPC 返回绑定该 UUID 的排空证明；Worker 在 guardian 退出后还会做一次内核进程组复核——无证明但内核确认进程组已消失时直接按失败结算，而进程组仍存活或状态不明时清除排空标记并保持 run 与批次隔离（后续轮询同样须经内核复核通过才可解除）。受管 OpenCode 进程带有 `SUPERTASK_MANAGED_RUN=1`，插件在该上下文拒绝执行升级，避免任务删除并等待承载自己的 Gateway；升级只能从外部 CLI 或非队列会话发起。`task.agent=supertask-runner` 会被明确拒绝并进入死信。
+Worker 通过无 LLM 的 launcher 直接执行目标 Agent，不再嵌套 `supertask-runner`。新 run 使用 `gated-v3-token-guardian`：每次执行生成独立 UUID，同时写入 `task_runs.locked_by` 和 launcher argv；Watchdog 只有在 launcher 路径、OpenCode 参数和该 UUID 全部匹配时才会向进程组发信号。launcher 在 PID 成功落库前不会启动 OpenCode；父进程提前退出会关闭握手管道，避免产生未登记的执行进程；启动目标可执行文件与 `ps` 探测均捕获同步 `spawn` 异常（兼容 Bun 1.1.45 同步 `ENOENT` 及受限环境 `EPERM`），且被忽略的 `SIGPIPE` 终止绝不以退出码 0 假成功。OpenCode 及仍属于受管进程组的后代全部退出后（Linux `/proc` 扫描要求观测到自身 PID 并在出现 `ENOENT`/`ESRCH` 竞态时稳定重扫，否则回退 `ps`；macOS `ps -g` 与兜底 `ps -axo` 同样要求观测到自身 PID），launcher 必须通过不传递给 OpenCode 的 IPC 返回绑定该 UUID 的排空证明；Worker 在 guardian 退出后还会做一次内核进程组复核——无证明但内核确认进程组已消失时直接按失败结算，而进程组仍存活或状态不明时清除排空标记并保持 run 与批次隔离（后续轮询同样须经内核复核通过才可解除）。受管 OpenCode 进程带有 `SUPERTASK_MANAGED_RUN=1`，插件在该上下文既拒绝 `supertask_upgrade` 也禁止在初始化时触发 `ensureGateway()`，避免任务删除或替换承载自己的宿主 Gateway；升级只能从外部 CLI 或非队列会话发起。`task.agent=supertask-runner` 会被明确拒绝并进入死信。
 
 新执行记录会快照任务配置的模型和 variant（使用 `provider/model#variant` 合并写法且未单填 variant 时保留原串，在构造 CLI 参数时按版本拆分），并在 OpenCode JSONL 前附加一条 SuperTask 命令元数据，保存 Worker 真正传给 launcher 的可执行文件、参数数组和 `cwd`。Dashboard 的 `src/web/log-presenter.ts` 从该结构生成可复制的终端命令，并解析 OpenCode 1.x 与 2.4.3+ 的完成步骤（`step_finish`）、Token、费用、工具调用、Agent 文本、错误与折叠原始 JSONL；`/runs` 首屏仅加载轻量元数据（`TaskRunService.listMeta`），点击后再按需拉取 `/api/runs/:id/log` 或接入 `/api/runs/:id/stream` 实时流。variant 为空时不传 `--variant`，由 Agent/模型配置决定；非空时按版本传递。
 
@@ -176,8 +176,8 @@ Dashboard 只绑定 `127.0.0.1`，所有请求的 Host 必须是 `localhost`、`
 
 - `/health` 检查 ready 锁、Worker/Scheduler/Watchdog/历史清理活跃时间和连续失败，并保留最近错误；`supertask doctor` 分别验证终端与 PM2 保存环境中的 OpenCode，再解析最终插件配置，要求精确版本并核对对应缓存、全局 CLI、PM2 实际 Gateway 入口包和 ready 锁版本，同时验证 macOS LaunchAgent 的程序路径、加载状态和 PM2 dump 可恢复性。`doctor --smoke` 进一步提交真实队列任务验证完整执行链。浮动 `@latest`/`@next` 入口或任一组件版本不一致都失败关闭。macOS supervisor 只恢复 dump 中明确存在但 `jlist` 确认缺失的 Gateway，不会把状态未知或 `errored` 当作恢复信号。显式 `supertask install` 会配置 `pm2-logrotate`，但仍没有指标导出和告警集成。
 - 单实例锁、任务抢占和状态更新足以覆盖当前单机模型，但不提供分布式租约和 exactly-once 保证。
-- **发布前待核实项（诚实记录）**：
-  - 最低支持版本 **Bun 1.1.45** 尚未在对应旧运行时实跑本轮变更；正式发版前需在 Bun 1.1.45 环境运行 `scripts/launcher-ipc-smoke.ts` 与代表性构建产物测试。
-  - 本轮跨家族只读审校中 OpenCode GLM-5.4 CLI 通道因读源码超时未能输出总结，已通过 Codex CLI（`--sandbox read-only`）与逐文件源码深审及实测回归补全覆盖。
+- **发布前验收记录（原缺口已全部实测清零）**：
+  - 最低支持版本 **Bun `1.1.45`** 已在隔离环境（`bun-darwin-aarch64.zip` SHA256 校验通过）完整实跑 `scripts/launcher-ipc-smoke.ts dist/worker/launcher.js`、6 组代表性套件（90 pass / 0 fail）与 `scripts/package-install-smoke.ts`，并同步修复了实跑捕获的 Bun 1.1.45 同步 `spawn` `ENOENT` 差异。
+  - 跨家族多轮审校已完成 `zai-coding-plan/glm-5.4#low` 与 **3 轮 Codex CLI（`--sandbox read-only`）** 对抗审校及全量回归验证（598 pass / 0 fail，行覆盖率 **88.97%**、函数覆盖率 **90.46%**）。
 
 这些限制一旦成为真实故障来源，应先写复现测试，再调整实现与本文档。

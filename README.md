@@ -114,8 +114,10 @@ Benchmarked on the same 10K-task / 50K-run on-disk SQLite database before and af
 | `TaskService.claimNext()` (immediate tx) | 5,157.94 ms | **0.336 ms** | **15,351x** |
 | `TaskRunService.listMeta({ limit: 50 })` | 188.46 ms | **0.224 ms** | **841x** |
 | `TaskService.list({ activeExecution })` | 51.70 ms | **0.076 ms** | **680x** |
+| `Dashboard SSR GET /` (homepage HTML) | 268.1 KB | **83.6 KB** (Sprite + shared menu + split i18n) | **-68.8%** HTML |
 | `Dashboard SSR GET /runs` | 188.46 ms (634.9 KB) | **4.94 ms (105.6 KB)** | **38.2x** (**-83.4%** HTML) |
-| `initDb()` DB reopen | 24.70 ms | **0.429 ms** | **57.6x** |
+| `TaskService.dashboardOverview()` (cache hit) | ~50 ms cold aggregate | **~0.04 ms** (single-snapshot cache) | **1,000x+** warm hit |
+| `initDb()` DB reopen (`PRAGMA user_version` fast-path) | 24.70 ms | **0.429 ms** | **57.6x** |
 | Enqueue → OpenCode launch (`pollIntervalMs=1000`) | ~500 ms avg / 1,000 ms worst | **33 ms** (zero poll wait) | **~15x** end-to-end |
 | CLI bundle (`dist/cli/index.js`) & `--version` | 992.3 KB / 28.9 ms | **181.1 KB / 17.6 ms** | **-81.7%** size / **-39%** startup |
 
