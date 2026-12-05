@@ -690,6 +690,7 @@ tbody tr.row-active {
 }
 .menu-dropdown.menu-floating {
   position: fixed; right: auto; top: 0; left: 0; z-index: 160;
+  max-height: calc(100vh - 16px); overflow-y: auto;
 }
 .menu-item {
   height: 30px; padding: 0 9px; border: 0; border-radius: 6px;

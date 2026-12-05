@@ -150,6 +150,10 @@ export async function runDoctorSmoke(options: DoctorSmokeOptions): Promise<Docto
     await wakeGateway('doctor:smoke-cancel', { dbPath: DB_FILE_PATH });
     const latestAfterCancel = cancelled ?? await TaskService.getById(task.id);
     const latestRun = await TaskRunService.getLatestByTaskId(task.id);
+    if (cancelled === null) {
+        const settledAfterRace = evaluateSnapshot(latestAfterCancel, latestRun);
+        if (settledAfterRace) return settledAfterRace;
+    }
     return {
         ok: false,
         taskId: task.id,

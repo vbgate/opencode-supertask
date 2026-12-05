@@ -1,7 +1,7 @@
 interface SemanticVersion {
-    major: number;
-    minor: number;
-    patch: number;
+    major: bigint;
+    minor: bigint;
+    patch: bigint;
     prerelease: string[];
 }
 
@@ -13,9 +13,9 @@ function parseSemanticVersion(version: string): SemanticVersion | null {
         return null;
     }
     return {
-        major: Number(match[1]),
-        minor: Number(match[2]),
-        patch: Number(match[3]),
+        major: BigInt(match[1]),
+        minor: BigInt(match[2]),
+        patch: BigInt(match[3]),
         prerelease,
     };
 }
@@ -26,7 +26,7 @@ export function compareSemanticVersions(left: string, right: string): number | n
     if (!a || !b) return null;
 
     for (const key of ['major', 'minor', 'patch'] as const) {
-        if (a[key] !== b[key]) return a[key] - b[key];
+        if (a[key] !== b[key]) return a[key] < b[key] ? -1 : 1;
     }
     if (a.prerelease.length === 0 || b.prerelease.length === 0) {
         if (a.prerelease.length === b.prerelease.length) return 0;
@@ -44,7 +44,11 @@ export function compareSemanticVersions(left: string, right: string): number | n
 
         const leftNumeric = /^\d+$/.test(leftIdentifier);
         const rightNumeric = /^\d+$/.test(rightIdentifier);
-        if (leftNumeric && rightNumeric) return Number(leftIdentifier) - Number(rightIdentifier);
+        if (leftNumeric && rightNumeric) {
+            const leftBig = BigInt(leftIdentifier);
+            const rightBig = BigInt(rightIdentifier);
+            return leftBig < rightBig ? -1 : leftBig > rightBig ? 1 : 0;
+        }
         if (leftNumeric !== rightNumeric) return leftNumeric ? -1 : 1;
         return leftIdentifier < rightIdentifier ? -1 : 1;
     }

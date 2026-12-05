@@ -133,7 +133,7 @@ export function renderTasksView(params: TasksViewParams): { title: string; topba
 
     const renderFacetOption = (value: string, selected: boolean) => {
         const escaped = esc(value);
-        const valueAttr = /\s{2,}/.test(value) ? ` value="${escaped}"` : '';
+        const valueAttr = /(?:^\s|\s$|\s{2,}|[\t\n\r\f\v])/.test(value) ? ` value="${escaped}"` : '';
         return `<option${valueAttr}${selected ? ' selected' : ''}>${escaped}</option>`;
     };
 

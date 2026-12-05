@@ -119,6 +119,57 @@ console.log(JSON.stringify({ expected: EXPECTED_SCHEMA_USER_VERSION, firstUv, mi
         expect(parsed.missingTable).toBeNull();
         expect(parsed.restoredUv).toBe(journal.entries.length);
     });
+
+    test('外键失败后第二次打开依然拒绝且不写 user_version，空库伪造 user_version 不会跳过建表', () => {
+        const dir = mkdtempSync(join(tmpdir(), 'supertask-uv-guard-'));
+        const orphanDbPath = join(dir, 'orphan-fk.db');
+        const spoofedDbPath = join(dir, 'spoofed-empty.db');
+
+        const script = `
+import { Database } from 'bun:sqlite';
+import { EXPECTED_SCHEMA_USER_VERSION, migrateSqliteDatabase } from ${JSON.stringify(join(process.cwd(), 'src/core/db/index.ts'))};
+
+// 1) 已迁移库被写入孤立已完成 task_runs 后重置 user_version=0，连续两次打开都必须拒绝且不写 user_version
+const orphanDb = new Database(${JSON.stringify(orphanDbPath)});
+migrateSqliteDatabase(orphanDb);
+orphanDb.exec('PRAGMA foreign_keys = OFF;');
+orphanDb.exec("INSERT INTO task_runs (id, task_id, status) VALUES (99, 999999, 'done')");
+orphanDb.exec('PRAGMA user_version = 0;');
+let firstErr = null;
+let secondErr = null;
+try { migrateSqliteDatabase(orphanDb); } catch (e) { firstErr = e.message; }
+try { migrateSqliteDatabase(orphanDb); } catch (e) { secondErr = e.message; }
+const orphanUv = orphanDb.query('PRAGMA user_version').get().user_version;
+orphanDb.close();
+
+// 2) 空库硬设 user_version = EXPECTED_SCHEMA_USER_VERSION 不得跳过建表
+const spoofedDb = new Database(${JSON.stringify(spoofedDbPath)});
+spoofedDb.exec('PRAGMA user_version = ' + EXPECTED_SCHEMA_USER_VERSION);
+migrateSqliteDatabase(spoofedDb);
+const tableCount = spoofedDb.query("SELECT count(*) AS c FROM sqlite_master WHERE type = 'table' AND name IN ('gateway_lock','tasks','task_runs','task_templates')").get().c;
+spoofedDb.close();
+
+console.log(JSON.stringify({ firstErr, secondErr, orphanUv, tableCount }));
+`;
+        try {
+            const output = execFileSync(process.execPath, ['-e', script], {
+                cwd: process.cwd(),
+                encoding: 'utf8',
+            });
+            const parsed = JSON.parse(output.trim()) as {
+                firstErr: string | null;
+                secondErr: string | null;
+                orphanUv: number;
+                tableCount: number;
+            };
+            expect(parsed.firstErr).toContain('孤立关联记录');
+            expect(parsed.secondErr).toContain('孤立关联记录');
+            expect(parsed.orphanUv).toBe(0);
+            expect(parsed.tableCount).toBe(4);
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
 });
 
 describe('并发首次打开数据库', () => {

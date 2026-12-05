@@ -61,6 +61,15 @@ function getAppliedMigrationCount(sqliteDb: Database): number | null {
     return row ? Number(row.count) : 0;
 }
 
+const REQUIRED_CORE_TABLES = ['gateway_lock', 'tasks', 'task_runs', 'task_templates'] as const;
+
+function hasRequiredCoreTables(sqliteDb: Database): boolean {
+    const row = sqliteDb.query(
+        "SELECT count(*) AS count FROM sqlite_master WHERE type = 'table' AND name IN ('gateway_lock', 'tasks', 'task_runs', 'task_templates')",
+    ).get() as { count?: number } | null;
+    return Number(row?.count ?? 0) === REQUIRED_CORE_TABLES.length;
+}
+
 function readSchemaUserVersion(sqliteDb: Database): number {
     const row = sqliteDb.query('PRAGMA user_version;').get() as { user_version?: number } | null;
     return Number(row?.user_version ?? 0);
@@ -68,24 +77,25 @@ function readSchemaUserVersion(sqliteDb: Database): number {
 
 export function migrateSqliteDatabase(sqliteDb: Database): ReturnType<typeof drizzle> {
     const currentUserVersion = readSchemaUserVersion(sqliteDb);
-    if (currentUserVersion === EXPECTED_SCHEMA_USER_VERSION) {
+    if (currentUserVersion === EXPECTED_SCHEMA_USER_VERSION && hasRequiredCoreTables(sqliteDb)) {
         return drizzle(sqliteDb, { schema });
     }
 
     ensureGatewayLock(sqliteDb);
-    const beforeCount = getAppliedMigrationCount(sqliteDb);
     const drizzleDb = drizzle(sqliteDb, { schema });
     migrate(drizzleDb, { migrationsFolder: getMigrationsFolder() });
     sqliteDb.exec('PRAGMA foreign_keys = ON;');
-    const afterCount = getAppliedMigrationCount(sqliteDb);
-    if (beforeCount === null || afterCount !== beforeCount) {
-        const violations = sqliteDb.query('PRAGMA foreign_key_check;').all();
-        if (violations.length > 0) {
-            throw new Error(`检测到 ${violations.length} 条孤立关联记录，请先修复数据再启动`);
-        }
+    const violations = sqliteDb.query('PRAGMA foreign_key_check;').all();
+    if (violations.length > 0) {
+        throw new Error(`检测到 ${violations.length} 条孤立关联记录，请先修复数据再启动`);
     }
-    // 仅当数据库处于当前精确版本（非 N+1 降级库）时标记 user_version，供后续冷启动快速跳过扫盘迁移。
-    if (afterCount === EXPECTED_SCHEMA_USER_VERSION && currentUserVersion <= EXPECTED_SCHEMA_USER_VERSION) {
+    const afterCount = getAppliedMigrationCount(sqliteDb);
+    // 仅当数据库处于当前精确版本（非 N+1 降级库）、核心表齐全且外键校验通过时标记 user_version，供后续冷启动快速跳过扫盘迁移。
+    if (
+        afterCount === EXPECTED_SCHEMA_USER_VERSION
+        && hasRequiredCoreTables(sqliteDb)
+        && currentUserVersion <= EXPECTED_SCHEMA_USER_VERSION
+    ) {
         sqliteDb.exec(`PRAGMA user_version = ${EXPECTED_SCHEMA_USER_VERSION};`);
     }
     return drizzleDb;

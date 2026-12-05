@@ -180,4 +180,36 @@ describe('doctor real smoke task', () => {
             error: null,
         });
     });
+
+    test('超时后调用 cancel 时任务恰好刚 done 返回 null，应评估真实终态而非返回“已请求取消”', async () => {
+        const marker = 'RACE_CANCEL_DONE_MARKER';
+        const originalCancel = TaskService.cancel;
+        let injected = false;
+        TaskService.cancel = async (id, options) => {
+            if (!injected) {
+                injected = true;
+                await TaskService.start(id);
+                const run = await TaskRunService.create({ taskId: id, status: 'running' });
+                await TaskService.completeRun(id, run.id, JSON.stringify({
+                    type: 'text',
+                    part: { type: 'text', text: marker },
+                }));
+            }
+            return originalCancel.call(TaskService, id, options);
+        };
+        try {
+            const result = await runDoctorSmoke({
+                agent: 'build',
+                cwd: process.cwd(),
+                timeoutMs: 1_000,
+                marker,
+                pollIntervalMs: 1_500,
+            });
+            expect(result.ok).toBe(true);
+            expect(result.status).toBe('done');
+            expect(result.error).toBeNull();
+        } finally {
+            TaskService.cancel = originalCancel;
+        }
+    });
 });

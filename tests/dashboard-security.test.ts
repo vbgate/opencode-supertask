@@ -22,6 +22,8 @@ import {
 } from '../src/gateway/health';
 import { clearDashboardGatewayDiagnosticCache } from '../src/web/gateway-diagnostic';
 import { gatewayEvents } from '../src/gateway/events';
+import { APP_JS } from '../src/web/assets/client';
+import { APP_CSS } from '../src/web/assets/styles';
 
 describe('Dashboard 安全边界', () => {
     let testDb: ReturnType<typeof setupTestDb>;
@@ -1580,5 +1582,23 @@ describe('Dashboard 安全边界', () => {
         expect(tbodyMatch![1]).toContain(`title="${'B'.repeat(240)}"`);
         expect(tbodyMatch![1]).not.toContain('B'.repeat(241));
         expect(tbodyMatch![1]).not.toContain('title="短提示词"');
+    });
+
+    test('Round 3 Web 边界：单 Tab 批次输出显式 value、弹窗草稿保护与嵌套 dialog Toast 归位', async () => {
+        const cwd = process.cwd();
+        await TaskService.add({
+            name: '含单Tab批次任务',
+            agent: 'build',
+            prompt: '测试单 Tab 批次不被 option 文本折叠成空格',
+            cwd,
+            batchId: '甲\t乙',
+        });
+        const html = await (await dashboardApp.request(`http://localhost/?cwd=${encodeURIComponent(cwd)}`)).text();
+        expect(html).toContain('<option value="甲\t乙">甲\t乙</option>');
+
+        expect(APP_JS).toContain('bindToastReturnOnDialogClose');
+        expect(APP_JS).toContain('deferredBackgroundRefresh');
+        expect(APP_JS).toContain('scheduleSseResyncRetry');
+        expect(APP_CSS).toContain('max-height: calc(100vh - 16px); overflow-y: auto;');
     });
 });

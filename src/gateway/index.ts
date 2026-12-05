@@ -143,6 +143,12 @@ export interface LockHeartbeatTracker {
     record(result: LockHeartbeatResult, now?: number): 'ok' | 'retry' | 'lost';
 }
 
+const TRANSIENT_LOCK_HEARTBEAT_ERROR_PATTERN = /\b(SQLITE_BUSY|SQLITE_LOCKED)\b|database is locked|database table is locked/i;
+
+export function isTransientLockHeartbeatError(error?: string): boolean {
+    return typeof error === 'string' && TRANSIENT_LOCK_HEARTBEAT_ERROR_PATTERN.test(error);
+}
+
 export function createLockHeartbeatTracker(
     options: {
         maxTransientErrors?: number;
@@ -163,6 +169,9 @@ export function createLockHeartbeatTracker(
                 return 'ok';
             }
             if (result.status === 'lost') {
+                return 'lost';
+            }
+            if (!isTransientLockHeartbeatError(result.error)) {
                 return 'lost';
             }
             consecutiveTransientErrors += 1;

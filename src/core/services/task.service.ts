@@ -232,13 +232,37 @@ const LEADING_BATCH_WHITESPACE_RANGES: ReadonlyArray<readonly [string, string]> 
     ['\ufeff', '\uff00'], // U+FEFF
 ];
 
+const sqliteUtf8EncodingCache = new WeakMap<Database, boolean>();
+
+function isUtf8SqliteDatabase(sqlite: Database): boolean {
+    const cached = sqliteUtf8EncodingCache.get(sqlite);
+    if (cached !== undefined) return cached;
+    const row = sqlite.query('PRAGMA encoding').get() as { encoding?: string } | null;
+    const isUtf8 = (row?.encoding ?? 'UTF-8').toUpperCase() === 'UTF-8';
+    sqliteUtf8EncodingCache.set(sqlite, isUtf8);
+    return isUtf8;
+}
+
 /**
  * 兼顾索引性能与历史未规范空白 batch_id 兼容：
  * 等值分支直接命中 tasks_batch_status_idx(batch_id, status)；
- * 遗留带尾随/前导空白分支拆为精确前缀与空白码点区间，全走覆盖索引极窄范围点查，
- * 彻底避免全扫所有非空 batch_id，同时 100% 兼容全部 ASCII 与 Unicode 空白字符。
+ * UTF-8 数据库（默认）将遗留带尾随/前导空白分支拆为精确前缀与空白码点区间，全走覆盖索引极窄范围点查；
+ * UTF-16LE/BE 数据库因 BINARY 字节序不同于码点序，自动回退安全覆盖索引扫描，杜绝漏匹配。
  */
 function batchIdMatchCondition(normalizedBatchId: string): SQL {
+    if (!isUtf8SqliteDatabase(getSqlite())) {
+        return sql`${tasks.id} IN (
+            SELECT batch_exact.id FROM tasks AS batch_exact
+            WHERE batch_exact.batch_id = ${normalizedBatchId}
+            UNION ALL
+            SELECT batch_legacy.id FROM tasks AS batch_legacy
+            WHERE batch_legacy.batch_id IS NOT NULL
+              AND batch_legacy.batch_id <> ${normalizedBatchId}
+              AND length(batch_legacy.batch_id) > length(${normalizedBatchId})
+              AND trim(batch_legacy.batch_id, ${TASK_BATCH_TRIM_CHARACTERS}) = ${normalizedBatchId}
+        )`;
+    }
+
     const trailingAsciiUpper = `${normalizedBatchId}!`;
     const trailingUnicodeLower = `${normalizedBatchId}\u00a0`;
     const trailingUnicodeUpper = `${normalizedBatchId}\uff00`;
@@ -387,7 +411,7 @@ const COUNT_RUNNING_UNSCOPED_SQL = `
             SELECT count(DISTINCT r.task_id)
             FROM task_runs AS r
             INNER JOIN tasks AS t ON t.id = r.task_id
-            WHERE r.status = 'running' AND t.status <> 'running'
+            WHERE r.status = 'running' AND (t.status IS NULL OR t.status <> 'running')
         ) AS count
 `;
 
@@ -398,7 +422,7 @@ const COUNT_RUNNING_BY_CWD_SQL = `
             SELECT count(DISTINCT r.task_id)
             FROM task_runs AS r
             INNER JOIN tasks AS t ON t.id = r.task_id
-            WHERE r.status = 'running' AND t.status <> 'running' AND t.cwd = ?
+            WHERE r.status = 'running' AND (t.status IS NULL OR t.status <> 'running') AND t.cwd = ?
         ) AS count
 `;
 
@@ -410,7 +434,7 @@ const COUNT_RUNNING_LEGACY_CWD_SQL = `
             FROM task_runs AS r
             INNER JOIN tasks AS t ON t.id = r.task_id
             WHERE r.status = 'running'
-              AND t.status <> 'running'
+              AND (t.status IS NULL OR t.status <> 'running')
               AND (t.cwd IS NULL OR trim(t.cwd) = '')
         ) AS count
 `;
@@ -442,7 +466,7 @@ function buildCountRunningByBatchSql(cwdMode: 'none' | 'exact' | 'legacy'): stri
                 FROM task_runs AS r
                 INNER JOIN tasks AS t ON t.id = r.task_id
                 WHERE r.status = 'running'
-                  AND t.status <> 'running'
+                  AND (t.status IS NULL OR t.status <> 'running')
                   AND t.batch_id IS NOT NULL
                   AND t.batch_id > ''
                   AND trim(t.batch_id, ?) = ?
@@ -478,7 +502,7 @@ const DASHBOARD_OVERVIEW_EXTRA_ACTIVE_RUNS_SQL = `
     FROM task_runs AS r
     INNER JOIN tasks AS t ON t.id = r.task_id
     WHERE r.status = 'running'
-      AND t.status <> 'running'
+      AND (t.status IS NULL OR t.status <> 'running')
     GROUP BY t.cwd
 `;
 
@@ -1650,29 +1674,30 @@ export class TaskService {
 
         const cutoff7dSec = Math.floor(Date.now() / 1000) - 7 * 86_400;
         const sqlite = getSqlite();
-        const stamp = readSqliteMutationStamp(sqlite);
+        const insideOuterTransaction = sqlite.inTransaction;
         let cacheEntry = dashboardOverviewCache.get(sqlite);
         if (!cacheEntry) {
             cacheEntry = { writeEpoch: 0, snapshot: null };
             dashboardOverviewCache.set(sqlite, cacheEntry);
         }
 
-        let snapshot = cacheEntry.snapshot;
-        const cacheHit = snapshot !== null
-            && snapshot.dataVersion === stamp.dataVersion
-            && snapshot.totalChanges === stamp.totalChanges
-            && snapshot.writeEpoch === cacheEntry.writeEpoch
-            && cutoff7dSec >= snapshot.computedCutoff7dSec
-            && (snapshot.next7dExpirySec === null || cutoff7dSec <= snapshot.next7dExpirySec);
+        let snapshot: DashboardOverviewSnapshot | null = null;
+        if (!insideOuterTransaction) {
+            const stamp = readSqliteMutationStamp(sqlite);
+            const cached = cacheEntry.snapshot;
+            const cacheHit = cached !== null
+                && cached.dataVersion === stamp.dataVersion
+                && cached.totalChanges === stamp.totalChanges
+                && cached.writeEpoch === cacheEntry.writeEpoch
+                && cutoff7dSec >= cached.computedCutoff7dSec
+                && (cached.next7dExpirySec === null || cutoff7dSec <= cached.next7dExpirySec);
+            if (cacheHit) {
+                snapshot = cached;
+            }
+        }
 
-        if (!cacheHit) {
-            const statusRows = sqlite.query(DASHBOARD_OVERVIEW_BY_STATUS_SQL).all(
-                cutoff7dSec,
-                cutoff7dSec,
-                cutoff7dSec,
-                cutoff7dSec,
-                cutoff7dSec,
-            ) as Array<{
+        if (snapshot === null) {
+            let statusRows: Array<{
                 project_cwd: string | null;
                 task_status: string | null;
                 status_count: number;
@@ -1684,11 +1709,38 @@ export class TaskService {
                 duration_count_7d: number;
                 min_finished_7d: number | null;
             }>;
-
-            const extraActiveRows = sqlite.query(DASHBOARD_OVERVIEW_EXTRA_ACTIVE_RUNS_SQL).all() as Array<{
+            let extraActiveRows: Array<{
                 project_cwd: string | null;
                 extra_active: number;
             }>;
+            let snapshotStamp: { dataVersion: number; totalChanges: number } | null = null;
+            let snapshotWriteEpoch = cacheEntry.writeEpoch;
+
+            if (!insideOuterTransaction) {
+                sqlite.exec('BEGIN DEFERRED');
+            }
+            try {
+                // 在同一只读事务内先读 statusRows 固定 SQLite 读快照，再读 extraActiveRows 与 version stamp，
+                // 保证两段聚合和版本戳严格对应同一个读快照，不会跨事务拼装不一致统计。
+                statusRows = sqlite.query(DASHBOARD_OVERVIEW_BY_STATUS_SQL).all(
+                    cutoff7dSec,
+                    cutoff7dSec,
+                    cutoff7dSec,
+                    cutoff7dSec,
+                    cutoff7dSec,
+                ) as typeof statusRows;
+                extraActiveRows = sqlite.query(DASHBOARD_OVERVIEW_EXTRA_ACTIVE_RUNS_SQL).all() as typeof extraActiveRows;
+                if (!insideOuterTransaction) {
+                    snapshotStamp = readSqliteMutationStamp(sqlite);
+                    snapshotWriteEpoch = cacheEntry.writeEpoch;
+                    sqlite.exec('COMMIT');
+                }
+            } catch (error) {
+                if (!insideOuterTransaction && sqlite.inTransaction) {
+                    try { sqlite.exec('ROLLBACK'); } catch {}
+                }
+                throw error;
+            }
 
             const globalStats = emptyDashboardStats();
             const legacyStats = emptyDashboardStats();
@@ -1822,11 +1874,10 @@ export class TaskService {
                 });
             }
 
-            const postStamp = readSqliteMutationStamp(sqlite);
             snapshot = {
-                dataVersion: postStamp.dataVersion,
-                totalChanges: postStamp.totalChanges,
-                writeEpoch: cacheEntry.writeEpoch,
+                dataVersion: snapshotStamp?.dataVersion ?? -1,
+                totalChanges: snapshotStamp?.totalChanges ?? -1,
+                writeEpoch: snapshotWriteEpoch,
                 computedCutoff7dSec: cutoff7dSec,
                 next7dExpirySec,
                 global: globalStats,
@@ -1836,7 +1887,9 @@ export class TaskService {
                 byCwdStats,
                 sortedProjects,
             };
-            cacheEntry.snapshot = snapshot;
+            if (!insideOuterTransaction && snapshotStamp !== null) {
+                cacheEntry.snapshot = snapshot;
+            }
         }
 
         const resolvedScoped = options.legacyCwd

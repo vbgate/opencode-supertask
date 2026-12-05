@@ -310,6 +310,19 @@ export function removeMacLaunchAgent(): void {
     rmSync(path, { force: true });
 }
 
+export function systemdUnitMatchesPm2Home(unitContent: string, expectedPm2Home: string): boolean {
+    const normalizedExpected = resolve(expectedPm2Home);
+    const envAssignPattern = /(?<![A-Za-z0-9_])PM2_HOME=(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"']+))/g;
+    let match: RegExpExecArray | null;
+    while ((match = envAssignPattern.exec(unitContent)) !== null) {
+        const rawValue = (match[1] ?? match[2] ?? match[3] ?? "").trim();
+        if (rawValue && resolve(rawValue) === normalizedExpected) {
+            return true;
+        }
+    }
+    return false;
+}
+
 export function isLinuxStartupConfigured(
     env: NodeJS.ProcessEnv = process.env,
     cwd = process.cwd(),
@@ -334,7 +347,7 @@ export function isLinuxStartupConfigured(
     });
     if (contents.status !== 0) return false;
     const expectedPm2Home = runtimeScope({ cwd, env }).pm2Home;
-    if (!contents.stdout.includes("resurrect") || !contents.stdout.includes(expectedPm2Home)) {
+    if (!contents.stdout.includes("resurrect") || !systemdUnitMatchesPm2Home(contents.stdout, expectedPm2Home)) {
         return false;
     }
     try {

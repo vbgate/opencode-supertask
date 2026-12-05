@@ -11,6 +11,7 @@ import { TaskService, type EditableTaskUpdate, type TaskCloneOverrides } from "@
 import { TaskRunService } from "@core/services/task-run.service";
 import { TaskTemplateService } from "@core/services/task-template.service";
 import { DB_FILE_PATH, getDb, sqlite } from "@core/db";
+import { MANAGED_RUN_ENV, MANAGED_RUN_ENV_VALUE } from "@core/launch-protocol";
 import { parseDuration } from "@core/duration";
 import { compareSemanticVersions } from "@core/semver";
 import { getPackageVersion } from "@core/package-version";
@@ -77,12 +78,15 @@ function ensureInit() {
         try {
             const currentReady = readyGatewayVersion();
             if (
-                currentReady.version !== null
-                && currentReady.version !== expectedVersion
-                && (currentReady.fresh || !shouldAttemptGatewayReplacement(expectedVersion, currentReady.version))
+                (currentReady.fresh && currentReady.version !== expectedVersion)
+                || (
+                    currentReady.version !== null
+                    && currentReady.version !== expectedVersion
+                    && !shouldAttemptGatewayReplacement(expectedVersion, currentReady.version)
+                )
             ) {
                 _initialized = false;
-                _writeBlockedReason = `Gateway 版本 ${currentReady.version} 与当前插件 ${expectedVersion} 不一致；请重启 OpenCode 或显式执行 supertask upgrade`;
+                _writeBlockedReason = `Gateway 版本 ${currentReady.version ?? "unknown"} 与当前插件 ${expectedVersion} 不一致；请重启 OpenCode 或显式执行 supertask upgrade`;
             }
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
@@ -121,6 +125,17 @@ function ensureInit() {
         const message = error instanceof Error ? error.message : String(error);
         _writeBlockedReason = `Gateway 版本校验失败: ${message}`;
         console.error("[supertask] Gateway version check failed:", message);
+        return;
+    }
+
+    if (process.env[MANAGED_RUN_ENV] === MANAGED_RUN_ENV_VALUE) {
+        // Worker 托管的 OpenCode 子进程严禁触发 PM2 Gateway 替换，否则会杀掉正在承载自身的宿主 Gateway。
+        if (initialReady.fresh) {
+            _writeBlockedReason = `受管任务上下文检测到宿主 Gateway 版本 ${initialReady.version ?? "unknown"} 与当前插件 ${expectedVersion} 不一致，已阻止自动替换 Gateway`;
+        } else {
+            _writeBlockedReason = null;
+            _initialized = true;
+        }
         return;
     }
 
@@ -790,17 +805,14 @@ const TOOLS = {
                 const tailChars = args.tail_chars ?? DEFAULT_LOGS_TAIL_CHARS;
 
                 if (args.runId !== undefined) {
-                    const runOwner = sqlite.prepare(
-                        "SELECT task_id FROM task_runs WHERE id = ?",
-                    ).get(args.runId) as { task_id: number } | undefined;
-                    if (!runOwner) return JSON.stringify({ error: "Run not found" });
-                    const owner = await TaskService.getById(runOwner.task_id, { cwd: context.directory });
-                    if (!owner) return JSON.stringify({ error: "Run not found" });
-                    if (args.id !== undefined && runOwner.task_id !== args.id) {
+                    const slice = await TaskRunService.getLogById(args.runId, {
+                        tailLines,
+                        cwd: context.directory,
+                    });
+                    if (!slice) return JSON.stringify({ error: "Run not found" });
+                    if (args.id !== undefined && slice.taskId !== args.id) {
                         return JSON.stringify({ error: "Run does not belong to the specified task" });
                     }
-                    const slice = await TaskRunService.getLogById(args.runId, { tailLines });
-                    if (!slice) return JSON.stringify({ error: "Run not found" });
 
                     const capped = slice.log.length > tailChars;
                     return JSON.stringify({
@@ -819,7 +831,11 @@ const TOOLS = {
 
                 const latestMeta = (await TaskRunService.getLatestMetaByTaskIds([task.id], { includePreview: false })).get(task.id);
                 if (latestMeta) {
-                    const slice = await TaskRunService.getLogById(latestMeta.id, { tailLines });
+                    const slice = await TaskRunService.getLogById(latestMeta.id, {
+                        tailLines,
+                        cwd: context.directory,
+                        taskId: task.id,
+                    });
                     if (slice) {
                         const capped = slice.log.length > tailChars;
                         return JSON.stringify({
@@ -976,21 +992,27 @@ const TOOLS = {
                             message: `SuperTask 已是最新版本 ${result.targetVersion}，Gateway 未重启。`,
                         });
                     case "upgraded":
-                        _initialized = false;
-                        _upgradedTargetVersion = result.after;
-                        _writeBlockedReason = `SuperTask 已升级到 ${result.after}，当前会话仍运行旧版插件 ${currentVersion}；请重启 OpenCode 后再写入队列`;
+                        if (result.after !== currentVersion) {
+                            _initialized = false;
+                            _upgradedTargetVersion = result.after;
+                            _writeBlockedReason = `SuperTask 已升级到 ${result.after}，当前会话仍运行旧版插件 ${currentVersion}；请重启 OpenCode 后再写入队列`;
+                        }
                         return JSON.stringify({
                             success: true,
                             before: result.before,
                             after: result.after,
                             restarted: result.restarted,
                             cli: result.cli,
-                            message: `SuperTask 已从 ${result.before ?? "unknown"} 升级到 ${result.after}，Gateway 已重启，全局 CLI 已同步或本机未安装 CLI。请重启 opencode 以加载新版插件。`,
+                            message: result.after !== currentVersion
+                                ? `SuperTask 已从 ${result.before ?? "unknown"} 升级到 ${result.after}，Gateway 已重启，全局 CLI 已同步或本机未安装 CLI。请重启 opencode 以加载新版插件。`
+                                : `SuperTask ${result.after} 已完成同步修复。`,
                         });
                     case "partial":
-                        _initialized = false;
-                        _upgradedTargetVersion = result.after;
-                        _writeBlockedReason = `SuperTask 已升级到 ${result.after}，当前会话仍运行旧版插件 ${currentVersion}；请重启 OpenCode 后再写入队列`;
+                        if (result.after !== currentVersion) {
+                            _initialized = false;
+                            _upgradedTargetVersion = result.after;
+                            _writeBlockedReason = `SuperTask 已升级到 ${result.after}，当前会话仍运行旧版插件 ${currentVersion}；请重启 OpenCode 后再写入队列`;
+                        }
                         return JSON.stringify({
                             success: false,
                             partial: true,

@@ -71,6 +71,8 @@ export interface TaskRunLogOptions {
     tailChars?: number;
     offset?: number;
     limit?: number;
+    cwd?: string;
+    taskId?: number;
 }
 
 export interface TaskRunLogSlice {
@@ -364,17 +366,37 @@ export class TaskRunService {
         id: number,
         options: TaskRunLogOptions = {},
     ): Promise<TaskRunLogSlice | null> {
-        const row = await db
-            .select({
-                id: taskRuns.id,
-                taskId: taskRuns.taskId,
-                status: taskRuns.status,
-                sessionId: taskRuns.sessionId,
-                log: taskRuns.log,
-            })
-            .from(taskRuns)
-            .where(eq(taskRuns.id, id))
-            .get();
+        const selection = {
+            id: taskRuns.id,
+            taskId: taskRuns.taskId,
+            status: taskRuns.status,
+            sessionId: taskRuns.sessionId,
+            log: taskRuns.log,
+        };
+        const row = options.cwd !== undefined
+            ? await db
+                .select(selection)
+                .from(taskRuns)
+                .innerJoin(tasks, eq(taskRuns.taskId, tasks.id))
+                .where(
+                    options.taskId !== undefined
+                        ? and(
+                            eq(taskRuns.id, id),
+                            eq(tasks.cwd, options.cwd),
+                            eq(taskRuns.taskId, options.taskId),
+                        )
+                        : and(eq(taskRuns.id, id), eq(tasks.cwd, options.cwd)),
+                )
+                .get()
+            : await db
+                .select(selection)
+                .from(taskRuns)
+                .where(
+                    options.taskId !== undefined
+                        ? and(eq(taskRuns.id, id), eq(taskRuns.taskId, options.taskId))
+                        : eq(taskRuns.id, id),
+                )
+                .get();
         if (!row) return null;
 
         const fullLog = row.log ?? '';

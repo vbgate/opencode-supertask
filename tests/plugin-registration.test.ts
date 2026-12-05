@@ -499,12 +499,12 @@ console.log(output);
         const runB = await TaskRunService.create({ taskId: taskB.id, status: 'running' });
         await TaskService.completeRun(taskB.id, runB.id, 'TOP_SECRET_LOG_CONTENT');
 
-        // 监控 TaskRunService.getLogById 确认跨项目拒绝前不会读大日志
+        // 监控 TaskRunService.getLogById 确认传入当前项目 cwd 做单查询原子过滤，绝不读出跨项目日志
         const originalGetLogById = TaskRunService.getLogById;
-        let getLogCalled = false;
-        TaskRunService.getLogById = async (...args) => {
-            getLogCalled = true;
-            return originalGetLogById.apply(TaskRunService, args);
+        const observedCwds: Array<string | undefined> = [];
+        TaskRunService.getLogById = async (id, options) => {
+            observedCwds.push(options?.cwd);
+            return originalGetLogById.call(TaskRunService, id, options);
         };
         try {
             // 传入项目 B 的 runId 和任意错误 id，必须与不存在的 runId 一致返回 "Run not found"，消除 Oracle
@@ -514,7 +514,7 @@ console.log(output);
             expect(probeWrongId.error).toBe('Run not found');
             expect(probeRightId.error).toBe('Run not found');
             expect(probeMissing.error).toBe('Run not found');
-            expect(getLogCalled).toBe(false);
+            expect(observedCwds).toEqual([ctxA.directory, ctxA.directory, ctxA.directory]);
         } finally {
             TaskRunService.getLogById = originalGetLogById;
         }
@@ -824,5 +824,86 @@ console.log(output);
         expect(statusAll.total).toBeGreaterThanOrEqual(1);
         expect(JSON.parse(await hooks.tool!.supertask_cancel.execute({ id: 999_999 }, ctx)))
             .toEqual({ error: 'Task not found or cannot be cancelled' });
+    });
+
+    test('Round 3 加固：受管任务初始化不触发替换宿主 Gateway、热会话拦截 version=NULL、同版本修复不锁死会话', async () => {
+        const { sqlite } = setupTestDb();
+        const currentVersion = getPackageVersion();
+        const now = Date.now();
+        const ctx = { directory: process.cwd() } as unknown as Parameters<NonNullable<Awaited<ReturnType<typeof SuperTaskPlugin>>['tool']>['supertask_add']['execute']>[1];
+
+        // 1) SUPERTASK_MANAGED_RUN=1 受管上下文初始化时即使宿主 Gateway 版本落后也绝不调用 ensureGateway 杀掉宿主
+        const prevManaged = process.env.SUPERTASK_MANAGED_RUN;
+        let ensureGatewayCalled = false;
+        try {
+            process.env.SUPERTASK_MANAGED_RUN = '1';
+            sqlite.query(
+                'INSERT OR REPLACE INTO gateway_lock (id, pid, acquired_at, heartbeat_at, ready_at, version) VALUES (1, 123, ?, ?, ?, ?)',
+            ).run(now, now, now, '0.0.1');
+            setPluginDepsForTest({
+                ensureGateway: () => {
+                    ensureGatewayCalled = true;
+                    return { ok: true, action: 'started' };
+                },
+            });
+            const managedHooks = await SuperTaskPlugin({} as never);
+            await managedHooks.config!({} as never);
+            expect(ensureGatewayCalled).toBe(false);
+            const blocked = JSON.parse(await managedHooks.tool!.supertask_add.execute(
+                { name: '受管版本不一致', agent: 'build', prompt: 'p' },
+                ctx,
+            )) as { error?: string };
+            expect(blocked.error).toContain('已阻止自动替换 Gateway');
+        } finally {
+            if (prevManaged === undefined) delete process.env.SUPERTASK_MANAGED_RUN;
+            else process.env.SUPERTASK_MANAGED_RUN = prevManaged;
+            resetPluginInitStateForTest();
+        }
+
+        // 2) 热会话中 ready_at 新鲜但 version 被置为 NULL 时必须 fail-closed 拦截写入
+        sqlite.query(
+            'INSERT OR REPLACE INTO gateway_lock (id, pid, acquired_at, heartbeat_at, ready_at, version) VALUES (1, 123, ?, ?, ?, ?)',
+        ).run(now, now, now, currentVersion);
+        const hotHooks = await SuperTaskPlugin({} as never);
+        await hotHooks.config!({} as never);
+        sqlite.query('UPDATE gateway_lock SET version = NULL WHERE id = 1').run();
+        const blockedNullVer = JSON.parse(await hotHooks.tool!.supertask_add.execute(
+            { name: '空版本拦截', agent: 'build', prompt: 'p' },
+            ctx,
+        )) as { error?: string };
+        expect(blockedNullVer.error).toContain('Gateway 版本 unknown');
+
+        // 3) 同版本修复（仅补装/同步全局 CLI，result.after === currentVersion）不永久锁死本会话
+        resetPluginInitStateForTest();
+        sqlite.query(
+            'INSERT OR REPLACE INTO gateway_lock (id, pid, acquired_at, heartbeat_at, ready_at, version) VALUES (1, 123, ?, ?, ?, ?)',
+        ).run(now, now, now, currentVersion);
+        setPluginDepsForTest({
+            executeUpgrade: () => ({
+                status: 'upgraded',
+                targetVersion: currentVersion,
+                before: currentVersion,
+                after: currentVersion,
+                restarted: false,
+                cli: {
+                    installed: true,
+                    executable: '/usr/local/bin/supertask',
+                    packageDir: '/usr/local/lib/node_modules/opencode-supertask',
+                    version: currentVersion,
+                    packageManager: 'npm',
+                    action: 'updated',
+                },
+            }),
+        });
+        const repairHooks = await SuperTaskPlugin({} as never);
+        await repairHooks.config!({} as never);
+        const repairOut = JSON.parse(await repairHooks.tool!.supertask_upgrade.execute({}, ctx)) as { success: boolean };
+        expect(repairOut.success).toBe(true);
+        const stillWritable = JSON.parse(await repairHooks.tool!.supertask_add.execute(
+            { name: '同版本修复后仍可写', agent: 'build', prompt: 'p' },
+            ctx,
+        )) as { id?: number; error?: string };
+        expect(stillWritable.error).toBeUndefined();
+        expect(stillWritable.id).toBeGreaterThan(0);
     });
 });

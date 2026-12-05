@@ -100,29 +100,42 @@ export function hasOtherProcessGroupMembersLinuxProc(
     const selfPid = deps.selfPid ?? process.pid;
     const readDir = deps.readProcDir ?? (() => readdirSync('/proc'));
     const readStat = deps.readProcStat ?? ((entry: string) => readFileSync(`/proc/${entry}/stat`, 'utf8'));
+    const maxStablePasses = 3;
     try {
-        const entries = readDir();
-        let sawSelf = false;
-        for (const entry of entries) {
-            if (!/^\d+$/.test(entry)) continue;
-            const pid = Number(entry);
-            let stat: string;
-            try {
-                stat = readStat(entry);
-            } catch {
-                continue;
+        for (let pass = 0; pass < maxStablePasses; pass += 1) {
+            const entries = readDir();
+            let sawSelf = false;
+            let sawStatRace = false;
+            for (const entry of entries) {
+                if (!/^\d+$/.test(entry)) continue;
+                const pid = Number(entry);
+                let stat: string;
+                try {
+                    stat = readStat(entry);
+                } catch (error) {
+                    const code = (error as NodeJS.ErrnoException | null)?.code;
+                    const msg = error instanceof Error ? error.message : String(error);
+                    // 目标 PID 在快照枚举后退出（ENOENT/ESRCH）时可能已派生新子进程，标记竞态触发稳定重扫；
+                    // 其他用户进程的权限错误（EACCES/EPERM）不属同组派生子进程，直接跳过。
+                    if (code === 'ENOENT' || code === 'ESRCH' || (!code && /\b(ENOENT|ESRCH)\b/.test(msg))) {
+                        sawStatRace = true;
+                    }
+                    continue;
+                }
+                if (pid === selfPid) {
+                    sawSelf = true;
+                    continue;
+                }
+                const closeParen = stat.lastIndexOf(')');
+                if (closeParen < 0) continue;
+                const fields = stat.slice(closeParen + 2).trim().split(/\s+/);
+                const processGroupId = Number(fields[2]);
+                if (processGroupId === selfPid) return true;
             }
-            if (pid === selfPid) {
-                sawSelf = true;
-                continue;
-            }
-            const closeParen = stat.lastIndexOf(')');
-            if (closeParen < 0) continue;
-            const fields = stat.slice(closeParen + 2).trim().split(/\s+/);
-            const processGroupId = Number(fields[2]);
-            if (processGroupId === selfPid) return true;
+            if (!sawSelf) return null;
+            if (!sawStatRace) return false;
         }
-        return sawSelf ? false : null;
+        return null;
     } catch {
         return null;
     }
@@ -142,9 +155,20 @@ export function runPsProbe(
     const timeoutMs = options.timeoutMs ?? GROUP_PROBE_TIMEOUT_MS;
     const maxOutputChars = options.maxOutputChars ?? MAX_PS_OUTPUT_CHARS;
     return new Promise((resolve) => {
-        const inspection = spawn(command, args, {
-            stdio: ['ignore', 'pipe', 'ignore'],
-        });
+        let inspection: ReturnType<typeof spawn>;
+        try {
+            inspection = spawn(command, args, {
+                stdio: ['ignore', 'pipe', 'ignore'],
+            });
+        } catch {
+            resolve(null);
+            return;
+        }
+        const stdout = inspection.stdout;
+        if (!stdout) {
+            resolve(null);
+            return;
+        }
         let output = '';
         let settled = false;
         const finish = (result: PsProbeResult) => {
@@ -158,8 +182,8 @@ export function runPsProbe(
             finish(null);
         }, timeoutMs);
 
-        inspection.stdout.setEncoding('utf8');
-        inspection.stdout.on('data', (chunk: string) => {
+        stdout.setEncoding('utf8');
+        stdout.on('data', (chunk: string) => {
             output += chunk;
             if (output.length <= maxOutputChars) return;
             inspection.kill('SIGKILL');

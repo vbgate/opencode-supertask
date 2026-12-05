@@ -329,7 +329,7 @@ export class DatabaseMaintenanceService {
                 if (!transactionCheck.ok) throw new Error('恢复后的数据库未通过完整性校验');
 
                 sqlite.exec('COMMIT');
-            invalidateDashboardOverviewCache(sqlite);
+                invalidateDashboardOverviewCache(sqlite);
                 committed = true;
             } catch (error) {
                 if (sqlite.inTransaction) sqlite.exec('ROLLBACK');

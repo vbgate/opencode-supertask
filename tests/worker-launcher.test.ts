@@ -88,8 +88,8 @@ describe('worker launcher 纯函数与可注入边界', () => {
         expect(await errPromise).toBe(false);
     });
 
-    test('hasOtherProcessGroupMembersLinuxProc 校验 sawSelf、括号进程名与 hidepid 兜底', () => {
-        // 仅有自身且含非数字条目、异常 stat 与读取失败条目 → false
+    test('hasOtherProcessGroupMembersLinuxProc 校验 sawSelf、括号进程名、ENOENT 竞态重扫与 hidepid 兜底', () => {
+        // 仅有自身且含非数字条目、异常 stat 与他用户 EACCES 条目 → false
         expect(hasOtherProcessGroupMembersLinuxProc({
             selfPid: 100,
             readProcDir: () => ['self', 'cpuinfo', '100', '101', '102', '103'],
@@ -97,9 +97,40 @@ describe('worker launcher 纯函数与可注入边界', () => {
                 if (pid === '100') return '100 (bun) S 1 100 100 0';
                 if (pid === '101') return '101 (other (proc)) S 1 999 999 0';
                 if (pid === '102') return '102 malformed_without_paren';
-                throw new Error('ENOENT');
+                const err = new Error('EACCES') as NodeJS.ErrnoException;
+                err.code = 'EACCES';
+                throw err;
             },
         })).toBe(false);
+
+        // 第一遍某进程退出抛出 ENOENT 且刚派生出同组新子进程，重扫必须捕获新子进程 → true
+        let scanPass = 0;
+        expect(hasOtherProcessGroupMembersLinuxProc({
+            selfPid: 100,
+            readProcDir: () => {
+                scanPass += 1;
+                return scanPass === 1 ? ['100', '103'] : ['100', '205'];
+            },
+            readProcStat: (pid) => {
+                if (pid === '100') return '100 (bun) S 1 100 100 0';
+                if (pid === '205') return '205 (forked-child) S 1 100 100 0';
+                const err = new Error('ENOENT') as NodeJS.ErrnoException;
+                err.code = 'ENOENT';
+                throw err;
+            },
+        })).toBe(true);
+
+        // 持续 ENOENT 无法稳定时必须 fail-closed 返回 null，不提前误判排空
+        expect(hasOtherProcessGroupMembersLinuxProc({
+            selfPid: 100,
+            readProcDir: () => ['100', '103'],
+            readProcStat: (pid) => {
+                if (pid === '100') return '100 (bun) S 1 100 100 0';
+                const err = new Error('ENOENT') as NodeJS.ErrnoException;
+                err.code = 'ENOENT';
+                throw err;
+            },
+        })).toBeNull();
 
         // 发现同 pgid 其他进程 → true
         expect(hasOtherProcessGroupMembersLinuxProc({

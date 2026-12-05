@@ -19,6 +19,7 @@ import {
     withGatewayMaintenance,
 } from '../src/daemon/pm2';
 import { superviseOnce } from '../src/daemon/pm2-supervisor';
+import { systemdUnitMatchesPm2Home } from '../src/daemon/pm2-startup';
 import { withExclusiveManagementLock } from '../src/daemon/management-lock';
 
 const dirs: string[] = [];
@@ -1537,5 +1538,14 @@ process.exit(0);
             .filter((call) => call[0] === 'start');
         // 只尝试启动一次 newEntry，绝不会回滚启动不存在的 oldEntry
         expect(starts.map((call) => call.at(-1))).toEqual([newEntry]);
+    });
+
+    test('systemdUnitMatchesPm2Home 精确匹配 PM2_HOME 路径，拒绝前缀误判如 /srv/pm2-old', () => {
+        const wrongUnit = '[Service]\nEnvironment=PM2_HOME=/srv/pm2-old\nExecStart=/usr/bin/pm2 resurrect\n';
+        expect(systemdUnitMatchesPm2Home(wrongUnit, '/srv/pm2')).toBe(false);
+        expect(systemdUnitMatchesPm2Home(wrongUnit, '/srv/pm2/')).toBe(false);
+
+        const rightUnit = '[Service]\nEnvironment="PM2_HOME=/srv/pm2/"\nExecStart=/usr/bin/pm2 resurrect\n';
+        expect(systemdUnitMatchesPm2Home(rightUnit, '/srv/pm2')).toBe(true);
     });
 });

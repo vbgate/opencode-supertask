@@ -2,6 +2,7 @@ import { describe, test, expect, beforeEach } from 'bun:test';
 import { setupTestDb } from './helpers/mock-db';
 import { TaskService } from '../src/core/services/task.service';
 import { TaskRunService } from '../src/core/services/task-run.service';
+import { compareSemanticVersions } from '../src/core/semver';
 
 let testDb: ReturnType<typeof setupTestDb>;
 
@@ -1791,6 +1792,36 @@ describe('TaskService', () => {
             expect(ovAfterRawSql.scoped.done).toBe(1);
             expect(ovAfterRawSql.projects.find((p) => p.cwd === cwdB)?.done7d).toBe(1);
             expect(ovAfterRawSql.projects.find((p) => p.cwd === cwdB)?.avgDurationMs7d).toBe(5000);
+        });
+
+        test('Round 3 边界：status=NULL 的活跃 run、外层事务回滚不污染缓存、大数预发布版本号比较', async () => {
+            const cwd = process.cwd();
+            // 1) 父任务 status 为 NULL 且存在 running run 时，activeExecution 与 countRunning 均必须计入
+            const inserted = testDb.sqlite.query(
+                "INSERT INTO tasks (name, agent, prompt, cwd, status) VALUES ('null-status-task', 'build', 'p', ?, NULL) RETURNING id",
+            ).get(cwd) as { id: number };
+            await TaskRunService.create({ taskId: inserted.id, status: 'running' });
+
+            const ovNull = await TaskService.dashboardOverview({ cwd });
+            expect(ovNull.global.activeExecution).toBe(1);
+            expect(ovNull.scoped.activeExecution).toBe(1);
+            expect(await TaskService.countRunning()).toBe(1);
+            expect(await TaskService.countRunning({ cwd })).toBe(1);
+
+            // 2) 外层事务内读取 dashboardOverview 后 ROLLBACK，缓存绝不被回滚数据污染
+            testDb.sqlite.exec('BEGIN');
+            testDb.sqlite.query(
+                "INSERT INTO tasks (name, agent, prompt, cwd, status) VALUES ('rolled-back', 'build', 'p', ?, 'pending')",
+            ).run(cwd);
+            const inTx = await TaskService.dashboardOverview({ cwd });
+            expect(inTx.global.total).toBe(2);
+            testDb.sqlite.exec('ROLLBACK');
+            const afterRollback = await TaskService.dashboardOverview({ cwd });
+            expect(afterRollback.global.total).toBe(1);
+
+            // 3) 超出 JS Number 精确整数范围的预发布数字标识仍精确比较
+            expect(compareSemanticVersions('1.0.0-9007199254740992', '1.0.0-9007199254740993')).toBe(-1);
+            expect(compareSemanticVersions('1.0.0-9007199254740993', '1.0.0-9007199254740992')).toBe(1);
         });
     });
 });

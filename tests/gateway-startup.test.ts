@@ -380,6 +380,10 @@ describe('Gateway 生命周期故障注入（进程内）', () => {
         // 明确丢锁（changes === 0）零容忍，立即停机
         const freshTracker = createLockHeartbeatTracker({ maxTransientErrors: 2, staleThresholdMs: 30_000, now: 1_000 });
         expect(freshTracker.record({ status: 'lost' }, 2_000)).toBe('lost');
+        // 非瞬态致命错误（如锁表消失或库损坏）零容忍，立即判失锁而非继续派发
+        const fatalTracker = createLockHeartbeatTracker({ maxTransientErrors: 2, staleThresholdMs: 30_000, now: 1_000 });
+        expect(fatalTracker.record({ status: 'error', error: 'no such table: gateway_lock' }, 2_000)).toBe('lost');
+        expect(fatalTracker.record({ status: 'error', error: 'database disk image is malformed' }, 3_000)).toBe('lost');
 
         // 2) 集成到 runGatewayMain：2 次瞬态异常后恢复不自杀，明确 lost 时才停机
         const sequence: Array<{ status: 'ok' | 'lost' | 'error'; error?: string }> = [

@@ -86,22 +86,32 @@ export const APP_JS = `
     }
   }
 
+  function bindToastReturnOnDialogClose(dialog, region) {
+    if (!dialog || dialog.tagName !== 'DIALOG' || dialog.dataset.toastCloseBound === '1') return;
+    dialog.dataset.toastCloseBound = '1';
+    dialog.addEventListener('close', function () {
+      delete dialog.dataset.toastCloseBound;
+      const nextParent = findTopModalDialog() || document.body;
+      if (region.parentElement !== nextParent) nextParent.appendChild(region);
+      if (nextParent.tagName === 'DIALOG') {
+        bindToastReturnOnDialogClose(nextParent, region);
+      }
+      if (region.childElementCount > 0 && typeof region.showPopover === 'function') {
+        try {
+          if (region.matches(':popover-open')) region.hidePopover();
+          region.showPopover();
+        } catch (_) {}
+      }
+    }, { once: true });
+  }
+
   function promoteToastRegion(region) {
     const targetParent = findTopModalDialog() || document.body;
     if (region.parentElement !== targetParent) {
       targetParent.appendChild(region);
-      if (targetParent.tagName === 'DIALOG') {
-        targetParent.addEventListener('close', function () {
-          const nextParent = findTopModalDialog() || document.body;
-          if (region.parentElement !== nextParent) nextParent.appendChild(region);
-          if (region.childElementCount > 0 && typeof region.showPopover === 'function') {
-            try {
-              if (region.matches(':popover-open')) region.hidePopover();
-              region.showPopover();
-            } catch (_) {}
-          }
-        }, { once: true });
-      }
+    }
+    if (targetParent.tagName === 'DIALOG') {
+      bindToastReturnOnDialogClose(targetParent, region);
     }
     if (typeof region.showPopover === 'function') {
       try {
@@ -332,24 +342,59 @@ export const APP_JS = `
     syncBatchBar();
   }
 
+  let deferredBackgroundRefresh = false;
+  let sseResyncPending = false;
+  let sseResyncRetryTimer = null;
+
+  function scheduleSseResyncRetry() {
+    if (!sseResyncPending || pageUnloading) return;
+    clearTimeout(sseResyncRetryTimer);
+    sseResyncRetryTimer = setTimeout(function () {
+      if (sseResyncPending) softRefresh();
+    }, 2000);
+  }
+
+  document.addEventListener('close', function (event) {
+    if (!deferredBackgroundRefresh) return;
+    const target = event.target;
+    if (!target || target.tagName !== 'DIALOG') return;
+    if (!document.querySelector('dialog[open]')) {
+      deferredBackgroundRefresh = false;
+      scheduleSoftRefresh();
+    }
+  }, true);
+
   async function softRefresh(targetUrl) {
     if (refreshInFlight) {
       refreshQueued = true;
-      return;
+      return false;
     }
     const url = targetUrl || location.href;
-    // Do not wipe dirty config form on /system during background SSE unless explicitly triggered
-    if (!targetUrl && location.pathname === '/system') {
-      const active = document.activeElement;
-      if (active && active.closest && active.closest('#config-form')) return;
+    // Do not wipe open modal dialogs/unsaved drafts or dirty config form during background SSE
+    if (!targetUrl) {
+      if (document.querySelector('dialog[open]')) {
+        deferredBackgroundRefresh = true;
+        return false;
+      }
+      if (location.pathname === '/system') {
+        const active = document.activeElement;
+        if (active && active.closest && active.closest('#config-form')) {
+          deferredBackgroundRefresh = true;
+          return false;
+        }
+      }
     }
+    deferredBackgroundRefresh = false;
     refreshInFlight = true;
     try {
       const response = await fetch(url, {
         headers: { 'X-SuperTask-Partial': '1' },
         cache: 'no-store',
       });
-      if (!response.ok) return;
+      if (!response.ok) {
+        if (sseResyncPending) scheduleSseResyncRetry();
+        return false;
+      }
       const html = await response.text();
       const doc = new DOMParser().parseFromString(html, 'text/html');
       const swapIds = ['sidebar-nav', 'sidebar-projects', 'gateway-pulse', 'page-content', 'task-project-data'];
@@ -373,6 +418,8 @@ export const APP_JS = `
           curNode.innerHTML = nextNode.innerHTML;
         }
       }
+      sseResyncPending = false;
+      clearTimeout(sseResyncRetryTimer);
       applySsePulseState();
       const nextTopbar = doc.getElementById('main-topbar');
       const curTopbar = document.getElementById('main-topbar');
@@ -397,7 +444,10 @@ export const APP_JS = `
       if (inspectorState.open && inspectorState.type === 'task' && inspectorState.id) {
         refreshInspectorOverviewIfOpen();
       }
+      return true;
     } catch (_) {
+      if (sseResyncPending) scheduleSseResyncRetry();
+      return false;
     } finally {
       refreshInFlight = false;
       if (refreshQueued) {
@@ -452,8 +502,9 @@ export const APP_JS = `
     if (globalSse) globalSse.close();
     globalSse = new EventSource('/api/events');
     globalSse.addEventListener('connected', function () {
-      const shouldResync = sseDisconnected;
+      const shouldResync = sseDisconnected || sseResyncPending;
       sseDisconnected = false;
+      if (shouldResync) sseResyncPending = true;
       applySsePulseState();
       if (shouldResync) scheduleSoftRefresh();
     });
@@ -578,11 +629,14 @@ export const APP_JS = `
     const menuW = menu.offsetWidth || 144;
     const menuH = menu.offsetHeight || 160;
     const margin = 8;
+    const maxMenuH = Math.max(40, window.innerHeight - margin * 2);
+    const effectiveH = Math.min(menuH, maxMenuH);
     const left = Math.max(margin, Math.min(window.innerWidth - menuW - margin, rect.right - menuW));
     let top = rect.bottom + 4;
-    if (top + menuH > window.innerHeight - margin && rect.top - menuH - 4 >= margin) {
-      top = rect.top - menuH - 4;
+    if (top + effectiveH > window.innerHeight - margin && rect.top - effectiveH - 4 >= margin) {
+      top = rect.top - effectiveH - 4;
     }
+    top = Math.max(margin, Math.min(top, window.innerHeight - effectiveH - margin));
     menu.style.left = Math.round(left) + 'px';
     menu.style.top = Math.round(top) + 'px';
   }
@@ -640,9 +694,12 @@ export const APP_JS = `
   });
   window.addEventListener('resize', closeAllMenus);
   window.addEventListener('scroll', function (event) {
-    if (activeMenuTrigger && event.target && event.target.id !== 'global-row-menu') {
-      closeAllMenus();
+    if (!activeMenuTrigger) return;
+    const target = event.target;
+    if (target && (target.id === 'global-row-menu' || (target.closest && target.closest('#global-row-menu')))) {
+      return;
     }
+    closeAllMenus();
   }, true);
 
   // Task actions
