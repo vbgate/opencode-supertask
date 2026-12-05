@@ -6,13 +6,35 @@ All notable user-facing changes are recorded here. This project follows semantic
 
 ### Added
 
-- OpenCode 2.x support alongside 1.x (1.2.20+). The plugin default export now carries both the 1.x `server` and the 2.x `setup` entry, so one package registers the same eight tools, project scoping, and system instruction in either runtime.
-- Workers detect the OpenCode major version before claiming work. On 2.x they run `opencode run --standalone` so the managed environment reaches the private server, and pass variants as `-m provider/model#variant`; `provider/model#variant` model strings also work on 1.x. Tasks that 2.x cannot express (a variant without a model) fail straight to `dead_letter` instead of silently dropping the variant.
-- The Dashboard catalog, `supertask doctor`, and `supertask upgrade` understand 2.x (`api agent.list`/`model.list`, `debug config` source arrays, `plugin add`, and the `npm/<spec>/<generation>` cache layout) and keep a single pinned plugin entry in both `plugin` and `plugins` config keys.
-- `scripts/opencode-compat-smoke.ts` verifies plugin registration, Gateway execution, session capture, and session resume against real OpenCode binaries with isolated XDG directories and a local fake model.
+- **OpenCode 2.x (tested through v2.4.3) support alongside 1.x (1.2.20+)**:
+  - The plugin default export carries both the 1.x `server` and the 2.x `setup` entry and now registers **12 native tools** (`add`, `next`, `status`, `retry`, `cancel`, `edit`, `clone`, `list`, `get`, `logs`, `schedule`, `upgrade`), all scoped to `context.directory` / `ctx.location.directory` while keeping `start`/`done`/`fail` strictly Gateway-owned. `supertask_clone` clears `dependsOn` by default unless explicitly specified.
+  - Workers detect the OpenCode major version before claiming work. On 2.x they invoke `opencode run --standalone --title=<name> ... -- <prompt>` (preventing `-`-prefixed titles or Markdown prompts from being parsed as flags) and pass variants via `-m provider/model#variant` (`provider/model#variant` also works on 1.x); variant-only tasks without a model fail fast to `dead_letter`.
+  - The Dashboard catalog, `supertask doctor`, and `supertask upgrade` understand 2.x (`api agent.list`/`model.list` with `enabled === false` filtering and 30s caching, `debug config` source arrays, `plugin add`, and `npm/<spec>/<generation>` cache layout).
+  - `scripts/opencode-compat-smoke.ts` verifies plugin registration, Gateway execution, `--title=`/`--` handling, session capture, and session resume against real OpenCode binaries with isolated XDG directories and a local fake model.
+- **100x+ SQLite Dispatch & Event-Driven Engine**:
+  - Added expand-only migration `drizzle/0009_little_weapon_omega.sql` (7 composite/covering indexes) and rewrote `claimNext`/`next` using a `MATERIALIZED` CTE + `COALESCE(retry_after, 0) <= ?` (`next()` 0.067 ms / 77,000x+, `claimNext()` 0.336 ms / 15,351x on a 10K-task / 50K-run DB).
+  - Added `GatewayEventBus` (`src/gateway/events.ts`) and loopback `POST /api/internal/wake` for zero-poll-wait dispatch (~33 ms p50 launch), global SSE (`/api/events`), and per-run live log SSE (`/api/runs/:id/stream`) with bounded ring-buffer replay.
+  - Added `TaskService.dashboardOverview()`, `TaskService.clone()`, `TaskService.cancelBatch()`, `TaskService.retryIds()`, `TaskService.deleteBatch()`, `TaskRunService.listMeta()`, and `TaskRunService.getLogById()`.
+- **Three-Pane Control Plane Dashboard**:
+  - Rebuilt Web Dashboard with a 244px project sidebar (7-day metrics + Gateway pulse), single-row topbar with segmented status strip and server-side search, non-modal right Inspector drawer (J/K keyboard navigation, dependency topology, live SSE log stream), multi-select batch actions, one-click clone, embedded 4-component health grid on `/system`, ETag-cached `/assets/app.css` & `/assets/app.js`, and OpenCode 2.4.3 structured log presentation (steps, tokens, cost, tool calls & errors).
+  - `/runs` now renders metadata-only first paint (-83.4% HTML, 38x faster SSR) and loads full logs on demand via `/api/runs/:id/log`.
+- **Expanded CLI & Lazy Loading**:
+  - Added `supertask logs [--id|--run-id] [--tail] [--follow]`, `supertask clone`, `supertask list --search/--agent/--template/--all`, `supertask add/edit --prompt-file`, and `supertask template edit/trigger`.
+  - Enabled tsup code-splitting and lazy command imports (`dist/cli/index.js` reduced from 992 KB to 181 KB, `-81.7%`; `--version` startup `-39%`) plus compact TTY human-readable output preserving JSON for non-TTY and `--json`.
+- **Daemon & Workflow Cleanup**:
+  - Split `src/daemon/pm2.ts` into acyclic `pm2-cli.ts`, `pm2-scope.ts`, `pm2-startup.ts`, and `pm2-lifecycle.ts`, extracted `executeUpgrade()`, removed unused `glob` dependency and ad-hoc `scripts/batch-translate.ts` / `scripts/reset-status.ts`, and removed `.github/workflows/ci.yml` (`publish.yml` remains release-only).
 
 ### Fixed
 
+- **Cross-family review & concurrency/SSE/security hardening (`deb6705`)**:
+  - Gateway embedded `Bun.serve` now configures `idleTimeout: 60`, preventing Bun's 10s default timeout from dropping idle SSE connections before the 15s keepalive.
+  - `GET /api/runs/:id/stream` re-checks SQLite when a subscription is not active in memory (`sub.finished` or DB-transitioned between read and subscribe), ensuring clients always receive `snapshot` + `done` and close cleanly.
+  - Linux `/proc` process-group scan in `src/worker/launcher.ts` requires observing `process.pid` (`sawSelf`) before trusting an empty scan (falling back to `ps` otherwise), and `WorkerEngine.handleChildClose()` re-verifies kernel process-tree absence after guardian exit.
+  - Gateway startup runs `assertNoOrphanRunningTaskRuns()` unconditionally before recovery, failing closed if legacy/corrupted DBs contain orphan `running` rows in `task_runs` with no parent task.
+  - `supertask logs --follow` verifies target Gateway `pid` and `lock.readyAt` via `/health` against the local fresh ready `gateway_lock` before connecting to SSE, preventing cross-instance log reads.
+  - Fixed Worker idle backoff shrinking intervals when `pollIntervalMs > 2500`, `PUT /api/config` concurrent lost-update window, shutdown stalling on already-exited unreleased launchers, cancel-vs-fail race emitting `status: 'failed'`, selection-order sensitivity in `cancelBatch`/`retryIds`, non-transactional two-step `TaskService.next()`, blank `cwd` accepted by `POST /api/tasks/:id/clone`, leaked `EventSource` handles during Dashboard soft refresh/fast collapse, retained references in evicted ring-buffer slots, contradictory/duplicated dual-rollback upgrade error text, and top-level `gateway.pm_cwd` fallback in legacy lock discovery.
+- Plugin `ensureInit()` no longer permanently locks out subsequent tool calls after a transient initialization failure.
+- `PUT /api/config` properly normalizes v1→v2 configs when persisting changes.
 - "Continue session" now copies reliably: the clipboard write starts inside the click (Safari and embedded browsers rejected the old write-after-fetch), falls back to `execCommand`, then to a pre-selected manual-copy dialog. The command now enters the run's directory and uses the exact OpenCode executable that ran it.
 - The Worker takes the session ID from the first top-level stdout event only, instead of rescanning a sliding output tail where subagent session IDs could overwrite it; stderr chunks no longer splice into stdout JSON lines.
 - Run logs now show OpenCode error events from both versions (structured `error` objects were previously dropped), and the reproducible command always comes from the first recorded metadata line.
@@ -37,6 +59,11 @@ All notable user-facing changes are recorded here. This project follows semantic
 - A failed Gateway replacement always attempts to restore the previous Gateway and reports every cleanup error alongside the original one; a new Gateway that becomes ready with a different version than the target is rolled back.
 - Processes opening a new or not-yet-migrated database at the same time (Gateway, plugin, CLI after an upgrade) no longer fail with `database is locked` or duplicate-migration errors.
 - `bun run package:smoke` understands npm 12's `npm pack --json` output.
+
+### Known Gaps & Pre-Release Notes
+
+- **Minimum Bun 1.1.45 runtime check**: Current verification ran on Bun 1.4.4; before cutting the next release, run `bun scripts/launcher-ipc-smoke.ts` and representative built-product tests on an actual Bun 1.1.45 runtime.
+- **Cross-family review note**: During this cycle's read-only dual-model review, the OpenCode GLM-5.4 CLI channel timed out while reading source files; coverage was completed via Codex CLI (`--sandbox read-only`) plus direct source audit and live reproduction tests.
 
 ## [0.1.41] - 2026-07-19
 

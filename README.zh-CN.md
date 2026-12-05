@@ -1,10 +1,9 @@
 # SuperTask
 
-<p align="center"><strong>排得上、定得准、失败能重试、执行有记录。</strong></p>
+<p align="center"><strong>OpenCode 本地自治 Agent 任务编排与控制中枢 — 排得上、定得准、看得见、可恢复。</strong></p>
 
 <p align="center">
   <a href="https://www.npmjs.com/package/opencode-supertask"><img alt="npm 版本" src="https://img.shields.io/npm/v/opencode-supertask.svg"></a>
-  <a href="https://github.com/vbgate/opencode-supertask/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/vbgate/opencode-supertask/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://opensource.org/licenses/MIT"><img alt="MIT 许可证" src="https://img.shields.io/badge/License-MIT-yellow.svg"></a>
 </p>
 
@@ -12,9 +11,9 @@
   <a href="https://github.com/vbgate/opencode-supertask#readme">English</a> | <strong>简体中文</strong>
 </p>
 
-SuperTask 把一次性的 `opencode run` 变成可持续运行的 Agent 工作系统：持久化任务队列、定时调度、自动重试、并发控制、安全取消、执行历史和本地 Web 控制台，一套全有。
+SuperTask 是面向 OpenCode Agent 的本地**自治任务编排与控制中枢（Autonomous Task Control Plane）**。它把一次性的 `opencode run` 升级为可持续运行的事件驱动 Agent 作业系统：持久化 SQLite WAL 队列、定时调度、指数退避重试、全局批次串行、实时 SSE 日志流、12 个原生插件工具与三段式本地 Web 控制台，一套全有。
 
-OpenCode 能立刻运行一个 Agent；SuperTask 负责在终端关闭、进程失败或机器重启之后，仍然知道任务在哪、跑了几次、为什么失败、该不该重试。
+OpenCode 能立刻运行一个 Agent；SuperTask 负责在终端关闭、进程失败或机器重启之后，仍然按优先级与依赖持续推进，实时呈现每个步骤、Token、费用、工具调用与可复现命令。
 
 ## 为什么需要 SuperTask？
 
@@ -31,14 +30,15 @@ SuperTask 不是给 cron 套一层壳。定时器生成的也是普通持久任�
 
 | 能力 | 实际价值 |
 | --- | --- |
-| 持久任务队列 | 任务及每次执行写入 SQLite WAL，进程或机器重启后仍在 |
-| 三种定时方式 | Cron、延迟执行一次、固定间隔循环 |
-| 自动恢复 | 重试预算、指数退避、停止重试状态和人工恢复 |
-| 可控执行 | 全局并发、优先级、依赖关系和全局同批次串行 |
-| 项目感知 | 每个任务保留 OpenCode 项目目录、Agent、模型和可选模型 variant |
-| 安全进程管理 | 取消或停机时等待受管 OpenCode Unix 进程组排空 |
-| 可观测执行 | Session、真实命令、模型输出、工具、错误和原始 JSONL |
-| 本地控制台 | 在 `127.0.0.1` 创建、定时、查看、重试、取消和诊断 |
+| 高性能 SQLite WAL 队列 | 任务及每次执行写入 SQLite WAL；`0009` 覆盖索引让 10K 任务 / 50K 运行库仍保持亚毫秒级派发 |
+| 完整适配 OpenCode 1.x 与 2.4.3+ | 运行时识别主版本，2.x 自动使用 `--standalone`、`--title=<name>`、`--` 提示词分隔、`-m provider/model#variant` 与 `api agent.list`/`model.list`（过滤禁用模型） |
+| 事件驱动零轮询空等 | `GatewayEventBus` + `/api/internal/wake` 在入队/重试/触发时即时唤醒 Worker（实测 p50 33ms 启动） |
+| 三种定时方式 | Cron、延迟执行一次、固定间隔循环，支持 `maxInstances` 上限与立即手动触发 |
+| 自动与批量恢复 | 重试预算、指数退避、死信级联收敛、不受勾选顺序影响的批量取消/重试与一键克隆 |
+| 可控执行 | 全局并发、优先级、同项目依赖关系和全局同批次串行 |
+| 安全进程管理 | 每 run 唯一 UUID `gated-v3-token-guardian`、Unix 进程组排空双向确认与退出后内核复核 |
+| 实时可观测执行 | SSE 实时日志流（`/api/runs/:id/stream` 与 `supertask logs --follow`）、OpenCode 2.4.3 步骤/Token/费用/工具报错解析、Session 续跑与历史真实命令 |
+| 三段式本地控制中枢 | 左栏项目与 7 天指标 + Gateway 脉搏、单行顶栏与服务端搜索、非模态右侧 Inspector 抽屉、多选批量操作与先备份后维护数据库 |
 
 ## 三分钟开始使用
 
@@ -50,7 +50,7 @@ npm install -g "opencode-supertask@$VERSION"
 opencode plugin "opencode-supertask@$VERSION" --global --force
 ```
 
-OpenCode 2.x 请把最后一行换成 `opencode plugin add "opencode-supertask@$VERSION"`。SuperTask 在运行时识别 OpenCode 主版本，同时支持 1.x（1.2.20+）与 2.x；`supertask upgrade` 在两种配置格式下都只保留一条固定版本的插件声明。
+OpenCode 2.x（已完整实测 v2.4.3）请把最后一行换成 `opencode plugin add "opencode-supertask@$VERSION"`。SuperTask 在运行时识别 OpenCode 主版本，同时支持 1.x（1.2.20+）与 2.x；`supertask upgrade` 在两种配置格式下都只保留一条固定版本的插件声明。
 
 固定精确版本可以保证 OpenCode 插件、全局 CLI 和 Gateway 使用同一份构建。不要在 `opencode.json` 中改成裸包名或 `@latest`。
 
@@ -75,7 +75,7 @@ supertask gateway
 使用当前项目的 build Agent，失败重试两次，现在执行。
 ```
 
-OpenCode 会获得 8 个原生 `supertask_*` 插件工具。任务目录来自 OpenCode 工具上下文，不信任模型自行传入的工作目录。
+OpenCode 会获得 **12 个原生 `supertask_*` 插件工具**（`add/next/status/retry/cancel/edit/clone/list/get/logs/schedule/upgrade`）。任务目录严格锁定自 OpenCode 工具上下文，不信任模型传入的工作目录；运行态与终态写入（`start`/`done`/`fail`）仍由 Gateway 独占。
 
 ### 4. 看着它跑完
 
@@ -91,16 +91,33 @@ supertask ui
 
 ```mermaid
 flowchart LR
-    A[OpenCode 工具 / CLI / Web] --> B[SQLite 任务队列]
-    B --> C[Gateway]
-    C --> D[Worker]
-    C --> E[Scheduler]
-    C --> F[Watchdog]
-    D --> G[opencode run]
-    G --> H[执行历史与 Session]
+    A[OpenCode 12 工具 / CLI / Web] --> B[SQLite WAL 索引队列]
+    A -. "/api/internal/wake" .-> E[GatewayEventBus]
+    B --> C[单实例 Gateway]
+    C --> D[Worker + Guardian]
+    C --> F[Scheduler]
+    C --> G[Watchdog]
+    E --> D
+    D --> H[opencode run 1.x / 2.x]
+    H --> I[执行历史与 SSE 实时流]
 ```
 
-单实例 Gateway 独占运行状态迁移。客户端负责创建和管理任务，只有 Gateway 能把执行记录标记为开始、完成、失败、重试或取消。
+单实例 Gateway 独占运行状态迁移。客户端负责创建和管理任务，只有 Gateway 能把执行记录标记为开始、完成、失败、重试或取消。外部写入会 best-effort 触发内部唤醒消除轮询空等，Web 控制台与 `supertask logs --follow` 通过 SSE 实时接收事件与日志。
+
+## 实测性能（10K 任务 / 50K 执行记录，~229 MB 盘上 SQLite 库）
+
+同一份 10K 任务 / 50K 运行盘上库在 `0009` 索引 + `GatewayEventBus` + CLI 分块懒加载改造前后的同口径实测对比：
+
+| 路径 / 指标 | 改造前基线 | 当前实测（p50） | 提速 / 改善 |
+| --- | ---: | ---: | ---: |
+| `TaskService.next(excludedBatchIds=2)` | 5,158–6,974 ms | **0.067 ms** | **77,000x+** |
+| `TaskService.claimNext()`（含写事务） | 5,157.94 ms | **0.336 ms** | **15,351x** |
+| `TaskRunService.listMeta({ limit: 50 })` | 188.46 ms | **0.224 ms** | **841x** |
+| `TaskService.list({ activeExecution })` | 51.70 ms | **0.076 ms** | **680x** |
+| `Dashboard SSR GET /runs` | 188.46 ms（634.9 KB） | **4.94 ms（105.6 KB）** | **38.2x**（体积 **-83.4%**） |
+| `initDb()` 盘上库重开 | 24.70 ms | **0.429 ms** | **57.6x** |
+| 入队 → OpenCode 启动延迟（`pollIntervalMs=1000`） | ~500 ms 平均 / 1,000 ms 最坏 | **33 ms**（轮询空等归零） | **~15x** 端到端 |
+| CLI 入口体积（`dist/cli/index.js`）与 `--version` | 992.3 KB / 28.9 ms | **181.1 KB / 17.6 ms** | 体积 **-81.7%** / 启动 **-39%** |
 
 ## 多种使用方式
 
@@ -116,50 +133,55 @@ flowchart LR
 检查 release 批次是否正在其他项目中运行。
 ```
 
-可用插件工具：
+可用插件工具（共 12 个；刻意不暴露 `start`/`done`/`fail`，且 `supertask_clone` 默认清空 `dependsOn`，需要依赖时显式传入）：
 
 ```text
-supertask_add       supertask_schedule  supertask_status   supertask_retry
-supertask_list      supertask_get       supertask_next     supertask_upgrade
+supertask_add       supertask_edit      supertask_clone    supertask_cancel
+supertask_retry     supertask_logs      supertask_list     supertask_get
+supertask_next      supertask_status    supertask_schedule supertask_upgrade
 ```
 
 ### 使用 CLI
 
 ```bash
-# 创建任务
+# 创建任务（长提示词支持 --prompt-file）
 supertask add --name "安全审查" --agent build \
   --model openai/gpt-5.6-sol --variant xhigh \
-  --prompt "检查认证与授权实现" \
+  --prompt-file ./prompts/security-review.md \
   --importance 5 --urgency 4 --max-retries 2 \
   --retry-backoff 30s --timeout 30min
 
-# 创建定时任务
+# 创建、编辑与立即触发定时任务
 supertask template add --name "工作日汇报" --agent build \
   --model openai/gpt-5.6-sol --variant high \
   --prompt "汇总项目的重要变化" \
   --type cron --cron "0 9 * * 1-5"
+supertask template edit --id 1 --cron "30 9 * * 1-5"
+supertask template trigger --id 1
 
-# 查看与恢复
+# 搜索、实时追日志、克隆与恢复
 supertask status
-supertask list --status failed --limit 20
+supertask list --search "安全" --agent build --all --limit 20
+supertask logs --id 42 --tail 100 --follow
+supertask clone --id 42 --name "安全审查（复跑）"
 supertask retry --id 42
 supertask cancel --id 42
 ```
 
-运行 `supertask --help` 或 `supertask <命令> --help` 查看完整参数。CLI 帮助和人类可读诊断支持 `auto`、`zh-CN` 和 `en`。
+交互式终端自动展示紧凑易读的摘要与表格，非 TTY 管道及显式 `--json` 始终输出可解析 JSON。运行 `supertask --help` 或 `supertask <命令> --help` 查看完整参数（支持 `auto`、`zh-CN` 和 `en`）。
 
 ## Web 控制台
 
-响应式 Dashboard 支持中英文、深浅主题，包含四个聚焦页面：
+三段式控制中枢 Dashboard 支持中英文、深浅主题、实时 SSE 推送（`/api/events` 与 `/api/runs/:id/stream`），包含四个聚焦页面：
 
 | 页面 | 用途 |
 | --- | --- |
-| 任务队列 | 浏览项目、创建和编辑任务、查看优先级和运行状态、安全重试、取消或删除 |
+| 任务队列 | 左侧项目栏（7 天指标 + Gateway 脉搏）、单行顶栏与分段筛选/服务端搜索、多选批量重试/取消/删除、一键克隆与非模态右侧 Inspector 抽屉 |
 | 定时任务 | 创建和编辑 cron、延迟、循环模板；“立即运行”仍然进入统一队列 |
-| 执行记录 | 查看结构化输出、工具、错误、Session 和历史真实命令 |
-| 系统状态 | 检查生效配置、健康状态、并发，以及先备份后维护数据库 |
+| 执行记录 | 轻量化 `/runs` 列表，按需拉取 `/api/runs/:id/log` 行内展开、运行中实时 SSE 流式日志、OpenCode 2.4.3 步骤/Token/费用/工具报错解析、Session 续跑与历史真实命令 |
+| 系统状态 | 已保存/生效配置卡并入四组件健康度网格、并发调优，以及先备份后维护数据库 |
 
-项目选择器会读取目标目录真实的 OpenCode 能力目录（1.x：`agent list` / `models --verbose`；2.x：`api agent.list` / `api model.list`），表单只展示本机可用模型、各模型声明的 variants 和可以直接运行的 Agent。variant 留在默认值时不会传 `--variant`，继续跟随 Agent/模型配置。
+项目选择器会读取目标目录真实的 OpenCode 能力目录（1.x：`agent list` / `models --verbose`；2.x：`api agent.list` / `api model.list` 并过滤 `enabled === false` 模型且短时缓存 30s），表单只展示本机可用模型、各模型声明的 variants 和可以直接运行的 Agent。variant 留在默认值时不会传 `--variant`，继续跟随 Agent/模型配置。
 
 ## 可靠不是一句口号
 
@@ -219,7 +241,7 @@ bun run build
 
 - 工具描述包含定时、重试、全局批次、依赖和项目作用域语义。
 - 插件工具使用 OpenCode 上下文目录，拒绝模型伪造工作目录。
-- 任务管理命令返回 JSON，数据库与 doctor 命令支持显式 `--json`；交互摘要保持简洁并支持中英文。
+- CLI 命令在交互式终端输出简洁可读的中英文摘要，在非 TTY 管道或显式 `--json` 下保持完整 JSON 兼容。
 - `AGENTS.md` 为编码 Agent 记录架构不变量、测试规则、发布流程和禁止的危险捷径。
 - 每次执行记录真实 executable、参数、模型、variant、Agent 和工作目录，方便 AI 精确复现和诊断。
 
@@ -235,17 +257,18 @@ bun run build
 
 ```bash
 bun install --frozen-lockfile
-bun test
 bun run typecheck
 bun run typecheck:tests
 bun run lint
+bun run build
+bun test
 bun run test:coverage
 bun run test:browser
-bun run build
 bun run package:smoke
+bun scripts/opencode-compat-smoke.ts
 ```
 
-CI 在 Linux 和 macOS 运行测试，用真实 Chromium 执行 Dashboard 冒烟验证，隔离安装 npm 打包产物，并在最低支持 Bun 版本运行代表性的构建产物测试。
+项目已移除 GitHub Actions CI 工作流（`.github/workflows/ci.yml`）；`publish.yml` 仅在创建 GitHub Release 或手动 `workflow_dispatch` 时执行构建打包与 npm OIDC 发布。发布前需在本地或受控环境跑完上述全部验证，并在最低支持版本 Bun 1.1.45 上执行 `scripts/launcher-ipc-smoke.ts`。
 
 ## 许可证
 

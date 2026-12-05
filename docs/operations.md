@@ -1,7 +1,7 @@
 # SuperTask 运行与排障手册
 
 > 状态：当前有效
-> 最后核对：2026-07-18
+> 最后核对：2026-12-05
 
 ## 启动方式与 PM2
 
@@ -84,7 +84,7 @@ supertask doctor
 
 ## 初始化与数据位置
 
-运行时要求 Bun 1.1.45 或更高版本。CI 会用最低支持版本单独执行构建后 launcher 的真实 IPC 握手，避免最新版 Bun 测试掩盖旧版本中 `process.send` callback 不回调的问题。
+运行时要求 Bun 1.1.45 或更高版本。项目已移除 GitHub Actions CI 工作流；正式发版前需在本地或受控环境用最低支持版本 Bun 1.1.45 执行 `bun scripts/launcher-ipc-smoke.ts`，验证构建后 launcher 的真实双向 IPC 握手，避免新版 Bun 测试掩盖旧版本中 `process.send` callback 不回调的问题。
 
 ```bash
 supertask init       # 首次创建最小配置并执行数据库迁移
@@ -108,7 +108,7 @@ PM2 生命周期操作和 macOS supervisor 始终先获取 `PM2_HOME/supertask-g
 
 CLI 的任务/模板 ID、优先级、重试次数和列表数量均按完整十进制整数解析；带尾随字符、小数、越界值和未知任务状态会返回非零退出码，不会再由 `parseInt` 静默截断。
 
-CLI 帮助、`doctor` 和数据库维护的交互式摘要支持 `auto | zh-CN | en`。默认 `auto` 根据 `LC_ALL`、`LC_MESSAGES`、`LANG` 选择，非中文 locale 回退英文；可用全局 `--lang` 或 `SUPERTASK_LANG` 覆盖。JSON 字段和底层诊断错误保持原样，不因界面语言变化而破坏 Agent、管道和脚本解析。
+CLI 帮助、`doctor`、数据库维护及常规任务命令的交互式终端输出均支持 `auto | zh-CN | en`（紧凑可读摘要与表格）。默认 `auto` 根据 `LC_ALL`、`LC_MESSAGES`、`LANG` 选择，非中文 locale 回退英文；可用全局 `--lang` 或 `SUPERTASK_LANG` 覆盖。非 TTY 管道或显式 `--json` 始终保持可解析 JSON（字段与底层诊断错误原样保留），不破坏 Agent、管道和脚本解析。CLI 入口采用按子命令懒加载分块以降低冷启动开销。
 
 ## 完整配置
 
@@ -175,14 +175,22 @@ CLI 帮助、`doctor` 和数据库维护的交互式摘要支持 `auto | zh-CN |
 默认任务最多执行 4 次：首次执行加 3 次重试。失败退避为 30 秒、60 秒、120 秒，之后按同一指数规则增长，单次最多 30 分钟；基础间隔可由任务或模板覆盖。
 
 ```bash
-supertask add -n "生成报告" -a "reporter" -p "汇总本周进展" \
+supertask add -n "生成报告" -a "reporter" --prompt-file ./prompts/weekly.md \
   --model openai/gpt-5.6-sol --variant xhigh \
   --max-retries 5 --retry-backoff 1min --timeout 45min
 
+supertask list --search "报告" --agent reporter --all --limit 20
+supertask logs --id 42 --tail 100 --follow
+supertask clone --id 42 --name "生成报告（复跑）"
 supertask retry --id 42   # 仅 failed/dead_letter；依赖仍有效时清零重试计数
+supertask template edit --id 1 --cron "30 9 * * 1-5"
+supertask template trigger --id 1
 ```
 
-若任务的 `dependsOn` 已丢失、跨 `cwd` 或进入不可恢复终态，单个和批量重试都会跳过该任务，避免生成永远无法执行的 `pending`。
+- `supertask add` / `supertask edit` 支持 `--prompt-file <path>` 读取多行 Markdown 提示词（与 `--prompt` 互斥）。
+- `supertask clone`（以及插件 `supertask_clone`、Web 一键克隆）默认清空 `dependsOn`，防止克隆已终态或已删除依赖的历史任务报错；如需依赖请显式指定 `--depends-on`。
+- `supertask logs --follow` 在尝试连接目标端口 SSE（`/api/runs/:id/stream`）前，会先请求 `/health` 核对目标进程 `pid` 与 `lock.readyAt` 均匹配当前数据库的新鲜 ready `gateway_lock`；若端口被其他实例占用或锁不匹配，自动回退为安全读取本库的轮询模式。
+- 若任务的 `dependsOn` 已丢失、跨 `cwd` 或进入不可恢复终态，单个和批量重试都会跳过该任务，避免生成永远无法执行的 `pending`。批量取消与批量重试均不受勾选/传入 ID 顺序影响。
 
 `cwd` 同时是项目分组、查询隔离键和 OpenCode 子进程工作目录。插件、CLI、Dashboard 和定时任务模板在入库前都会拒绝空字符串、相对路径、不存在路径和文件路径；旧数据库中遗留的非法 `cwd` 若被 Worker 取到，会直接记录一次失败并进入 `dead_letter`，不会启动 OpenCode 或反复刷错。Dashboard 的任务首页按 `cwd` 汇总运行、排队和异常数量；新建普通任务时选择同一路径即可先看到该项目当前是否有任务执行。`batchId` 是独立于项目分组的全局串行键：所有相同非空值的任务不会同时执行，空白值统一保存为无批次；需要确定完成顺序时使用 `dependsOn`。
 
@@ -197,7 +205,7 @@ supertask edit --id 42 --clear-variant
 
 Dashboard 的“定时任务”页可以直接创建和编辑 `cron`、固定间隔及一次性任务。表单支持模型、variant、Agent、提示词、项目目录、优先级、批次、自动调度活跃实例上限、重试等待和单次超时。重试、超时与循环间隔先选常用预设，只有选“自定义”时才出现数字和秒/分钟/小时/天单位；一次性任务使用日期时间选择器。CLI 仍支持 `30s`、`5min`、`1h` 或 `2d` 以便脚本调用。编辑只影响以后生成的任务，不会回写已经排队或正在运行的任务。
 
-新建任务或定时任务时，先用 Dashboard 的文件夹选择器确定项目。Gateway 会在该目录读取本机 OpenCode 能力目录（1.x：`agent list` / `models --verbose`；2.x：`api agent.list` / `api model.list`）：Agent 下拉框只保留 primary/all 模式，避免把仅供委派的 subagent 直接传给 `opencode run`；模型先选 Provider 再选具体值，随后只显示该模型元数据声明的 variants。选“跟随 Agent / OpenCode 默认模型”时 Worker 不传 `-m`；variant 选默认值时不传 variant。OpenCode 2.x 只能以 `-m provider/model#variant` 指定 variant，因此 2.x 下使用 variant 必须同时选择模型，否则 run 直接失败并进入 `dead_letter`。CLI 和插件仍允许 Provider 自定义 variant 字符串，最终由实际执行的 OpenCode 判定。读取失败会在表单中显示原因，不使用伪造的静态列表。
+新建任务或定时任务时，先用 Dashboard 的文件夹选择器确定项目。Gateway 会在该目录读取本机 OpenCode 能力目录并缓存 30 秒（1.x：`agent list` / `models --verbose`；2.x：`api agent.list` / `api model.list`，自动过滤 `enabled === false` 模型）：Agent 下拉框只保留 primary/all 模式，避免把仅供委派的 subagent 直接传给 `opencode run`；模型先选 Provider 再选具体值，随后只显示该模型元数据声明的 variants。选“跟随 Agent / OpenCode 默认模型”时 Worker 不传 `-m`；variant 选默认值时不传 variant。OpenCode 2.x 只能以 `-m provider/model#variant` 指定 variant，因此 2.x 下使用 variant 必须同时选择模型，否则 run 直接失败并进入 `dead_letter`。CLI 和插件仍允许 Provider 自定义 variant 字符串，最终由实际执行的 OpenCode 判定。读取失败会在表单中显示原因，不使用伪造的静态列表。
 
 任务页和执行记录页的“继续会话”会从服务端按 run ID 读取已捕获的 Session ID，校验格式后复制 `cd <执行目录> && <该 run 实际使用的 opencode> --session <sessionId>`（旧 run 没有命令元数据时回退到任务 `cwd` 和当前 `SUPERTASK_OPENCODE_BIN`），保证用执行时的 OpenCode 版本在原项目中继续；完整 Session ID 不写入页面 HTML。浏览器拒绝异步写剪贴板时会弹出已选中命令的手动复制框。界面中的“等待重试”对应内部 `failed`，仍会按退避策略自动执行；“已停止”对应内部 `dead_letter`，可能是重试用尽或依赖无法继续，系统不会再自动运行，需要查看失败原因后手动重试。
 
@@ -221,9 +229,10 @@ curl -fsS http://127.0.0.1:4680/health
 - PM2 `online` 只说明包装进程存在；SuperTask 自身还要求 PM2 PID 与 ready 锁 PID 一致。
 - 普通 `doctor` 不调用模型；`--smoke` 才会以当前目录（或 `--smoke-cwd`）创建一个 `maxRetries=0` 的真实高优先级任务，通过 Gateway、Worker、launcher 和 OpenCode 完整链路执行，并检查返回标记。它会在数据库中保留任务/run 作为审计证据。
 - `/health` 可访问说明 Gateway 的 HTTP、数据库锁及内部循环正常；如果禁用了 Dashboard，此信号不适用，PM2 管理仍使用 ready 锁判断。
+- Dashboard 采用三段式布局（左栏项目与 7 天指标 + Gateway 脉搏条、单行顶栏与分段筛选/搜索、右侧非模态 Inspector 抽屉，支持 `J`/`K` 快捷切换），通过 `/api/events` 和 `/api/runs/:id/stream` 接收实时 SSE 更新（Gateway 内置 `Bun.serve` 配置 `idleTimeout: 60` 保障长连接不断线）；静态 CSS/JS 通过带 ETag 的 `/assets/app.css` 与 `/assets/app.js` 独立缓存；`/system` 页将四组件健康度网格并入配置卡。
 - Dashboard 顶栏可切换中文/English 和跟随系统/浅色/深色主题。语言写入当前站点 Cookie，主题写入浏览器本地存储；它们只影响当前浏览器显示，不修改 Gateway 配置。
 - Dashboard 只接受 Host 为 `localhost`、`127.0.0.1` 或 `[::1]` 的请求；不要用自定义域名、反向代理或端口转发暴露页面。系统页和重启状态所需的 PM2/systemd 探测在独立 Bun runner 中异步执行并短时缓存，慢诊断不会暂停任务调度和锁心跳。
-- 新 run 的日志首行保存 Worker 真正执行的 executable、args 和 `cwd`。执行记录页在被点击的 run 下方展开可复制的 `cd <cwd> && opencode run ...`，并分层展示 Agent 文本、错误和工具；原始 JSONL 收在二级折叠入口。任务、定时任务和执行详情默认展示人类可读字段，原始 JSON 只在折叠区保留。旧 run 不会补造命令，仍可查看原始日志。
+- 新 run 的日志首行保存 Worker 真正执行的 executable、args 和 `cwd`。`/runs` 页首屏仅加载元数据，点击后按需拉取 `/api/runs/:id/log`（运行中自动接 SSE 实时流），在被点击的 run 下方展开可复制的 `cd <cwd> && opencode run ...`，并分层展示 OpenCode 1.x / 2.4.3+ 的步骤、Token、费用、Agent 文本、错误和工具轨迹；原始 JSONL 收在二级折叠入口。任务、定时任务和执行详情默认展示人类可读字段，原始 JSON 只在折叠区保留。旧 run 不会补造命令，仍可查看原始日志。
 - 新 run 使用 `gated-v3-token-guardian`，每 run UUID 会同时写入 `task_runs.locked_by` 和 launcher argv。Watchdog 只有在 launcher、OpenCode 参数与 UUID 全部匹配时才终止进程组；Worker 仅在收到 launcher 通过独立 IPC 返回的同 UUID 排空证明后才结算正常退出。guardian 无证明退出会保持 run 和批次隔离，进程组明确消失后才作失败收敛。旧 v2/legacy 记录的 PID 或 PGID 仍存活、被复用或无法确认时只隔离且不发信号，只有二者都明确消失才恢复。无法确认子进程退出时 `/health` 会降级；旧版 `started_at`/`heartbeat_at` 同时缺失的运行记录也会立即进入诊断隔离。
 - drain proof 使用双向确认：Worker 校验同 UUID 证明后回送确认，launcher 收件后才退出，不再依赖旧 Bun 不可靠的 `process.send` callback。
 - 旧版 `launch_protocol IS NULL` 且没有 child PID 的 run 无法自动证明进程退出。`doctor` 和 Watchdog 日志会给出任务/run ID：先在任务 `cwd` 执行 `supertask cancel --id <taskId>`，人工确认没有遗留 OpenCode，再执行 `supertask run abandon --id <runId> --confirm ABANDON`。未知非空协议、当前 guardian、存活 owner 或已记录 child PID 都会失败关闭，不能用该命令绕过。
@@ -249,8 +258,8 @@ curl -fsS http://127.0.0.1:4680/health
 cd <任务 cwd>
 # OpenCode 1.x
 opencode run --agent <agent> --format json [-m <model>] [--variant <variant>] '<prompt>'
-# OpenCode 2.x
-opencode run --standalone --agent <agent> --format json [-m <model>[#<variant>]] '<prompt>'
+# OpenCode 2.x（以 --title= 绑定标题，-- 分隔提示词防 - 开头误判）
+opencode run --standalone --title='<taskName>' --agent <agent> --format json [-m <model>[#<variant>]] -- '<prompt>'
 ```
 
 执行记录页展开的“实际命令”就是 Worker 按当前 OpenCode 版本生成的参数，优先直接复制它。
@@ -348,6 +357,6 @@ supertask uninstall   # 仅从 PM2 移除 Gateway，保留其他 PM2 项和数�
 
 升级必须从 Gateway 外部发起。Worker 管理的队列任务会被标记为受管执行上下文，插件在其中拒绝 `supertask_upgrade`；不要把“升级 SuperTask”作为队列任务提交，否则升级会返回安全拒绝提示。
 
-发布流程通过 GitHub Release 触发，也可带明确版本参数手动运行 `publish.yml` 处理发布基础设施故障。稳定版本发布到 npm `latest`，带 prerelease 后缀的版本只发布到 `next`。发布门禁包括源码与测试类型检查、lint、覆盖率、真实 Chromium smoke、Linux/macOS 测试、最低 Bun 代表性回归，以及 `npm pack` 后隔离安装的 CLI/migration smoke。工作流使用 npm Trusted Publisher/OIDC，不依赖长期 `NPM_TOKEN`；不要在本机手动 `npm publish`。
+发布流程通过 GitHub Release 触发，也可带明确版本参数手动运行 `publish.yml` 处理发布基础设施故障。项目已移除 `.github/workflows/ci.yml`，禁止使用 GitHub Actions 跑 CI；`publish.yml` 仅负责构建、打包和经 npm Trusted Publisher/OIDC 发布（稳定版到 `latest`，prerelease 到 `next`，不要在本机手动 `npm publish`）。发布前必须在本地或受控环境跑通源码与测试类型检查、lint、覆盖率、真实 Chromium smoke、Linux/macOS 测试、OpenCode 兼容冒烟（`bun scripts/opencode-compat-smoke.ts`）、`bun run package:smoke`，以及在最低支持版本 **Bun 1.1.45** 上的 `scripts/launcher-ipc-smoke.ts` 与代表性回归测试（当前开发机为 Bun 1.4.4，正式发版前需补齐 1.1.45 实跑）。
 
 更完整的设计边界见[当前架构与决策](./architecture.md)。

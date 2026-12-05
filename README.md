@@ -1,10 +1,9 @@
 # SuperTask
 
-<p align="center"><strong>Queue it. Schedule it. Retry it. Know what happened.</strong></p>
+<p align="center"><strong>Autonomous Task Control Plane for OpenCode — Queue it. Schedule it. Stream it. Recover it.</strong></p>
 
 <p align="center">
   <a href="https://www.npmjs.com/package/opencode-supertask"><img alt="npm version" src="https://img.shields.io/npm/v/opencode-supertask.svg"></a>
-  <a href="https://github.com/vbgate/opencode-supertask/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/vbgate/opencode-supertask/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://opensource.org/licenses/MIT"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-yellow.svg"></a>
 </p>
 
@@ -12,9 +11,9 @@
   <strong>English</strong> | <a href="https://github.com/vbgate/opencode-supertask/blob/main/README.zh-CN.md">简体中文</a>
 </p>
 
-SuperTask turns one-off `opencode run` commands into durable Agent operations. It gives OpenCode agents a persistent SQLite queue, scheduling, retries, concurrency control, safe cancellation, execution history, and a local Web Dashboard.
+SuperTask is a local **Autonomous Task Control Plane** for OpenCode agents. It turns one-off `opencode run` invocations into durable, observable, event-driven operations with a persistent SQLite WAL queue, cron/delayed/recurring scheduling, exponential-backoff retries, global batch serialization, real-time SSE log streaming, 12 native OpenCode tools, and a three-pane local Web Dashboard.
 
-OpenCode can run an Agent now. SuperTask makes sure the work is still tracked after the terminal closes, the process fails, or the machine restarts.
+OpenCode can run an Agent now. SuperTask makes sure long-running and recurring Agent workflows keep moving after the terminal closes, survive crashes or reboots, stay within concurrency and dependency rules, and expose every step, token, tool call, and reproducible command.
 
 ## Why SuperTask?
 
@@ -31,14 +30,15 @@ SuperTask is not another wrapper around cron. Scheduled work becomes an ordinary
 
 | Capability | What it means |
 | --- | --- |
-| Durable queue | Tasks and every run survive process and machine restarts in SQLite WAL |
-| Three schedule types | Cron, run-once delay, and fixed recurring interval |
-| Automatic recovery | Retry budgets, exponential backoff, dead-letter state, and manual retry |
-| Controlled execution | Global concurrency, priority ordering, dependencies, and global batch serialization |
-| Project awareness | Each task keeps its OpenCode project directory, Agent, model, and optional model variant |
-| Safe process handling | Cancel and shutdown wait for the managed OpenCode Unix process group to drain |
-| Observable runs | Session ID, exact reproducible command, model output, tools, errors, and raw JSONL |
-| Local Dashboard | Create, schedule, inspect, retry, cancel, and diagnose from `127.0.0.1` |
+| Durable SQLite WAL queue | Tasks and every run survive process and machine restarts; indexed dispatch reaches sub-millisecond latency even at 10K tasks / 50K runs |
+| OpenCode 1.x & 2.4.3+ ready | Runtime version detection with 2.x `--standalone`, `--title=<name>`, `--` prompt delimiter, `-m provider/model#variant`, and `api agent.list`/`model.list` (`enabled` filtering) |
+| Event-driven zero-idle wake | `GatewayEventBus` + `/api/internal/wake` wake Workers immediately on enqueue/retry/trigger (~33 ms p50 launch instead of waiting for poll intervals) |
+| Three schedule types | Cron, run-once delay, and fixed recurring interval with `maxInstances` limits and instant manual trigger |
+| Automatic & batch recovery | Retry budgets, exponential backoff, dead-letter convergence, order-independent batch cancel/retry, and one-click clone |
+| Controlled execution | Global concurrency, priority ordering, same-project dependencies, and global batch serialization |
+| Safe process handling | Per-run UUID `gated-v3-token-guardian`, Unix process-group drain proof, and kernel recheck on exit |
+| Real-time observability | Live SSE log streaming (`/api/runs/:id/stream` & `supertask logs --follow`), OpenCode 2.4.3 step/token/cost/tool-error parser, Session resume, and exact reproducible command |
+| Three-pane Control Plane UI | Project sidebar with 7-day metrics & Gateway pulse, single-row topbar, non-modal Inspector drawer, batch actions, and backup-first DB maintenance on `127.0.0.1` |
 
 ## Three-Minute Quick Start
 
@@ -50,7 +50,7 @@ npm install -g "opencode-supertask@$VERSION"
 opencode plugin "opencode-supertask@$VERSION" --global --force
 ```
 
-OpenCode 2.x uses `opencode plugin add "opencode-supertask@$VERSION"` instead of the last line. SuperTask detects the OpenCode major version at runtime and supports both 1.x (1.2.20+) and 2.x; `supertask upgrade` keeps a single pinned plugin entry in either config format.
+OpenCode 2.x (tested through v2.4.3) uses `opencode plugin add "opencode-supertask@$VERSION"` instead of the last line. SuperTask detects the OpenCode major version at runtime and supports both 1.x (1.2.20+) and 2.x; `supertask upgrade` keeps a single pinned plugin entry in either config format.
 
 Pinning the exact version keeps the OpenCode plugin, global CLI, and Gateway on the same build. Do not replace it with a bare package name or `@latest` in `opencode.json`.
 
@@ -75,7 +75,7 @@ Create a SuperTask named "Review API errors".
 Use the build agent in this project, retry twice, and run it now.
 ```
 
-OpenCode receives eight native `supertask_*` plugin tools. The current project directory is taken from OpenCode's tool context rather than trusted from model input.
+OpenCode receives **12 native `supertask_*` plugin tools** (`add`, `next`, `status`, `retry`, `cancel`, `edit`, `clone`, `list`, `get`, `logs`, `schedule`, `upgrade`). The current project directory is locked to OpenCode's tool context rather than trusted from model input, and runtime execution transitions (`start`/`done`/`fail`) remain exclusively owned by the Gateway.
 
 ### 4. Watch it run
 
@@ -91,16 +91,33 @@ The Dashboard opens at <http://127.0.0.1:4680>.
 
 ```mermaid
 flowchart LR
-    A[OpenCode tools / CLI / Dashboard] --> B[SQLite task queue]
-    B --> C[Gateway]
-    C --> D[Worker]
-    C --> E[Scheduler]
-    C --> F[Watchdog]
-    D --> G[opencode run]
-    G --> H[Run history and session]
+    A[OpenCode 12 tools / CLI / Dashboard] --> B[SQLite WAL + Indexed Queue]
+    A -. "/api/internal/wake" .-> E[GatewayEventBus]
+    B --> C[Single Gateway]
+    C --> D[Worker + Guardian]
+    C --> F[Scheduler]
+    C --> G[Watchdog]
+    E --> D
+    D --> H[opencode run 1.x / 2.x]
+    H --> I[Run History + Live SSE Stream]
 ```
 
-The single Gateway owns runtime state transitions. Clients create and manage work; only the Gateway marks runs started, completed, failed, retried, or cancelled.
+The single Gateway owns runtime state transitions. Clients create and manage work; only the Gateway marks runs started, completed, failed, retried, or cancelled. Writes trigger best-effort internal wakeups so Workers dispatch without polling delay, while Dashboard and `supertask logs --follow` stream live updates over SSE.
+
+## Measured Performance (10K Tasks / 50K Runs, ~229 MB SQLite DB)
+
+Benchmarked on the same 10K-task / 50K-run on-disk SQLite database before and after the `0009` index + `GatewayEventBus` + CLI code-splitting refactor:
+
+| Operation / Metric | Baseline | Current (p50) | Improvement |
+| --- | ---: | ---: | ---: |
+| `TaskService.next(excludedBatchIds=2)` | 5,158–6,974 ms | **0.067 ms** | **77,000x+** |
+| `TaskService.claimNext()` (immediate tx) | 5,157.94 ms | **0.336 ms** | **15,351x** |
+| `TaskRunService.listMeta({ limit: 50 })` | 188.46 ms | **0.224 ms** | **841x** |
+| `TaskService.list({ activeExecution })` | 51.70 ms | **0.076 ms** | **680x** |
+| `Dashboard SSR GET /runs` | 188.46 ms (634.9 KB) | **4.94 ms (105.6 KB)** | **38.2x** (**-83.4%** HTML) |
+| `initDb()` DB reopen | 24.70 ms | **0.429 ms** | **57.6x** |
+| Enqueue → OpenCode launch (`pollIntervalMs=1000`) | ~500 ms avg / 1,000 ms worst | **33 ms** (zero poll wait) | **~15x** end-to-end |
+| CLI bundle (`dist/cli/index.js`) & `--version` | 992.3 KB / 28.9 ms | **181.1 KB / 17.6 ms** | **-81.7%** size / **-39%** startup |
 
 ## Use It Your Way
 
@@ -116,50 +133,55 @@ Show failed tasks in this project and retry the recoverable ones.
 Check whether batch "release" is running in another project.
 ```
 
-Available plugin tools:
+Available plugin tools (12 total; `start`/`done`/`fail` are intentionally not exposed, and `supertask_clone` clears `dependsOn` by default unless explicitly passed):
 
 ```text
-supertask_add       supertask_schedule  supertask_status   supertask_retry
-supertask_list      supertask_get       supertask_next     supertask_upgrade
+supertask_add       supertask_edit      supertask_clone    supertask_cancel
+supertask_retry     supertask_logs      supertask_list     supertask_get
+supertask_next      supertask_status    supertask_schedule supertask_upgrade
 ```
 
 ### CLI
 
 ```bash
-# Queue work
+# Queue work (supports --prompt-file for long Markdown prompts)
 supertask add --name "Security review" --agent build \
   --model openai/gpt-5.6-sol --variant xhigh \
-  --prompt "Review authentication and authorization" \
+  --prompt-file ./prompts/security-review.md \
   --importance 5 --urgency 4 --max-retries 2 \
   --retry-backoff 30s --timeout 30min
 
-# Schedule work
+# Schedule, edit, or trigger templates
 supertask template add --name "Weekday report" --agent build \
   --model openai/gpt-5.6-sol --variant high \
   --prompt "Summarize important project changes" \
   --type cron --cron "0 9 * * 1-5"
+supertask template edit --id 1 --cron "30 9 * * 1-5"
+supertask template trigger --id 1
 
-# Inspect and recover
+# Search, inspect, stream logs, clone, and recover
 supertask status
-supertask list --status failed --limit 20
+supertask list --search "security" --agent build --all --limit 20
+supertask logs --id 42 --tail 100 --follow
+supertask clone --id 42 --name "Security review (re-run)"
 supertask retry --id 42
 supertask cancel --id 42
 ```
 
-Run `supertask --help` or `supertask <command> --help` for the complete command surface. CLI help and human-readable diagnostics support `auto`, `en`, and `zh-CN`.
+Interactive terminals render compact human-readable output, while non-TTY pipes and explicit `--json` always return machine-parseable JSON. Run `supertask --help` or `supertask <command> --help` for the complete command surface (`auto`, `en`, and `zh-CN`).
 
 ## Dashboard
 
-The responsive Dashboard supports English and Chinese, light and dark themes, and four focused views:
+The three-pane Control Plane Dashboard supports English and Chinese, light and dark themes, live SSE updates (`/api/events` & `/api/runs/:id/stream`), and four focused views:
 
 | Page | Purpose |
 | --- | --- |
-| Task Queue | Browse projects, create/edit tasks, see priorities and active state, retry, cancel, or delete safely |
+| Task Queue | Left project sidebar (with 7-day metrics & Gateway pulse), single-row topbar with segmented filters & server-side search, multi-select batch retry/cancel/delete, one-click clone, and non-modal right Inspector drawer |
 | Scheduled Tasks | Create/edit cron, delayed, and recurring templates; run one immediately without bypassing the queue |
-| Execution Logs | Read structured output, tools, errors, sessions, and the exact historical command |
-| System Status | Inspect active configuration, health, concurrency, and backup-first database maintenance |
+| Execution Logs | Lightweight `/runs` list with on-demand `/api/runs/:id/log` expansion, live SSE streaming for active runs, OpenCode 2.4.3 step/token/cost/tool-error breakdown, Session resume, and exact historical command |
+| System Status | Active vs. saved config card with embedded 4-component health grid, concurrency controls, and backup-first transactional database maintenance |
 
-The project picker reads the selected directory's real OpenCode catalog (`agent list` / `models --verbose` on 1.x, `api agent.list` / `api model.list` on 2.x), so forms offer only locally available models, each model's declared variants, and directly runnable Agents. Leaving variant at its default omits `--variant` and follows the Agent/model configuration.
+The project picker reads the selected directory's real OpenCode catalog (`agent list` / `models --verbose` on 1.x; `api agent.list` / `api model.list` filtering disabled models on 2.x with 30s caching), so forms offer only locally available models, each model's declared variants, and directly runnable Agents. Leaving variant at its default omits `--variant` and follows the Agent/model configuration.
 
 ## Reliability Without Hand-Waving
 
@@ -219,7 +241,7 @@ Then restart OpenCode and run `bun run gateway` from the repository.
 
 - Tool descriptions include scheduling, retries, global batches, dependencies, and project-scope semantics.
 - Plugin tools use the OpenCode context directory and reject a model-supplied working directory.
-- Task-management commands return JSON, while database and doctor commands support explicit `--json`; interactive summaries are concise and localized.
+- CLI commands render concise localized output on a TTY while preserving machine-parseable JSON for non-TTY pipes and explicit `--json`.
 - `AGENTS.md` records architecture invariants, testing rules, release rules, and unsafe shortcuts for coding agents.
 - Commands record the exact executable, arguments, model, variant, Agent, and working directory for reproducible diagnosis.
 
@@ -235,17 +257,18 @@ Then restart OpenCode and run `bun run gateway` from the repository.
 
 ```bash
 bun install --frozen-lockfile
-bun test
 bun run typecheck
 bun run typecheck:tests
 bun run lint
+bun run build
+bun test
 bun run test:coverage
 bun run test:browser
-bun run build
 bun run package:smoke
+bun scripts/opencode-compat-smoke.ts
 ```
 
-CI runs the suite on Linux and macOS, exercises the real Dashboard in Chromium, installs the packed npm artifact, and runs representative built-product tests on the minimum supported Bun version.
+GitHub Actions CI is intentionally disabled (`.github/workflows/ci.yml` has been removed; `publish.yml` is a release-only artifact publisher triggered by GitHub Release or manual `workflow_dispatch`). Run the full local verification suite—including `scripts/launcher-ipc-smoke.ts` on the minimum supported Bun 1.1.45 runtime—before cutting a release.
 
 ## License
 
