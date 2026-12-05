@@ -1,5 +1,5 @@
 import { db, getSqlite, schema } from '@core/db';
-import { eq, desc, and, inArray, sql, type SQL } from 'drizzle-orm';
+import { eq, desc, and, inArray, isNull, or, sql, type SQL } from 'drizzle-orm';
 import type { TaskRun, NewTaskRun, TaskRunStatus } from '@core/db/schema';
 import { isProcessAlive } from '@core/process-control';
 
@@ -62,6 +62,7 @@ export interface TaskRunListMetaOptions {
     taskId?: number;
     status?: TaskRunStatus;
     cwd?: string;
+    legacyCwd?: boolean;
     includePreview?: boolean;
 }
 
@@ -208,7 +209,7 @@ export class TaskRunService {
 
         const includePreview = options.includePreview ?? true;
         const previewExpr = includePreview
-            ? 'CASE WHEN r.log IS NULL THEN NULL ELSE substr(r.log, 1, 512) END'
+            ? "CASE WHEN r.log IS NULL THEN NULL WHEN r.status = 'failed' THEN substr(r.log, -512) ELSE substr(r.log, 1, 512) END"
             : 'NULL';
         const sqlite = getSqlite();
         const rows = sqlite.query(`
@@ -299,7 +300,9 @@ export class TaskRunService {
         if (options.status !== undefined) {
             conditions.push(eq(taskRuns.status, options.status));
         }
-        if (options.cwd !== undefined) {
+        if (options.legacyCwd) {
+            conditions.push(or(isNull(tasks.cwd), eq(tasks.cwd, ''))!);
+        } else if (options.cwd !== undefined) {
             conditions.push(eq(tasks.cwd, options.cwd));
         }
 
@@ -321,11 +324,12 @@ export class TaskRunService {
             hasLog: sql<number>`CASE WHEN ${taskRuns.log} IS NOT NULL AND length(${taskRuns.log}) > 0 THEN 1 ELSE 0 END`,
             logLength: sql<number>`COALESCE(length(${taskRuns.log}), 0)`,
             logPreview: includePreview
-                ? sql<string | null>`CASE WHEN ${taskRuns.log} IS NULL THEN NULL ELSE substr(${taskRuns.log}, 1, 512) END`
+                ? sql<string | null>`CASE WHEN ${taskRuns.log} IS NULL THEN NULL WHEN ${taskRuns.status} = 'failed' THEN substr(${taskRuns.log}, -512) ELSE substr(${taskRuns.log}, 1, 512) END`
                 : sql<string | null>`NULL`,
         };
 
-        const baseQuery = options.cwd !== undefined
+        const needsTaskJoin = Boolean(options.legacyCwd) || options.cwd !== undefined;
+        const baseQuery = needsTaskJoin
             ? db.select(selection).from(taskRuns).innerJoin(tasks, eq(taskRuns.taskId, tasks.id)).$dynamic()
             : db.select(selection).from(taskRuns).$dynamic();
 

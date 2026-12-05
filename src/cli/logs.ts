@@ -1,3 +1,5 @@
+import { realpathSync } from 'fs';
+import { resolve } from 'path';
 import { DB_FILE_PATH, getSqlite } from '@core/db';
 import { TaskService } from '@core/services/task.service';
 import { TaskRunService } from '@core/services/task-run.service';
@@ -24,6 +26,15 @@ const GATEWAY_VERIFY_TIMEOUT_MS = 1_000;
 interface LocalGatewayLock {
     pid: number;
     readyAt: number;
+}
+
+function canonicalizeDbPath(filePath: string): string {
+    if (filePath === ':memory:') return filePath;
+    try {
+        return realpathSync(filePath);
+    } catch {
+        return resolve(filePath);
+    }
 }
 
 function readFreshReadyGatewayLock(): LocalGatewayLock | null {
@@ -60,9 +71,13 @@ export async function verifyGatewayMatchesLocalDb(
         if (response.status !== 200 && response.status !== 503) return false;
         const data = await response.json() as {
             pid?: unknown;
+            dbPath?: unknown;
             lock?: { pid?: unknown; readyAt?: unknown } | null;
         };
         if (typeof data.pid !== 'number' || data.pid !== localLock.pid) return false;
+        if (typeof data.dbPath === 'string' && canonicalizeDbPath(data.dbPath) !== canonicalizeDbPath(DB_FILE_PATH)) {
+            return false;
+        }
         if (!data.lock || typeof data.lock !== 'object') return false;
         return data.lock.pid === localLock.pid && data.lock.readyAt === localLock.readyAt;
     } catch {
@@ -152,6 +167,7 @@ export async function tryFollowViaSse(
     options: {
         baseUrl?: string | null;
         fetchImpl?: (input: string | URL, init?: RequestInit) => Promise<Response>;
+        tailLines?: number;
     } = {},
 ): Promise<boolean> {
     const baseUrl = options.baseUrl === undefined
@@ -159,12 +175,24 @@ export async function tryFollowViaSse(
         : options.baseUrl;
     if (!baseUrl) return false;
 
+    const localLock = readFreshReadyGatewayLock();
+    if (!localLock || signal.aborted) return false;
+
     const fetchImpl = options.fetchImpl ?? fetch;
     const matched = await verifyGatewayMatchesLocalDb(baseUrl, signal, fetchImpl);
     if (!matched) return false;
 
+    const streamParams = new URLSearchParams({
+        expectedPid: String(localLock.pid),
+        expectedReadyAt: String(localLock.readyAt),
+        expectedDb: canonicalizeDbPath(DB_FILE_PATH),
+    });
+    if (options.tailLines !== undefined && options.tailLines > 0) {
+        streamParams.set('tail', String(options.tailLines));
+    }
+
     try {
-        const response = await fetchImpl(`${baseUrl}/api/runs/${runId}/stream`, {
+        const response = await fetchImpl(`${baseUrl}/api/runs/${runId}/stream?${streamParams.toString()}`, {
             headers: { accept: 'text/event-stream' },
             signal,
         });
@@ -175,11 +203,9 @@ export async function tryFollowViaSse(
         let buffer = '';
         let currentEvent = 'message';
         let dataLines: string[] = [];
-        let emittedAny = false;
         let sawDone = false;
 
         const emit = (chunk: string) => {
-            emittedAny = true;
             onChunk(chunk);
         };
 
@@ -230,7 +256,7 @@ export async function tryFollowViaSse(
             }
         }
         flushEvent();
-        return sawDone || emittedAny;
+        return sawDone;
     } catch {
         return false;
     }
@@ -254,17 +280,22 @@ export async function runLogsCommand(options: CliLogsOptions): Promise<void> {
     process.once('SIGINT', onSigint);
 
     try {
+        let sseEmitted = '';
         if (initial.runId !== null && initial.status === 'running') {
-            const streamed = await tryFollowViaSse(
+            const streamedDone = await tryFollowViaSse(
                 initial.runId,
-                (chunk) => process.stdout.write(chunk),
+                (chunk) => {
+                    sseEmitted += chunk;
+                    process.stdout.write(chunk);
+                },
                 controller.signal,
+                { tailLines: options.tailLines },
             );
-            if (streamed || controller.signal.aborted) return;
+            if (streamedDone || controller.signal.aborted) return;
         }
 
-        let printedLength = initial.totalLength;
-        if (initial.log) {
+        let printedLength = sseEmitted.length > 0 ? 0 : initial.totalLength;
+        if (sseEmitted.length === 0 && initial.log) {
             process.stdout.write(initial.log.endsWith('\n') ? initial.log : `${initial.log}\n`);
         }
 
@@ -279,6 +310,7 @@ export async function runLogsCommand(options: CliLogsOptions): Promise<void> {
 
         const pollIntervalMs = Math.max(50, options.pollIntervalMs ?? 400);
         let activeRunId = initial.runId;
+        let pendingPrefix = sseEmitted;
 
         while (!controller.signal.aborted) {
             await Bun.sleep(pollIntervalMs);
@@ -289,6 +321,7 @@ export async function runLogsCommand(options: CliLogsOptions): Promise<void> {
                 if (latestMeta) {
                     activeRunId = latestMeta.id;
                     printedLength = 0;
+                    pendingPrefix = '';
                 }
             }
 
@@ -296,7 +329,17 @@ export async function runLogsCommand(options: CliLogsOptions): Promise<void> {
                 const slice = await TaskRunService.getLogById(activeRunId, { offset: printedLength });
                 if (!slice) break;
                 if (slice.log.length > 0) {
-                    process.stdout.write(slice.log.endsWith('\n') ? slice.log : `${slice.log}\n`);
+                    let output = slice.log;
+                    if (pendingPrefix) {
+                        const normalized = output.endsWith('\n') ? output : `${output}\n`;
+                        if (normalized.startsWith(pendingPrefix)) {
+                            output = normalized.slice(pendingPrefix.length);
+                        }
+                        pendingPrefix = '';
+                    }
+                    if (output.length > 0) {
+                        process.stdout.write(output.endsWith('\n') ? output : `${output}\n`);
+                    }
                     printedLength = slice.totalLength;
                 }
                 if (slice.status !== null && TERMINAL_RUN_STATUSES.has(slice.status)) break;

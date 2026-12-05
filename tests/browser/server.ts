@@ -113,20 +113,40 @@ const failedRun = await TaskRunService.create({
     model: 'anthropic/claude-sonnet-4',
     status: 'running',
 });
-const errLog = JSON.stringify({
-    type: 'tool_use',
-    part: {
-        id: 'call_err',
-        type: 'tool',
-        tool: 'bash',
-        state: {
-            status: 'error',
-            input: { command: 'bun run deploy:staging' },
-            error: 'Missing STAGING_TOKEN environment variable',
-            time: { start: 2000, end: 2350 },
+const errLog = [
+    JSON.stringify({
+        type: 'supertask_command',
+        executable: '/opt/opencode-v2/opencode',
+        args: [
+            'run',
+            '--standalone',
+            '--agent',
+            'plan',
+            '--format',
+            'json',
+            '--title=Deploy staging preview and verify zero-downtime migration rollout',
+            '-m',
+            'anthropic/claude-sonnet-4#high',
+            '--',
+            'Deploy preview environment with full telemetry validation, verify database migrations, inspect staging rollout health probes across all regions, and run smoke assertions before reporting final status',
+        ],
+        cwd: '/Users/example/workspace/opencode-supertask/staging-preview-verification-long-path',
+    }),
+    JSON.stringify({
+        type: 'tool_use',
+        part: {
+            id: 'call_err',
+            type: 'tool',
+            tool: 'bash',
+            state: {
+                status: 'error',
+                input: { command: 'bun run deploy:staging' },
+                error: 'Missing STAGING_TOKEN environment variable',
+                time: { start: 2000, end: 2350 },
+            },
         },
-    },
-});
+    }),
+].join('\n');
 await TaskRunService.fail(failedRun.id, errLog);
 await TaskService.fail(failedTask.id, errLog);
 

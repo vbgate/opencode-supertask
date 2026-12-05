@@ -160,6 +160,10 @@ describe('OpenCode 1.x / 2.4.3 日志解析器', () => {
         });
         expect(extractFirstErrorSummary(toolErr)).toBe('write: Permission denied');
         expect(extractFirstErrorSummary(null)).toBeNull();
+
+        // 尾部 512 字符截断预览可能从 supertask_command 残片开始，仍应优先提取后续结构化工具错误
+        const truncatedTail = `...long-arg-tail"],"cwd":"/tmp/demo"}\n${toolErr}`;
+        expect(extractFirstErrorSummary(truncatedTail)).toBe('write: Permission denied');
     });
 
     test('findRunCommandMetadata 只信首条合法命令，session 校验防注入', () => {

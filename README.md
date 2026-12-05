@@ -13,7 +13,7 @@
 
 SuperTask is a local **Autonomous Task Control Plane** for OpenCode agents. It turns one-off `opencode run` invocations into durable, observable, event-driven operations with a persistent SQLite WAL queue, cron/delayed/recurring scheduling, exponential-backoff retries, global batch serialization, real-time SSE log streaming, 12 native OpenCode tools, and a three-pane local Web Dashboard.
 
-OpenCode can run an Agent now. SuperTask makes sure long-running and recurring Agent workflows keep moving after the terminal closes, survive crashes or reboots, stay within concurrency and dependency rules, and expose every step, token, tool call, and reproducible command.
+OpenCode can run an Agent now. SuperTask makes sure long-running and recurring Agent workflows keep moving after the terminal closes, survive crashes or reboots, stay within concurrency and dependency rules, and expose completed steps, tokens, tool calls, and reproducible commands within each run's bounded 65,536-character log tail.
 
 ## Why SuperTask?
 
@@ -102,7 +102,7 @@ flowchart LR
     H --> I[Run History + Live SSE Stream]
 ```
 
-The single Gateway owns runtime state transitions. Clients create and manage work; only the Gateway marks runs started, completed, failed, retried, or cancelled. Writes trigger best-effort internal wakeups so Workers dispatch without polling delay, while Dashboard and `supertask logs --follow` stream live updates over SSE.
+The single Gateway owns `running` and normal execution outcomes (`done` / `failed` / automatic retry). Clients create, edit, cancel, retry, and inspect work (and `run abandon` is an explicit operator escape hatch for legacy NULL-protocol runs); run records use `running | done | failed`. Writes trigger best-effort internal wakeups so Workers dispatch without polling delay, while Dashboard and `supertask logs --follow` stream live updates over SSE.
 
 ## Measured Performance (10K Tasks / 50K Runs, ~229 MB SQLite DB)
 
@@ -168,7 +168,7 @@ supertask retry --id 42
 supertask cancel --id 42
 ```
 
-Interactive terminals render compact human-readable output, while non-TTY pipes and explicit `--json` always return machine-parseable JSON. Run `supertask --help` or `supertask <command> --help` for the complete command surface (`auto`, `en`, and `zh-CN`).
+Interactive terminals render compact human-readable output, while non-TTY pipes and explicit `--json` return machine-parseable JSON for non-streaming commands (`supertask logs --follow` streams raw log lines continuously). Run `supertask --help` or `supertask <command> --help` for the complete command surface (`auto`, `en`, and `zh-CN`).
 
 ## Dashboard
 
@@ -176,7 +176,7 @@ The three-pane Control Plane Dashboard supports English and Chinese, light and d
 
 | Page | Purpose |
 | --- | --- |
-| Task Queue | Left project sidebar (with 7-day metrics & Gateway pulse), single-row topbar with segmented filters & server-side search, multi-select batch retry/cancel/delete, one-click clone, and non-modal right Inspector drawer |
+| Task Queue | Left project sidebar (7-day metrics, Gateway pulse & language/theme controls), single-row topbar with server-side search, segmented status filter strip, multi-select batch retry/cancel/delete, one-click clone, and non-modal right Inspector drawer |
 | Scheduled Tasks | Create/edit cron, delayed, and recurring templates; run one immediately without bypassing the queue |
 | Execution Logs | Lightweight `/runs` list with on-demand `/api/runs/:id/log` expansion, live SSE streaming for active runs, OpenCode 2.4.3 step/token/cost/tool-error breakdown, Session resume, and exact historical command |
 | System Status | Active vs. saved config card with embedded 4-component health grid, concurrency controls, and backup-first transactional database maintenance |

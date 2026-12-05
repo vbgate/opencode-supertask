@@ -9,7 +9,7 @@ import {
     type Locale,
 } from '../i18n';
 import { icon } from '../icons';
-import { emptyState, pagination } from '../layout';
+import { emptyState, LEGACY_PROJECT_FILTER, pagination } from '../layout';
 import { isValidSessionId, maskSessionId } from '../log-presenter';
 
 export interface RunListRow extends TaskRunMeta {
@@ -39,7 +39,11 @@ function buildRunsUrl(status: string, cwd: string): string {
 
 export function renderRunsView(params: RunsViewParams): { topbar: string; body: string } {
     const { locale, runs, cwdFilter, statusFilter, page, totalPages, total, allTotal } = params;
-    const viewTitle = cwdFilter ? `${t(locale, 'page.runs.title')} · ${basename(cwdFilter) || cwdFilter}` : t(locale, 'page.runs.title');
+    const viewTitle = cwdFilter === LEGACY_PROJECT_FILTER
+        ? `${t(locale, 'page.runs.title')} · ${t(locale, 'projects.legacy')}`
+        : cwdFilter
+            ? `${t(locale, 'page.runs.title')} · ${basename(cwdFilter) || cwdFilter}`
+            : t(locale, 'page.runs.title');
 
     const kpis: Array<{ status: string; label: string; dot?: string; count?: number }> = [
         { status: '', label: t(locale, 'filter.all'), count: allTotal },

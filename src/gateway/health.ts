@@ -1,4 +1,4 @@
-import { sqlite } from '@core/db';
+import { DB_FILE_PATH, sqlite } from '@core/db';
 
 const LOCK_STALE_MS = 30_000;
 
@@ -168,6 +168,7 @@ export function getGatewayHealth(now = Date.now()) {
     return {
         status: healthy ? 'ok' as const : 'degraded' as const,
         pid: process.pid,
+        dbPath: DB_FILE_PATH,
         uptimeMs: state ? Math.max(0, now - state.startedAt) : 0,
         lock,
         components: { worker, scheduler, watchdog, watchdogCleanup },

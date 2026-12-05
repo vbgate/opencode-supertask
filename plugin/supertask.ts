@@ -946,15 +946,9 @@ const TOOLS = {
                         hint: `请执行 npm install -g opencode-supertask@${result.after} 或 bun add -g opencode-supertask@${result.after}，然后运行 supertask doctor。`,
                     });
                 case "failed": {
-                    let detail = result.error;
-                    if (result.pluginRollbackError) {
-                        detail += result.phase === "gateway-restart"
-                            ? `; Gateway 已回滚，但 OpenCode 插件回滚失败: ${result.pluginRollbackError}`
-                            : `; OpenCode 插件回滚失败: ${result.pluginRollbackError}`;
-                    }
                     return JSON.stringify({
                         success: false,
-                        error: detail,
+                        error: result.error,
                         ...(result.phase === "plugin-install"
                             ? { hint: "Query npm dist-tags.latest, then install that exact version with opencode plugin." }
                             : {}),

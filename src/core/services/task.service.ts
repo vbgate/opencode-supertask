@@ -1421,7 +1421,7 @@ export class TaskService {
                 templateId: tasks.templateId,
                 scheduledAt: tasks.scheduledAt,
                 hasResultLog: sql<number>`CASE WHEN ${tasks.resultLog} IS NOT NULL AND length(${tasks.resultLog}) > 0 THEN 1 ELSE 0 END`,
-                resultLogPreview: sql<string | null>`CASE WHEN ${tasks.resultLog} IS NULL THEN NULL ELSE substr(${tasks.resultLog}, 1, 512) END`,
+                resultLogPreview: sql<string | null>`CASE WHEN ${tasks.resultLog} IS NULL THEN NULL WHEN ${tasks.status} IN ('failed', 'dead_letter') THEN substr(${tasks.resultLog}, -512) ELSE substr(${tasks.resultLog}, 1, 512) END`,
             })
             .from(tasks)
             .$dynamic();

@@ -415,8 +415,9 @@ code, pre, .mono, .m {
   gap: 6px;
   flex: 0 0 auto;
 }
-.kpi-pill.is-zero { opacity: 0.55; }
-.kpi-pill.is-zero:hover { opacity: 0.9; }
+.kpi-pill.is-zero { background: var(--surface-2); border-color: var(--border); color: var(--text-2); }
+.kpi-pill.is-zero .kpi-dot { opacity: 0.55; }
+.kpi-pill.is-zero:hover { background: var(--surface); border-color: var(--border-strong); color: var(--text); }
 .menu-btn { display: none; }
 .view-title {
   margin: 0;
@@ -830,22 +831,24 @@ tbody tr.row-active {
   font-variant-numeric: tabular-nums;
 }
 .metric-chip strong { color: var(--text); font-weight: 660; }
-.log-section { display: flex; flex-direction: column; gap: 6px; }
+.log-section { display: flex; flex-direction: column; gap: 6px; min-width: 0; max-width: 100%; }
 .log-section-head {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   font-size: 11.5px; font-weight: 660; color: var(--text-2);
 }
 .log-pre {
   margin: 0; padding: 11px 12px;
+  min-width: 0; max-width: 100%;
   border: 1px solid var(--border); border-radius: 8px;
   background: var(--surface-2); color: var(--text);
   font-size: 12px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere;
   max-height: 360px; overflow: auto;
 }
 .log-pre.mono { font-size: 11px; color: var(--text-2); }
-.log-pre.command { white-space: pre; overflow-wrap: normal; word-break: normal; overflow-x: auto; }
+.log-pre.command { white-space: pre; overflow-wrap: normal; word-break: normal; overflow-x: auto; max-width: 100%; }
 .log-pre.error { color: var(--red); background: var(--red-soft); border-color: color-mix(in srgb, var(--red) 30%, var(--border)); }
 .log-root-cause {
+  min-width: 0; max-width: 100%;
   padding: 7px 11px; border-radius: 7px;
   border: 1px solid color-mix(in srgb, var(--red) 30%, var(--border));
   background: var(--red-soft); color: var(--red);
@@ -854,18 +857,20 @@ tbody tr.row-active {
 }
 .log-stream-box {
   margin: 0; padding: 12px;
+  min-width: 0; max-width: 100%;
   border-radius: 8px; background: #0c111b; color: #dbe5f3;
   font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
   font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere;
   max-height: 360px; overflow: auto;
 }
-.tool-timeline { display: flex; flex-direction: column; gap: 5px; }
+.tool-timeline { display: flex; flex-direction: column; gap: 5px; min-width: 0; max-width: 100%; }
 .tool-row {
+  min-width: 0; max-width: 100%;
   padding: 7px 10px; border: 1px solid var(--border); border-radius: 7px;
   background: var(--surface-2); display: flex; flex-direction: column; gap: 3px;
 }
 .tool-row.error { border-color: color-mix(in srgb, var(--red) 35%, var(--border)); background: var(--red-soft); }
-.tool-row-top { display: flex; align-items: center; gap: 7px; font-size: 12px; }
+.tool-row-top { display: flex; align-items: center; gap: 7px; font-size: 12px; min-width: 0; }
 .tool-name { font-weight: 650; }
 .tool-summary { flex: 1; min-width: 0; color: var(--text-2); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool-dur { color: var(--text-3); font-size: 11px; font-variant-numeric: tabular-nums; }
@@ -877,7 +882,7 @@ tbody tr.row-active {
   background: var(--surface-2); display: flex; align-items: center; justify-content: space-between; gap: 10px;
 }
 .history-item:hover { border-color: var(--border-strong); }
-.detail-raw, .raw-log { border-top: 1px solid var(--border); padding-top: 10px; }
+.detail-raw, .raw-log { border-top: 1px solid var(--border); padding-top: 10px; min-width: 0; max-width: 100%; }
 .detail-raw summary, .raw-log summary {
   cursor: pointer; font-size: 12px; font-weight: 620; color: var(--text-2);
 }
@@ -889,8 +894,13 @@ tbody tr.row-active {
 }
 
 /* Inline log row on /runs */
-.run-log-row td { padding: 0 12px 12px; background: var(--surface-2); }
+.run-log-row td { padding: 0 12px 12px; background: var(--surface-2); max-width: 0; }
 .inline-log-panel {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  contain: inline-size;
   border: 1px solid var(--border); border-radius: 8px;
   background: var(--surface); padding: 12px;
   display: flex; flex-direction: column; gap: 10px;

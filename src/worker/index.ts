@@ -603,6 +603,7 @@ export class WorkerEngine {
                 entry.timeoutTimer = null;
             }
             const message = 'guardian 退出后受管进程组仍存活或状态不明';
+            entry.guardianDrained = false;
             entry.termination = { kind: 'failure', message };
             entry.quarantined = true;
             markGatewayFailure(
@@ -900,10 +901,11 @@ export class WorkerEngine {
         entry: RunningTask,
         initialSignal: NodeJS.Signals = 'SIGTERM',
     ): Promise<boolean> {
-        // 只有绑定当前 run 身份的独立 IPC 证明才能把 guardian 退出视为整组排空。
-        if (entry.guardianDrained
-            && (entry.child.exitCode !== null || entry.child.signalCode !== null)) return true;
         const pid = entry.child.pid;
+        // 只有绑定当前 run 身份的独立 IPC 证明且内核确认进程组不存在时，才可直接视为排空。
+        if (entry.guardianDrained
+            && (entry.child.exitCode !== null || entry.child.signalCode !== null)
+            && (!pid || inspectSpawnedProcessTreePresence(pid) === 'not-running')) return true;
         if (!pid) return false;
 
         const initialResult = this.signalEntry(entry, initialSignal);
@@ -912,7 +914,8 @@ export class WorkerEngine {
         if (await waitForSpawnedProcessTreeExit(pid, 2_500)) return true;
         if (initialSignal === 'SIGKILL') return false;
         if (entry.guardianDrained
-            && (entry.child.exitCode !== null || entry.child.signalCode !== null)) return true;
+            && (entry.child.exitCode !== null || entry.child.signalCode !== null)
+            && inspectSpawnedProcessTreePresence(pid) === 'not-running') return true;
 
         const forcedResult = this.signalEntry(entry, 'SIGKILL');
         if (forcedResult === 'not-running') return true;

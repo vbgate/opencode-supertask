@@ -4,13 +4,14 @@ import {
     existsSync,
     mkdirSync,
     readdirSync,
+    realpathSync,
     renameSync,
     statSync,
     writeFileSync,
 } from 'fs';
 import { homedir } from 'os';
-import { dirname, join } from 'path';
-import { db, schema } from '@core/db';
+import { dirname, join, resolve } from 'path';
+import { DB_FILE_PATH, db, schema } from '@core/db';
 import type { TaskRunStatus, TaskStatus } from '@core/db/schema';
 import { loadOpenCodeCatalog } from '@core/opencode-catalog';
 import { openCodeExecutable } from '@core/opencode-cli';
@@ -397,10 +398,55 @@ app.get('/api/events', (c) => {
     return new Response(stream, { status: 200, headers: sseHeaders() });
 });
 
+function canonicalizeDbPath(filePath: string): string {
+    if (filePath === ':memory:') return filePath;
+    try {
+        return realpathSync(filePath);
+    } catch {
+        return resolve(filePath);
+    }
+}
+
+function sliceTailRawLog(raw: string, tailLines: number | null): string {
+    if (tailLines === null || !raw) return raw;
+    const lines = raw.split('\n');
+    return lines.length > tailLines ? lines.slice(-tailLines).join('\n') : raw;
+}
+
+const NON_ACTIVE_STREAM_POLL_MS = 1_500;
+
 // Per-run live log SSE stream
 app.get('/api/runs/:id/stream', async (c) => {
     const id = parsePositiveInteger(c.req.param('id'));
     if (id === null) return c.json({ error: 'invalid id' }, 400);
+
+    const expectedPidParam = c.req.query('expectedPid');
+    if (expectedPidParam !== undefined) {
+        const expectedPid = parsePositiveInteger(expectedPidParam);
+        if (expectedPid === null || expectedPid !== process.pid) {
+            return c.json({ error: 'gateway identity mismatch' }, 409);
+        }
+    }
+    const expectedReadyAtParam = c.req.query('expectedReadyAt');
+    if (expectedReadyAtParam !== undefined) {
+        const expectedReadyAt = parsePositiveInteger(expectedReadyAtParam);
+        const currentReadyAt = getGatewayHealth().lock.readyAt;
+        if (expectedReadyAt === null || currentReadyAt === null || expectedReadyAt !== currentReadyAt) {
+            return c.json({ error: 'gateway ready lock mismatch' }, 409);
+        }
+    }
+    const expectedDbParam = c.req.query('expectedDb');
+    if (expectedDbParam !== undefined) {
+        if (!expectedDbParam.trim() || canonicalizeDbPath(expectedDbParam) !== canonicalizeDbPath(DB_FILE_PATH)) {
+            return c.json({ error: 'database scope mismatch' }, 409);
+        }
+    }
+    const tailParam = c.req.query('tail');
+    const tailLines = tailParam !== undefined ? parsePositiveInteger(tailParam) : null;
+    if (tailParam !== undefined && tailLines === null) {
+        return c.json({ error: 'invalid tail' }, 400);
+    }
+
     const run = await TaskRunService.getLogById(id);
     if (!run) return c.json({ error: 'not found' }, 404);
 
@@ -420,11 +466,13 @@ app.get('/api/runs/:id/stream', async (c) => {
                 }
             };
             let keepalive: ReturnType<typeof setInterval> | null = null;
+            let dbPoll: ReturnType<typeof setInterval> | null = null;
             let unsubscribe: (() => void) | null = null;
             const teardown = () => {
                 if (closed) return;
                 closed = true;
                 if (keepalive) clearInterval(keepalive);
+                if (dbPoll) clearInterval(dbPoll);
                 unsubscribe?.();
                 try {
                     controller.close();
@@ -460,7 +508,7 @@ app.get('/api/runs/:id/stream', async (c) => {
 
             // Already finished in DB and not active in memory -> send final snapshot and close immediately
             if (!sub.active && run.status !== 'running') {
-                const raw = run.log;
+                const raw = sliceTailRawLog(run.log, tailLines);
                 safeEnqueue(formatSseFrame('snapshot', {
                     runId: id,
                     status: run.status,
@@ -469,58 +517,84 @@ app.get('/api/runs/:id/stream', async (c) => {
                 safeEnqueue(formatSseFrame('done', {
                     runId: id,
                     status: run.status,
-                    presentation: presentRunLog(raw, run.status !== 'done'),
-                    raw,
+                    presentation: presentRunLog(run.log, run.status !== 'done'),
+                    raw: run.log,
                 }));
                 teardown();
                 return;
             }
 
-            // Not active in memory (either finished in memory or transitioned in DB between read and subscribe)
+            // Not active in memory (either finished in memory, externally updated via CLI/DB, or cross-process)
             if (!sub.active) {
+                let lastSentDbLen = 0;
+                let polling = false;
+                const checkDbOnce = async (initialCheck: boolean) => {
+                    if (closed || polling) return;
+                    polling = true;
+                    try {
+                        const finalSlice = await TaskRunService.getLogById(id);
+                        if (closed) return;
+                        const finalLog = finalSlice?.log ?? run.log;
+                        const finalStatus = finalSlice?.status ?? run.status;
+                        if (!finalSlice || finalStatus !== 'running') {
+                            const deltaOrTail = initialCheck
+                                ? sliceTailRawLog(finalLog, tailLines)
+                                : finalLog.slice(lastSentDbLen);
+                            if (deltaOrTail || initialCheck) {
+                                safeEnqueue(formatSseFrame('snapshot', {
+                                    runId: id,
+                                    status: finalStatus,
+                                    raw: deltaOrTail,
+                                }));
+                            }
+                            safeEnqueue(formatSseFrame('done', {
+                                runId: id,
+                                status: finalStatus,
+                                presentation: presentRunLog(finalLog, finalStatus !== 'done'),
+                                raw: finalLog,
+                            }));
+                            teardown();
+                            return;
+                        }
+                        if (finalLog.length > lastSentDbLen) {
+                            const chunk = initialCheck
+                                ? sliceTailRawLog(finalLog, tailLines)
+                                : finalLog.slice(lastSentDbLen);
+                            lastSentDbLen = finalLog.length;
+                            if (chunk) {
+                                safeEnqueue(formatSseFrame('snapshot', {
+                                    runId: id,
+                                    status: finalStatus,
+                                    raw: chunk,
+                                }));
+                            }
+                        }
+                    } catch {
+                        if (closed) return;
+                        if (sub.finished) {
+                            safeEnqueue(formatSseFrame('done', { runId: id, status: run.status }));
+                            teardown();
+                        }
+                    } finally {
+                        polling = false;
+                    }
+                };
                 keepalive = setInterval(() => {
                     safeEnqueue(encoder.encode(': keepalive\n\n'));
                 }, SSE_KEEPALIVE_MS);
                 keepalive.unref?.();
-                void TaskRunService.getLogById(id).then((finalSlice) => {
-                    if (closed) return;
-                    const finalLog = finalSlice?.log ?? run.log;
-                    const finalStatus = finalSlice?.status ?? run.status;
-                    if (sub.finished || !finalSlice || finalStatus !== 'running') {
-                        safeEnqueue(formatSseFrame('snapshot', {
-                            runId: id,
-                            status: finalStatus,
-                            raw: finalLog,
-                        }));
-                        safeEnqueue(formatSseFrame('done', {
-                            runId: id,
-                            status: finalStatus,
-                            presentation: presentRunLog(finalLog, finalStatus !== 'done'),
-                            raw: finalLog,
-                        }));
-                        teardown();
-                        return;
-                    }
-                    if (finalLog) {
-                        safeEnqueue(formatSseFrame('snapshot', {
-                            runId: id,
-                            status: finalStatus,
-                            raw: finalLog,
-                        }));
-                    }
-                }).catch(() => {
-                    if (closed) return;
-                    if (sub.finished) {
-                        safeEnqueue(formatSseFrame('done', { runId: id, status: run.status }));
-                        teardown();
-                    }
-                });
+                dbPoll = setInterval(() => {
+                    void checkDbOnce(false);
+                }, NON_ACTIVE_STREAM_POLL_MS);
+                dbPoll.unref?.();
+                void checkDbOnce(true);
                 return;
             }
 
             // Replay buffered lines
             if (sub.snapshot.length > 0) {
-                for (const entry of sub.snapshot) {
+                const replay = tailLines !== null ? sub.snapshot.slice(-tailLines) : sub.snapshot;
+                for (const entry of replay) {
                     lastSeq = Math.max(lastSeq, entry.seq);
                     safeEnqueue(formatSseFrame('log', entry));
                 }
@@ -528,7 +602,7 @@ app.get('/api/runs/:id/stream', async (c) => {
                 safeEnqueue(formatSseFrame('snapshot', {
                     runId: id,
                     status: run.status,
-                    raw: run.log,
+                    raw: sliceTailRawLog(run.log, tailLines),
                 }));
             }
 
@@ -1346,21 +1420,28 @@ app.get('/runs', async (c) => {
     const parsedStatus = statusParam ? parseRunStatus(statusParam) : null;
     if (statusParam && !parsedStatus) return c.text('invalid status', 400);
     const requestedCwd = c.req.query('cwd') || '';
-    const cwdFilter = requestedCwd === LEGACY_PROJECT_FILTER ? '' : requestedCwd;
+    const legacyProjectFilter = requestedCwd === LEGACY_PROJECT_FILTER;
+    const cwdFilter = legacyProjectFilter ? '' : requestedCwd;
+    const projectFilter = legacyProjectFilter ? LEGACY_PROJECT_FILTER : cwdFilter;
 
     const limit = 50;
     const offset = (page - 1) * limit;
     const { taskRuns, tasks } = schema;
 
+    const projectCondition = legacyProjectFilter
+        ? or(isNull(tasks.cwd), eq(tasks.cwd, ''))!
+        : cwdFilter
+            ? eq(tasks.cwd, cwdFilter)
+            : null;
     const countConditions: SQL[] = [];
     if (parsedStatus) countConditions.push(eq(taskRuns.status, parsedStatus));
-    if (cwdFilter) countConditions.push(eq(tasks.cwd, cwdFilter));
+    if (projectCondition) countConditions.push(projectCondition);
 
-    const countQuery = cwdFilter
+    const countQuery = projectCondition
         ? db.select({ count: sql<number>`count(*)` }).from(taskRuns).innerJoin(tasks, eq(taskRuns.taskId, tasks.id)).$dynamic()
         : db.select({ count: sql<number>`count(*)` }).from(taskRuns).$dynamic();
-    const allCountQuery = cwdFilter
-        ? db.select({ count: sql<number>`count(*)` }).from(taskRuns).innerJoin(tasks, eq(taskRuns.taskId, tasks.id)).where(eq(tasks.cwd, cwdFilter))
+    const allCountQuery = projectCondition
+        ? db.select({ count: sql<number>`count(*)` }).from(taskRuns).innerJoin(tasks, eq(taskRuns.taskId, tasks.id)).where(projectCondition)
         : db.select({ count: sql<number>`count(*)` }).from(taskRuns);
 
     const [runMetas, totalRow, allTotalRow, sidebar] = await Promise.all([
@@ -1369,11 +1450,11 @@ app.get('/runs', async (c) => {
             offset,
             includePreview: false,
             ...(parsedStatus ? { status: parsedStatus } : {}),
-            ...(cwdFilter ? { cwd: cwdFilter } : {}),
+            ...(legacyProjectFilter ? { legacyCwd: true } : cwdFilter ? { cwd: cwdFilter } : {}),
         }),
         countConditions.length > 0 ? countQuery.where(and(...countConditions)).get() : countQuery.get(),
         parsedStatus ? allCountQuery.get() : Promise.resolve(null),
-        loadSidebarContext(cwdFilter),
+        loadSidebarContext(projectFilter),
     ]);
 
     const total = Number(totalRow?.count ?? 0);
@@ -1382,7 +1463,7 @@ app.get('/runs', async (c) => {
     if (page > totalPages) {
         const params = new URLSearchParams({ page: String(totalPages) });
         if (statusParam) params.set('status', statusParam);
-        if (cwdFilter) params.set('cwd', cwdFilter);
+        if (projectFilter) params.set('cwd', projectFilter);
         return c.redirect(`/runs?${params.toString()}`);
     }
 
@@ -1407,7 +1488,7 @@ app.get('/runs', async (c) => {
     const view = renderRunsView({
         locale,
         runs,
-        cwdFilter,
+        cwdFilter: projectFilter,
         statusFilter: statusParam,
         page,
         totalPages,

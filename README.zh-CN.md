@@ -13,7 +13,7 @@
 
 SuperTask 是面向 OpenCode Agent 的本地**自治任务编排与控制中枢（Autonomous Task Control Plane）**。它把一次性的 `opencode run` 升级为可持续运行的事件驱动 Agent 作业系统：持久化 SQLite WAL 队列、定时调度、指数退避重试、全局批次串行、实时 SSE 日志流、12 个原生插件工具与三段式本地 Web 控制台，一套全有。
 
-OpenCode 能立刻运行一个 Agent；SuperTask 负责在终端关闭、进程失败或机器重启之后，仍然按优先级与依赖持续推进，实时呈现每个步骤、Token、费用、工具调用与可复现命令。
+OpenCode 能立刻运行一个 Agent；SuperTask 负责在终端关闭、进程失败或机器重启之后，仍然按优先级与依赖持续推进，并在有界的 65,536 字符日志尾部内沉淀完成步骤、Token、费用、工具调用与可复现命令。
 
 ## 为什么需要 SuperTask？
 
@@ -102,7 +102,7 @@ flowchart LR
     H --> I[执行历史与 SSE 实时流]
 ```
 
-单实例 Gateway 独占运行状态迁移。客户端负责创建和管理任务，只有 Gateway 能把执行记录标记为开始、完成、失败、重试或取消。外部写入会 best-effort 触发内部唤醒消除轮询空等，Web 控制台与 `supertask logs --follow` 通过 SSE 实时接收事件与日志。
+单实例 Gateway 独占 `running` 与常规执行终态（`done`/`failed`/自动重试）；客户端负责创建、编辑、取消、重试与查询（`run abandon` 仅作为旧版 NULL 协议隔离 run 的人工强确认关闭入口），执行记录状态为 `running | done | failed`。外部写入会 best-effort 触发内部唤醒消除轮询空等，Web 控制台与 `supertask logs --follow` 通过 SSE 实时接收事件与日志。
 
 ## 实测性能（10K 任务 / 50K 执行记录，~229 MB 盘上 SQLite 库）
 
@@ -168,7 +168,7 @@ supertask retry --id 42
 supertask cancel --id 42
 ```
 
-交互式终端自动展示紧凑易读的摘要与表格，非 TTY 管道及显式 `--json` 始终输出可解析 JSON。运行 `supertask --help` 或 `supertask <命令> --help` 查看完整参数（支持 `auto`、`zh-CN` 和 `en`）。
+交互式终端自动展示紧凑易读的摘要与表格，非 TTY 管道及显式 `--json` 在非流式命令下始终输出可解析 JSON（`supertask logs --follow` 会持续输出原始日志行）。运行 `supertask --help` 或 `supertask <命令> --help` 查看完整参数（支持 `auto`、`zh-CN` 和 `en`）。
 
 ## Web 控制台
 
@@ -176,7 +176,7 @@ supertask cancel --id 42
 
 | 页面 | 用途 |
 | --- | --- |
-| 任务队列 | 左侧项目栏（7 天指标 + Gateway 脉搏）、单行顶栏与分段筛选/服务端搜索、多选批量重试/取消/删除、一键克隆与非模态右侧 Inspector 抽屉 |
+| 任务队列 | 左侧项目栏（7 天指标、Gateway 脉搏与底部语言/主题切换）、单行顶栏搜索与正文分段状态筛选、多选批量重试/取消/删除、一键克隆与非模态右侧 Inspector 抽屉 |
 | 定时任务 | 创建和编辑 cron、延迟、循环模板；“立即运行”仍然进入统一队列 |
 | 执行记录 | 轻量化 `/runs` 列表，按需拉取 `/api/runs/:id/log` 行内展开、运行中实时 SSE 流式日志、OpenCode 2.4.3 步骤/Token/费用/工具报错解析、Session 续跑与历史真实命令 |
 | 系统状态 | 已保存/生效配置卡并入四组件健康度网格、并发调优，以及先备份后维护数据库 |

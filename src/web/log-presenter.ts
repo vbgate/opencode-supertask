@@ -299,12 +299,60 @@ export function presentRunLog(log: string, includeErrors = true): RunLogPresenta
 
 export function extractFirstErrorSummary(log: string | null | undefined, maxLength = 140): string | null {
     if (!log) return null;
-    const presented = presentRunLog(log, true);
-    if (presented.errors.length > 0) {
-        return truncateInline(presented.errors[0], maxLength);
+    const structuredErrors: string[] = [];
+    const rawLines: string[] = [];
+    const textParts: string[] = [];
+
+    for (const line of log.split('\n')) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        let parsed: Record<string, unknown> | null = null;
+        try {
+            parsed = recordValue(JSON.parse(trimmed) as unknown);
+        } catch {
+            if (!trimmed.startsWith('{"type":"supertask_command"')) {
+                rawLines.push(trimmed);
+            }
+            continue;
+        }
+        if (!parsed || parsed.type === 'supertask_command') continue;
+
+        const part = recordValue(parsed.part);
+        const eventType = typeof parsed.type === 'string' ? parsed.type : '';
+        const partType = typeof part?.type === 'string' ? part.type : '';
+
+        const tool = typeof part?.tool === 'string'
+            ? part.tool
+            : typeof parsed.tool === 'string' ? parsed.tool : null;
+        if (tool && (eventType === 'tool_use' || partType === 'tool')) {
+            const state = recordValue(part?.state) ?? recordValue(parsed.state);
+            const status = typeof state?.status === 'string' ? state.status : 'completed';
+            const toolError = eventErrorMessage(state?.error);
+            if (status === 'error' || toolError !== null) {
+                structuredErrors.push(toolError ? `${tool}: ${toolError}` : `${tool}: error`);
+            }
+        }
+
+        const error = eventErrorMessage(parsed.error) ?? eventErrorMessage(part?.error);
+        if (error) structuredErrors.push(error);
+
+        const text = typeof part?.text === 'string'
+            ? part.text
+            : typeof parsed.text === 'string' ? parsed.text : null;
+        if (text && (eventType === 'text' || partType === 'text')) {
+            textParts.push(text);
+        }
     }
-    if (presented.text) {
-        const firstLine = presented.text.split('\n').find((line) => line.trim().length > 0);
+
+    if (structuredErrors.length > 0) {
+        return truncateInline(structuredErrors[0], maxLength);
+    }
+    if (rawLines.length > 0) {
+        const nonJsonFragment = rawLines.find((line) => !line.startsWith('"') && !line.endsWith('"}') && !line.endsWith(']}'));
+        return truncateInline(nonJsonFragment ?? rawLines[0], maxLength);
+    }
+    if (textParts.length > 0) {
+        const firstLine = textParts.join('\n').split('\n').find((line) => line.trim().length > 0);
         if (firstLine) return truncateInline(firstLine, maxLength);
     }
     return null;

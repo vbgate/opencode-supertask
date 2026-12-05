@@ -101,11 +101,76 @@ describe('CLI logs SSE Gateway 身份与作用域校验', () => {
 
         const controller = new AbortController();
         const chunks: string[] = [];
+        const requestedUrls: string[] = [];
+        const trackedFetch = async (input: string | URL) => {
+            requestedUrls.push(String(input));
+            return matchingFetch(input);
+        };
         const streamed = await tryFollowViaSse(7, (chunk) => chunks.push(chunk), controller.signal, {
             baseUrl: 'http://127.0.0.1:4680',
-            fetchImpl: matchingFetch,
+            fetchImpl: trackedFetch,
+            tailLines: 25,
         });
         expect(streamed).toBe(true);
         expect(chunks).toEqual(['第一行历史\n', '实时输出\n']);
+        expect(requestedUrls[1]).toContain('expectedPid=42424');
+        expect(requestedUrls[1]).toContain(`expectedReadyAt=${readyAt}`);
+        expect(requestedUrls[1]).toContain('expectedDb=');
+        expect(requestedUrls[1]).toContain('tail=25');
+    });
+
+    test('/health 返回不同 dbPath 时拒绝串读（覆盖在线备份复制 gateway_lock 场景）', async () => {
+        const now = Date.now();
+        const readyAt = now - 150;
+        testDb.sqlite.query(
+            'INSERT INTO gateway_lock (id, pid, acquired_at, heartbeat_at, ready_at) VALUES (1, ?, ?, ?, ?)',
+        ).run(42424, now, now, readyAt);
+
+        const controller = new AbortController();
+        const otherDbFetch = async () => new Response(JSON.stringify({
+            status: 'ok',
+            pid: 42424,
+            dbPath: '/tmp/other-instance/tasks.db',
+            lock: { pid: 42424, readyAt },
+        }), { status: 200 });
+        expect(await verifyGatewayMatchesLocalDb('http://127.0.0.1:4680', controller.signal, otherDbFetch)).toBe(false);
+    });
+
+    test('SSE 未收到 done 事件即遇 EOF 时返回 false 以便回退本库轮询', async () => {
+        const now = Date.now();
+        const readyAt = now - 150;
+        testDb.sqlite.query(
+            'INSERT INTO gateway_lock (id, pid, acquired_at, heartbeat_at, ready_at) VALUES (1, ?, ?, ?, ?)',
+        ).run(42424, now, now, readyAt);
+
+        const encoder = new TextEncoder();
+        const truncatedFetch = async (input: string | URL) => {
+            if (String(input).endsWith('/health')) {
+                return new Response(JSON.stringify({
+                    status: 'ok',
+                    pid: 42424,
+                    lock: { pid: 42424, readyAt },
+                }), { status: 200 });
+            }
+            const stream = new ReadableStream<Uint8Array>({
+                start(ctrl) {
+                    ctrl.enqueue(encoder.encode('event: log\ndata: {"line":"中途断流前日志"}\n\n'));
+                    ctrl.close();
+                },
+            });
+            return new Response(stream, {
+                status: 200,
+                headers: { 'content-type': 'text/event-stream' },
+            });
+        };
+
+        const controller = new AbortController();
+        const chunks: string[] = [];
+        const done = await tryFollowViaSse(7, (chunk) => chunks.push(chunk), controller.signal, {
+            baseUrl: 'http://127.0.0.1:4680',
+            fetchImpl: truncatedFetch,
+        });
+        expect(done).toBe(false);
+        expect(chunks).toEqual(['中途断流前日志\n']);
     });
 });

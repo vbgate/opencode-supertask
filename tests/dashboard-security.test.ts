@@ -1412,4 +1412,65 @@ describe('Dashboard 安全边界', () => {
             rmSync(dir, { recursive: true, force: true });
         }
     });
+
+    test('/api/runs/:id/stream 校验实例/库身份、支持 tail 截断，且非内存活跃 run 外部结束后自动闭合', async () => {
+        const task = await TaskService.add({
+            name: 'SSE 身份与外部结束测试',
+            agent: 'build',
+            prompt: 'test stream',
+            cwd: process.cwd(),
+        });
+        const run = await TaskRunService.create({ taskId: task.id, status: 'running' });
+
+        // 1. 身份/库作用域不匹配时原子拒绝（409）
+        const wrongPid = await dashboardApp.request(`http://localhost/api/runs/${run.id}/stream?expectedPid=99999999`);
+        expect(wrongPid.status).toBe(409);
+
+        const wrongDb = await dashboardApp.request(`http://localhost/api/runs/${run.id}/stream?expectedDb=${encodeURIComponent('/tmp/definitely-other.db')}`);
+        expect(wrongDb.status).toBe(409);
+
+        // 2. 非内存活跃 running run 被外部直接写入终态后，轮询复查应发送 done 并自动关闭流
+        const streamRes = await dashboardApp.request(`http://localhost/api/runs/${run.id}/stream?expectedPid=${process.pid}`);
+        expect(streamRes.status).toBe(200);
+        setTimeout(() => {
+            void TaskRunService.fail(run.id, 'line-a\nline-b\nline-c');
+        }, 120);
+        const body = await streamRes.text();
+        expect(body).toContain('event: done');
+        expect(body).toContain('line-c');
+
+        // 3. 已完成 run 支持 tail 参数只回放最后 N 行 snapshot
+        const tailRes = await dashboardApp.request(`http://localhost/api/runs/${run.id}/stream?tail=1`);
+        expect(tailRes.status).toBe(200);
+        const tailBody = await tailRes.text();
+        const snapshotFrame = tailBody.split('\n\n').find((frame) => frame.startsWith('event: snapshot')) ?? '';
+        expect(snapshotFrame).toContain('"raw":"line-c"');
+        expect(snapshotFrame).not.toContain('line-a');
+    });
+
+    test('/runs?cwd=__supertask_legacy__ 仅展示并统计旧版无目录任务的执行记录', async () => {
+        const normalTask = await TaskService.add({
+            name: '正常项目任务',
+            agent: 'build',
+            prompt: 'p',
+            cwd: process.cwd(),
+        });
+        await TaskRunService.create({ taskId: normalTask.id, status: 'done' });
+
+        const legacyInserted = await testDb.db.insert(testDb.schema.tasks).values({
+            name: '旧版无目录任务',
+            agent: 'build',
+            prompt: 'legacy',
+            cwd: null,
+            status: 'done',
+        }).returning().get();
+        await TaskRunService.create({ taskId: legacyInserted.id, status: 'done' });
+
+        const res = await dashboardApp.request('http://localhost/runs?cwd=__supertask_legacy__');
+        expect(res.status).toBe(200);
+        const html = await res.text();
+        expect(html).toContain('旧版无目录任务');
+        expect(html).not.toContain('正常项目任务');
+        expect(html).toContain('<span class="kpi-count">1</span>');
+    });
 });

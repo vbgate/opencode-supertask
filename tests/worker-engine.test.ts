@@ -1180,6 +1180,80 @@ process.kill(process.pid, 'SIGTERM');
         }
     });
 
+    test('guardian 退出后若受管进程组仍存活，handleChildClose 清除 guardianDrained 且后续 killEntry 不会凭旧证明提前解除隔离', async () => {
+        const cfg = createConfig();
+        const worker = new WorkerEngine(cfg);
+        workers.push(worker);
+
+        const task = await TaskService.add({
+            name: '残留进程组隔离验证',
+            agent: 'test-agent',
+            prompt: 'verify quarantine',
+            batchId: 'quarantine-batch',
+            maxRetries: 0,
+        });
+        await TaskService.start(task.id);
+        const run = await TaskRunService.create({ taskId: task.id, status: 'running' });
+
+        // 启动一个真实独立进程组（PGID === sleeper.pid）模拟 guardian 退出后组内仍有残留进程
+        const sleeper = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
+        expect(sleeper.pid).toBeDefined();
+
+        try {
+            const fakeEntry = {
+                task,
+                runId: run.id,
+                child: {
+                    pid: sleeper.pid,
+                    exitCode: 0,
+                    signalCode: null,
+                },
+                launchCommandArgs: ['/bin/true'],
+                launchIdentity: 'identity-quarantine-test',
+                output: { toString: () => '' },
+                timeoutTimer: null,
+                settled: false,
+                settlementPromise: null,
+                quarantined: false,
+                guardianDrained: true,
+                termination: null as { kind: 'cancel' | 'failure' | 'shutdown'; message: string } | null,
+                terminationPromise: null,
+            };
+
+            const internals = worker as unknown as {
+                runningTasks: Map<number, typeof fakeEntry>;
+                handleChildClose: (entry: typeof fakeEntry, code: number | null, signal: NodeJS.Signals | null) => void;
+                killEntry: (entry: typeof fakeEntry, initialSignal?: NodeJS.Signals) => Promise<boolean>;
+                signalEntry: (entry: typeof fakeEntry, signal: NodeJS.Signals) => 'signalled' | 'not-running' | 'mismatch' | 'unknown';
+            };
+            internals.runningTasks.set(task.id, fakeEntry);
+
+            internals.handleChildClose(fakeEntry, 0, null);
+            expect(fakeEntry.quarantined).toBe(true);
+            expect(fakeEntry.guardianDrained).toBe(false);
+            expect(fakeEntry.settled).toBe(false);
+
+            // 模拟下一轮 reconcileQuarantinedTasks 时内核身份不匹配/无法终止：killEntry 必须返回 false 而不得凭旧证明放行
+            const originalSignalEntry = internals.signalEntry.bind(internals);
+            internals.signalEntry = () => 'mismatch';
+            try {
+                fakeEntry.guardianDrained = true; // 即使有人误留 true，killEntry 仍需复核内核进程组
+                const exited = await internals.killEntry(fakeEntry, 'SIGTERM');
+                expect(exited).toBe(false);
+                expect(fakeEntry.settled).toBe(false);
+            } finally {
+                internals.signalEntry = originalSignalEntry;
+            }
+        } finally {
+            if (sleeper.pid) {
+                try {
+                    process.kill(-sleeper.pid, 'SIGKILL');
+                } catch {
+                }
+            }
+        }
+    });
+
     test('Linux /proc 扫描要求观测到自身 PID 且 handleChildClose 在退出后复核内核进程组', () => {
         const launcherSrc = readFileSync(join(process.cwd(), 'src/worker/launcher.ts'), 'utf8');
         expect(launcherSrc).toContain('let sawSelf = false');

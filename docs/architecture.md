@@ -39,7 +39,7 @@ Dashboard ────────┘   │    ↑                 ↑
 |---|---|---|
 | Service 层 | 校验、CRUD、状态流转、索引化队列派发、批量操作、数据库维护 | [`src/core/services/`](../src/core/services/) |
 | 数据层 | SQLite 连接、WAL、expand-only 迁移（含 `0009` 7 条索引）、外键校验、单例锁表 | [`src/core/db/index.ts`](../src/core/db/index.ts) |
-| 事件总线 | 全局任务/模板/健康事件广播、单 run 有界环形日志缓冲与零空等唤醒 | [`src/gateway/events.ts`](../src/gateway/events.ts) |
+| 事件总线 | 全局任务/模板事件广播、单 run 有界环形日志缓冲与零空等唤醒 | [`src/gateway/events.ts`](../src/gateway/events.ts) |
 | Worker | 抢占任务、启动 guardian launcher 与目标 Agent、心跳、超时、SSE 日志推送与结果落库 | [`src/worker/index.ts`](../src/worker/index.ts)、[`src/worker/launcher.ts`](../src/worker/launcher.ts) |
 | Scheduler | 检查到期模板并克隆普通任务、发布变更事件与唤醒 Worker | [`src/gateway/scheduler/`](../src/gateway/scheduler/) |
 | Watchdog | 恢复心跳过期任务、清理历史数据 | [`src/gateway/watchdog/`](../src/gateway/watchdog/) |
@@ -50,7 +50,7 @@ Dashboard ────────┘   │    ↑                 ↑
 
 Gateway 启动时按以下顺序工作：
 
-1. 初始化数据库，自动执行 `drizzle/` migrations，开启外键并运行 `PRAGMA foreign_key_check`；有孤立记录时直接拒绝启动。`0005` 起 migration 强制 expand-only，以保证新版本未 ready 时 PM2 仍可安全回滚到 N-1 二进制。
+1. 初始化数据库，自动执行 `drizzle/` migrations 并开启外键；首次建库或迁移数量变化时运行全库 `PRAGMA foreign_key_check`，有孤立记录时直接拒绝启动。`0005` 起 migration 强制 expand-only，以保证新版本未 ready 时 PM2 仍可安全回滚到 N-1 二进制。
 2. 用 `BEGIN IMMEDIATE` 更新 `gateway_lock`。锁每 10 秒心跳；活跃或身份无法确认的 Gateway PID 会阻止双主，身份识别覆盖直接 Gateway 入口和公开的 `supertask gateway`/CLI 前台入口；陈旧锁若已确认 PID 被无关进程复用才安全接管。旧 owner 更新不到自己的锁时会自停；此时 `ready_at` 仍为空。
 3. 加载并校验配置；非法配置直接失败，不静默回退。
 4. 启动前先执行 `assertNoOrphanRunningTaskRuns()` 拦截历史或受损库中失去父任务的孤立 `running` `task_runs`（命中即失败关闭并释放锁），再收敛孤儿运行态和不可恢复依赖，初始化 Scheduler，随后绑定内嵌 Dashboard（显式配置 `idleTimeout: 60` 避免 Bun 默认 10 秒超时误断 15 秒心跳的 SSE 长连接）；所有可能阻止启动的初始化完成后才启动 Watchdog 与 Worker，并把当前包版本和 `ready_at` 一起写入锁。Dashboard 端口冲突等启动失败不会先执行队列任务。
@@ -77,9 +77,9 @@ OpenCode 2.x: opencode run --standalone --title=<task.name> --agent <task.agent>
 退出码 0 → task/run done；其他退出或启动错误 → task/run failed 或 dead_letter
 ```
 
-Worker 通过无 LLM 的 launcher 直接执行目标 Agent，不再嵌套 `supertask-runner`。新 run 使用 `gated-v3-token-guardian`：每次执行生成独立 UUID，同时写入 `task_runs.locked_by` 和 launcher argv；Watchdog 只有在 launcher 路径、OpenCode 参数和该 UUID 全部匹配时才会向进程组发信号。launcher 在 PID 成功落库前不会启动 OpenCode；父进程提前退出会关闭握手管道，避免产生未登记的执行进程。OpenCode 及仍属于受管进程组的后代全部退出后（Linux `/proc` 扫描要求观测到自身 PID 否则回退 `ps`，macOS 亦要求观测到自身 PID），launcher 必须通过不传递给 OpenCode 的 IPC 返回绑定该 UUID 的排空证明；Worker 在 guardian 退出后还会做一次内核进程组复核，无证明或进程组仍存活时保持 run 与批次隔离。受管 OpenCode 进程带有 `SUPERTASK_MANAGED_RUN=1`，插件在该上下文拒绝执行升级，避免任务删除并等待承载自己的 Gateway；升级只能从外部 CLI 或非队列会话发起。`task.agent=supertask-runner` 会被明确拒绝并进入死信。
+Worker 通过无 LLM 的 launcher 直接执行目标 Agent，不再嵌套 `supertask-runner`。新 run 使用 `gated-v3-token-guardian`：每次执行生成独立 UUID，同时写入 `task_runs.locked_by` 和 launcher argv；Watchdog 只有在 launcher 路径、OpenCode 参数和该 UUID 全部匹配时才会向进程组发信号。launcher 在 PID 成功落库前不会启动 OpenCode；父进程提前退出会关闭握手管道，避免产生未登记的执行进程。OpenCode 及仍属于受管进程组的后代全部退出后（Linux `/proc` 扫描要求观测到自身 PID 否则回退 `ps`；macOS `ps -g` 快速路径同样要求观测到自身 PID，否则回退 `ps -axo`），launcher 必须通过不传递给 OpenCode 的 IPC 返回绑定该 UUID 的排空证明；Worker 在 guardian 退出后还会做一次内核进程组复核——无证明但内核确认进程组已消失时直接按失败结算，而进程组仍存活或状态不明时清除排空标记并保持 run 与批次隔离（后续轮询同样须经内核复核通过才可解除）。受管 OpenCode 进程带有 `SUPERTASK_MANAGED_RUN=1`，插件在该上下文拒绝执行升级，避免任务删除并等待承载自己的 Gateway；升级只能从外部 CLI 或非队列会话发起。`task.agent=supertask-runner` 会被明确拒绝并进入死信。
 
-新执行记录会快照实际模型和 variant，并在 OpenCode JSONL 前附加一条 SuperTask 命令元数据，保存 Worker 真正传给 launcher 的可执行文件、参数数组和 `cwd`。Dashboard 的 `src/web/log-presenter.ts` 从该结构生成可复制的终端命令，并解析 OpenCode 1.x 与 2.4.3+ 的步骤（`step_start`/`step_finish`）、Token、费用、工具调用、Agent 文本、错误与折叠原始 JSONL；`/runs` 首屏仅加载轻量元数据（`TaskRunService.listMeta`），点击后再按需拉取 `/api/runs/:id/log` 或接入 `/api/runs/:id/stream` 实时流。variant 为空时不传 `--variant`，由 Agent/模型配置决定；非空时按版本传递。
+新执行记录会快照任务配置的模型和 variant（使用 `provider/model#variant` 合并写法且未单填 variant 时保留原串，在构造 CLI 参数时按版本拆分），并在 OpenCode JSONL 前附加一条 SuperTask 命令元数据，保存 Worker 真正传给 launcher 的可执行文件、参数数组和 `cwd`。Dashboard 的 `src/web/log-presenter.ts` 从该结构生成可复制的终端命令，并解析 OpenCode 1.x 与 2.4.3+ 的完成步骤（`step_finish`）、Token、费用、工具调用、Agent 文本、错误与折叠原始 JSONL；`/runs` 首屏仅加载轻量元数据（`TaskRunService.listMeta`），点击后再按需拉取 `/api/runs/:id/log` 或接入 `/api/runs/:id/stream` 实时流。variant 为空时不传 `--variant`，由 Agent/模型配置决定；非空时按版本传递。
 
 ### OpenCode 1.x / 2.x（已实测 2.4.3）兼容
 
@@ -101,7 +101,7 @@ Worker 通过无 LLM 的 launcher 直接执行目标 Agent，不再嵌套 `super
 
 Dashboard 的文件夹浏览只作用于回环地址上的本机路径选择。选定 `cwd` 后，Gateway 以该目录为工作目录读取能力目录并按 30 秒缓存：1.x 执行 `opencode agent list` 和 `opencode models --verbose`（并过滤 1.x 未标记的 hidden 内置 Agent）；2.x 经后台服务执行 `opencode api agent.list` / `model.list`（过滤 `enabled === false` 模型），因 2.x 按目录惰性加载首个请求可能为空、大 JSON 经管道偶发截断，两者都有界重试；新任务下拉框过滤 `subagent` 和历史 `supertask-runner`，只提供可直接传给 `opencode run --agent` 的 Agent，并按模型元数据列出其声明支持的 variants。编辑旧任务时保留数据库原值，即使该模型或 variant 当前不可发现也不会因不相关编辑被强制改写。
 
-`running`、任务终态和 `task_runs` 执行终态只由 Gateway 写入。CLI 和插件不暴露 `start/done/fail`，避免外部调用制造没有 owner/PID 的运行记录或让任务与 run 状态分裂。Worker 的候选筛选与 `running` 转换由 `claimNext` 在同一即时事务完成，并使用事务返回的最新任务快照，外部编辑不能插入两阶段窗口破坏批次串行或让 Worker 执行旧配置。普通任务的可编辑配置由 `TaskService.update` 统一处理，只接受 `pending`、`failed` 和 `dead_letter`；不允许迁移 `cwd` 或改依赖，运行中与完成/取消终态拒绝修改，避免已执行 run 与任务配置失真。`TaskService.clone` 克隆任意历史任务为新 `pending` 任务并默认清空 `dependsOn`（避免克隆已终态/丢失依赖的任务失败，需要依赖时显式传入）；`cancelBatch` 先全量取消选中任务再统一级联下游 `dead_letter`，`retryIds` 在单写事务内按根到叶收敛，均不受多选顺序影响。Dashboard 与 CLI 共用这些边界。
+`running` 与常规执行结果（`done`/`failed`）只由 Gateway 写入；CLI 与插件不暴露 `start/done/fail`，避免外部调用制造没有 owner/PID 的运行记录或让任务与 run 状态分裂（用户侧允许显式 `cancel` 将任务置为 `cancelled`，`run abandon` 仅作为旧版 NULL 协议隔离 run 的人工强确认关闭入口）。Worker 的候选筛选与 `running` 转换由 `claimNext` 在同一即时事务完成，并使用事务返回的最新任务快照，外部编辑不能插入两阶段窗口破坏批次串行或让 Worker 执行旧配置。普通任务的可编辑配置由 `TaskService.update` 统一处理，只接受 `pending`、`failed` 和 `dead_letter`；不允许迁移 `cwd` 或改依赖，运行中与完成/取消终态拒绝修改，避免已执行 run 与任务配置失真。`TaskService.clone` 克隆任意历史任务为新 `pending` 任务并默认清空 `dependsOn`（避免克隆已终态/丢失依赖的任务失败，需要依赖时显式传入）；`cancelBatch` 先全量取消选中任务再统一级联下游 `dead_letter`，`retryIds` 在单写事务内按根到叶收敛，均不受多选顺序影响。Dashboard 与 CLI 共用这些边界。
 
 ## 状态与重试语义
 
@@ -131,8 +131,8 @@ pending / running / failed ──cancel──> cancelled
 - 进程组排空后的数据库结算若暂时失败，Worker 继续持有任务、批次和心跳，先按 `250ms → 1s → 4s` 快速重试，随后在 Gateway 存活期间每 5 秒低频重试，避免丢失已知退出结果或等待 Watchdog 超时。停机时会在完整 `shutdownGracePeriodMs` 内继续结算，宽限期耗尽后才按 at-least-once 语义交给 Watchdog。
 - Gateway 获得单实例锁后、Worker 接单前，会把不存在 active run 的遗留 `running` 任务恢复为 `pending`；run 先记录 owner 与等待握手的 launcher PID，再允许 launcher 启动 OpenCode，关闭创建 run 到持久化子进程身份之间的崩溃窗口。
 - 升级前旧版产生的 `launch_protocol IS NULL`、child PID 为空且 owner 已退出的 run 默认永久隔离。公开的 `run abandon` 只在任务已取消并经人工强确认后关闭这类 run；任何非空未知/受管协议、存活 owner 或已记录 PID 都 fail-closed，避免未来协议被旧 CLI 当作 legacy 绕过。
-- 输出采用环形数组缓冲且仅保留最后 64 KiB（淘汰槽位即时清空引用避免大行滞留内存）；发现 JSON 输出中的首个顶层 `sessionID` 会写入执行记录。`GatewayEventBus` 的单 run 日志缓冲亦按行数与字节上限淘汰并清空旧槽位引用。
-- SSE 实时流（`/api/runs/:id/stream`）在订阅后若运行不在内存活跃态会复查数据库，防止“读库→订阅”结束竞态导致客户端挂死；`supertask logs --follow` 连接 SSE 前会通过 `/health` 核对目标进程 `pid` 与 `lock.readyAt` 均匹配本库新鲜 ready `gateway_lock`，不匹配时自动回退本库轮询，防止跨实例串读。
+- 输出采用环形数组缓冲且仅保留最后 65,536 个字符（UTF-16 码元，ASCII 下约 64 KiB，淘汰槽位即时清空引用避免大行滞留内存）；发现 JSON 输出中的首个顶层 `sessionID` 会写入执行记录。`GatewayEventBus` 的单 run 日志缓冲亦按行数与字节上限淘汰并清空旧槽位引用。
+- SSE 实时流（`/api/runs/:id/stream`）在订阅后若运行不在内存活跃态会立即并周期性复查数据库，防止“读库→订阅”结束竞态或外部写终态（如 `run abandon`）导致客户端挂死；`supertask logs --follow` 连接 SSE 前会通过 `/health` 核对目标进程 `pid`、`dbPath` 与 `lock.readyAt`，并在流请求本身原子附带 `expectedPid`/`expectedReadyAt`/`expectedDb`/`tail` 复核，不匹配或未收到 `done` 提前断流时自动回退本库轮询，杜绝跨实例/备份库串读与提前退出。
 
 该实现提供 at-least-once 倾向的本地恢复，不保证 exactly-once。任务执行外部副作用时，应自行设计幂等键或可重复执行策略。
 
@@ -142,11 +142,11 @@ pending / running / failed ──cancel──> cancelled
 
 - Scheduler 只克隆普通任务，实际执行仍遵循队列优先级、批次、重试和超时规则。
 - Dashboard 创建和编辑都复用 `TaskTemplateService` 的校验；编辑在即时事务内重算 `nextRunAt`，保留启用状态和历史执行时间，并只影响之后生成的任务。Scheduler 克隆前会核对扫描到的触发时间，避免并发编辑后按旧时间提前执行。
-- `maxInstances` 只限制自动调度，统计同模板下 `pending`、`running` 和仍有自动重试预算的 `failed`。Dashboard 手动“立即运行一次”始终创建普通 `pending` 任务；该任务仍计入后续自动调度的活跃实例数，并在 Worker 全局并发已满时排队。
+- `maxInstances` 只限制自动调度，统计同模板下 `pending`、`running`、仍有自动重试预算的 `failed`，以及仍挂着未关闭 `running` run 的 `cancelled` 任务。Dashboard 手动“立即运行一次”始终创建普通 `pending` 任务；该任务仍计入后续自动调度的活跃实例数，并在 Worker 全局并发已满时排队。
 - `cron`/`recurring` 到期但已达 `maxInstances` 时会原子推进到下一触发点，避免每个 tick 重复抢写同一模板；`delayed` 仍保持原触发点等待空位。
 - 到期扫描按 `(nextRunAt, id)` 使用每批 100 条的游标，单个 tick 不会把全部过期模板一次性装入内存。
 - `delayed` 成功克隆一次后自动禁用。
-- `cron` 与 `recurring` 的下一次时间基于本次成功克隆时的当前时间计算。
+- `cron` 的下一次时间基于本次成功克隆时的当前时间计算；`recurring` 按原计划触发点推进整数个间隔周期，避免调度延迟累积漂移。
 - 当前没有可配置的 catch-up/backfill；Gateway 离线期间错过的多个周期不会逐个补跑。恢复后最多生成一个到期实例，再从当前时间计算下一次。
 
 ## 关键架构决策

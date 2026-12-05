@@ -121,3 +121,40 @@ test('服务端搜索、多选批量操作条与 /runs 按需行内日志展开�
     await expect(firstLogRow).toBeVisible();
     await expect(firstLogRow).toContainText('Missing STAGING_TOKEN');
 });
+
+test('/runs 展开超长单行命令仅在命令框内横向滚动，不撑破表格与右侧操作列', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/runs');
+
+    const firstLogRow = page.locator('tr.run-log-row').first();
+    await page.locator('button[onclick^="toggleRunLog("]').first().click();
+    await expect(firstLogRow).toBeVisible();
+
+    const commandPre = firstLogRow.locator('.log-pre.command');
+    await expect(commandPre).toBeVisible();
+
+    // 确认测试夹具确实产生超长单行命令，且仅在命令框自身内部横向滚动
+    const commandScroll = await commandPre.evaluate((el) => ({
+        scrollWidth: el.scrollWidth,
+        clientWidth: el.clientWidth,
+    }));
+    expect(commandScroll.scrollWidth).toBeGreaterThan(commandScroll.clientWidth);
+
+    // 表格容器不得因展开长命令出现整表撑宽
+    const tableWrap = page.locator('.table-wrap').first();
+    const wrapScroll = await tableWrap.evaluate((el) => ({
+        scrollWidth: el.scrollWidth,
+        clientWidth: el.clientWidth,
+    }));
+    expect(wrapScroll.scrollWidth).toBeLessThanOrEqual(wrapScroll.clientWidth + 2);
+
+    // 命令框与最右侧操作按钮必须完整落在表格容器视口内
+    const wrapBox = await tableWrap.boundingBox();
+    const commandBox = await commandPre.boundingBox();
+    const rightActionBox = await page.locator('tr.run-summary-row').first().locator('button[onclick^="openRunInspector("]').boundingBox();
+    expect(wrapBox).not.toBeNull();
+    expect(commandBox).not.toBeNull();
+    expect(rightActionBox).not.toBeNull();
+    expect(commandBox!.x + commandBox!.width).toBeLessThanOrEqual(wrapBox!.x + wrapBox!.width + 2);
+    expect(rightActionBox!.x + rightActionBox!.width).toBeLessThanOrEqual(wrapBox!.x + wrapBox!.width + 2);
+});

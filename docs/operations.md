@@ -102,13 +102,13 @@ supertask db check   # 完整性、外键、业务表和运行状态检查
 | PM2 管理锁等待 | `15000` ms | `SUPERTASK_PM2_MANAGEMENT_LOCK_TIMEOUT_MS`；超过后拒绝并发生命周期操作 |
 | macOS supervisor 命令超时 | 继承 PM2 命令硬超时 | `SUPERTASK_PM2_SUPERVISOR_COMMAND_TIMEOUT_MS` 可单独覆盖 |
 
-数据库连接启用 WAL 和 5 秒 `busy_timeout`。每次新连接初始化会自动执行 migrations、启用外键并检查孤立记录；检查失败会拒绝继续运行，不会自动删除用户数据。为了让 PM2 在新版未 ready 时安全恢复旧 Gateway，`0005` 起 migration 只允许 expand-only 变更：新增表、非唯一索引，以及可空或带默认值的新增列。删除、重命名、收紧约束和数据改写必须放到后续 contract 版本，等旧二进制不再是回滚目标后执行。
+数据库连接启用 WAL 和 5 秒 `busy_timeout`。每次新连接初始化会自动执行 migrations 并启用外键；首次建库或迁移数变化时会运行全库 `PRAGMA foreign_key_check`（Gateway 每次启动还会额外执行 `assertNoOrphanRunningTaskRuns()` 拦截孤立 `running` 执行记录），检查失败会拒绝继续运行，不会自动删除用户数据。为了让 PM2 在新版未 ready 时安全恢复旧 Gateway，`0005` 起 migration 只允许 expand-only 变更：新增表、非唯一索引，以及可空或带默认值的新增列。删除、重命名、收紧约束和数据改写必须放到后续 contract 版本，等旧二进制不再是回滚目标后执行。
 
 PM2 生命周期操作和 macOS supervisor 始终先获取 `PM2_HOME/supertask-gateway.manage.sqlite` 这一 canonical 锁。为兼容旧安装曾通过 `SUPERTASK_PM2_MANAGEMENT_LOCK` 指定的路径，新版本会从当前环境、PM2 dump/运行环境和 LaunchAgent 恢复旧锁，并按固定顺序同时持有 canonical 与全部旧锁后才修改 PM2；后续 shell 即使不再携带旧变量，也不会绕过仍在运行的旧 supervisor。若已安装 LaunchAgent 保存的 `PM2_HOME` 与当前 CLI 不同，所有生命周期和数据库维护操作都会在修改前失败关闭；请按错误提示用原 `PM2_HOME` 重试，避免两个 PM2 daemon 反复争抢同一 Gateway。
 
 CLI 的任务/模板 ID、优先级、重试次数和列表数量均按完整十进制整数解析；带尾随字符、小数、越界值和未知任务状态会返回非零退出码，不会再由 `parseInt` 静默截断。
 
-CLI 帮助、`doctor`、数据库维护及常规任务命令的交互式终端输出均支持 `auto | zh-CN | en`（紧凑可读摘要与表格）。默认 `auto` 根据 `LC_ALL`、`LC_MESSAGES`、`LANG` 选择，非中文 locale 回退英文；可用全局 `--lang` 或 `SUPERTASK_LANG` 覆盖。非 TTY 管道或显式 `--json` 始终保持可解析 JSON（字段与底层诊断错误原样保留），不破坏 Agent、管道和脚本解析。CLI 入口采用按子命令懒加载分块以降低冷启动开销。
+CLI 帮助、`doctor`、数据库维护及常规任务命令的交互式终端输出均支持 `auto | zh-CN | en`（紧凑可读摘要与表格）。默认 `auto` 根据 `LC_ALL`、`LC_MESSAGES`、`LANG` 选择，非中文 locale 回退英文；可用全局 `--lang` 或 `SUPERTASK_LANG` 覆盖。非 TTY 管道或显式 `--json` 在非流式命令下始终保持可解析 JSON（字段与底层诊断错误原样保留；`supertask logs --follow` 会持续输出原始日志行以便实时追踪），不破坏 Agent、管道和脚本解析。CLI 入口采用按子命令懒加载分块以降低冷启动开销。
 
 ## 完整配置
 
@@ -188,8 +188,8 @@ supertask template trigger --id 1
 ```
 
 - `supertask add` / `supertask edit` 支持 `--prompt-file <path>` 读取多行 Markdown 提示词（与 `--prompt` 互斥）。
-- `supertask clone`（以及插件 `supertask_clone`、Web 一键克隆）默认清空 `dependsOn`，防止克隆已终态或已删除依赖的历史任务报错；如需依赖请显式指定 `--depends-on`。
-- `supertask logs --follow` 在尝试连接目标端口 SSE（`/api/runs/:id/stream`）前，会先请求 `/health` 核对目标进程 `pid` 与 `lock.readyAt` 均匹配当前数据库的新鲜 ready `gateway_lock`；若端口被其他实例占用或锁不匹配，自动回退为安全读取本库的轮询模式。
+- `supertask clone`（以及插件 `supertask_clone`、Web 一键克隆）默认清空 `dependsOn`，防止克隆已终态或已删除依赖的历史任务报错；如需依赖请显式指定 `-d` / `--depends <taskId>`。
+- `supertask logs --follow` 在尝试连接目标端口 SSE（`/api/runs/:id/stream`）前，会先请求 `/health` 核对目标进程 `pid`、`dbPath` 与 `lock.readyAt` 均匹配当前数据库的新鲜 ready `gateway_lock`，并在流请求本身原子附带 `expectedPid`/`expectedReadyAt`/`expectedDb`/`tail` 参数复核；若端口被其他实例占用、指向不同库或未收到 `done` 提前断流，自动回退为安全读取本库的轮询模式。
 - 若任务的 `dependsOn` 已丢失、跨 `cwd` 或进入不可恢复终态，单个和批量重试都会跳过该任务，避免生成永远无法执行的 `pending`。批量取消与批量重试均不受勾选/传入 ID 顺序影响。
 
 `cwd` 同时是项目分组、查询隔离键和 OpenCode 子进程工作目录。插件、CLI、Dashboard 和定时任务模板在入库前都会拒绝空字符串、相对路径、不存在路径和文件路径；旧数据库中遗留的非法 `cwd` 若被 Worker 取到，会直接记录一次失败并进入 `dead_letter`，不会启动 OpenCode 或反复刷错。Dashboard 的任务首页按 `cwd` 汇总运行、排队和异常数量；新建普通任务时选择同一路径即可先看到该项目当前是否有任务执行。`batchId` 是独立于项目分组的全局串行键：所有相同非空值的任务不会同时执行，空白值统一保存为无批次；需要确定完成顺序时使用 `dependsOn`。
@@ -209,11 +209,11 @@ Dashboard 的“定时任务”页可以直接创建和编辑 `cron`、固定间
 
 任务页和执行记录页的“继续会话”会从服务端按 run ID 读取已捕获的 Session ID，校验格式后复制 `cd <执行目录> && <该 run 实际使用的 opencode> --session <sessionId>`（旧 run 没有命令元数据时回退到任务 `cwd` 和当前 `SUPERTASK_OPENCODE_BIN`），保证用执行时的 OpenCode 版本在原项目中继续；完整 Session ID 不写入页面 HTML。浏览器拒绝异步写剪贴板时会弹出已选中命令的手动复制框。界面中的“等待重试”对应内部 `failed`，仍会按退避策略自动执行；“已停止”对应内部 `dead_letter`，可能是重试用尽或依赖无法继续，系统不会再自动运行，需要查看失败原因后手动重试。
 
-定时任务的 `maxInstances` 只限制自动调度，统计它产生的 `pending`、`running` 和仍有自动重试预算的 `failed`。Dashboard 的“立即运行一次”始终按当前模板创建普通 `pending` 任务；若 Worker 全局并发已满，它会留在队列等待。手动创建的任务仍计入后续自动调度的活跃实例数。不会回放离线期间错过的每个周期。
+定时任务的 `maxInstances` 只限制自动调度，统计它产生的 `pending`、`running`、仍有自动重试预算的 `failed`，以及尚有未关闭 `running` run 的 `cancelled` 任务。Dashboard 的“立即运行一次”始终按当前模板创建普通 `pending` 任务；若 Worker 全局并发已满，它会留在队列等待。手动创建的任务仍计入后续自动调度的活跃实例数。不会回放离线期间错过的每个周期。
 
 ## 健康检查与可观测性
 
-Gateway 提供 `/health`，只有 PM2 PID 匹配新鲜 `gateway_lock.ready_at`，且 Worker、Scheduler、Watchdog、历史清理最近仍有活动并且最近一次循环已经从错误中恢复时才返回 200。响应包含每个组件的 `lastSuccessAt`、`consecutiveFailures` 和 `lastError`。`doctor` 在 macOS 还会校验已加载 LaunchAgent 的 PM2 绝对路径、`PM2_HOME` 和 `dump.pm2` 中的 Gateway。优先使用聚合诊断：
+Gateway 提供 `/health`，只有当前 Gateway 进程 `process.pid` 匹配新鲜 `gateway_lock.ready_at`，且 Worker、Scheduler、Watchdog、历史清理最近仍有活动并且最近一次循环已经从错误中恢复时才返回 200（前台与 PM2 托管模式均适用）。响应包含 `pid`、`dbPath`、ready 锁状态以及每个组件的 `lastSuccessAt`、`consecutiveFailures` 和 `lastError`。`doctor` 进一步核对 PM2 进程 PID 与 ready 锁一致，并在 macOS 校验已加载 LaunchAgent 的 PM2 绝对路径、`PM2_HOME` 和 `dump.pm2` 中的 Gateway。优先使用聚合诊断：
 
 ```bash
 pm2 status
@@ -229,8 +229,8 @@ curl -fsS http://127.0.0.1:4680/health
 - PM2 `online` 只说明包装进程存在；SuperTask 自身还要求 PM2 PID 与 ready 锁 PID 一致。
 - 普通 `doctor` 不调用模型；`--smoke` 才会以当前目录（或 `--smoke-cwd`）创建一个 `maxRetries=0` 的真实高优先级任务，通过 Gateway、Worker、launcher 和 OpenCode 完整链路执行，并检查返回标记。它会在数据库中保留任务/run 作为审计证据。
 - `/health` 可访问说明 Gateway 的 HTTP、数据库锁及内部循环正常；如果禁用了 Dashboard，此信号不适用，PM2 管理仍使用 ready 锁判断。
-- Dashboard 采用三段式布局（左栏项目与 7 天指标 + Gateway 脉搏条、单行顶栏与分段筛选/搜索、右侧非模态 Inspector 抽屉，支持 `J`/`K` 快捷切换），通过 `/api/events` 和 `/api/runs/:id/stream` 接收实时 SSE 更新（Gateway 内置 `Bun.serve` 配置 `idleTimeout: 60` 保障长连接不断线）；静态 CSS/JS 通过带 ETag 的 `/assets/app.css` 与 `/assets/app.js` 独立缓存；`/system` 页将四组件健康度网格并入配置卡。
-- Dashboard 顶栏可切换中文/English 和跟随系统/浅色/深色主题。语言写入当前站点 Cookie，主题写入浏览器本地存储；它们只影响当前浏览器显示，不修改 Gateway 配置。
+- Dashboard 采用三段式布局（左栏项目与 7 天指标 + Gateway 脉搏条 + 底部语言/主题切换、单行顶栏搜索与正文分段筛选条、右侧非模态 Inspector 抽屉，支持 `J`/`K` 快捷切换），通过 `/api/events` 和 `/api/runs/:id/stream` 接收实时 SSE 更新（Gateway 内置 `Bun.serve` 配置 `idleTimeout: 60` 保障长连接不断线）；静态 CSS/JS 通过带 ETag 的 `/assets/app.css` 与 `/assets/app.js` 独立缓存；`/system` 页将四组件健康度网格并入配置卡。
+- 左侧栏底部可切换中文/English 和跟随系统/浅色/深色主题。语言写入当前站点 Cookie，主题写入浏览器本地存储；它们只影响当前浏览器显示，不修改 Gateway 配置。
 - Dashboard 只接受 Host 为 `localhost`、`127.0.0.1` 或 `[::1]` 的请求；不要用自定义域名、反向代理或端口转发暴露页面。系统页和重启状态所需的 PM2/systemd 探测在独立 Bun runner 中异步执行并短时缓存，慢诊断不会暂停任务调度和锁心跳。
 - 新 run 的日志首行保存 Worker 真正执行的 executable、args 和 `cwd`。`/runs` 页首屏仅加载元数据，点击后按需拉取 `/api/runs/:id/log`（运行中自动接 SSE 实时流），在被点击的 run 下方展开可复制的 `cd <cwd> && opencode run ...`，并分层展示 OpenCode 1.x / 2.4.3+ 的步骤、Token、费用、Agent 文本、错误和工具轨迹；原始 JSONL 收在二级折叠入口。任务、定时任务和执行详情默认展示人类可读字段，原始 JSON 只在折叠区保留。旧 run 不会补造命令，仍可查看原始日志。
 - 新 run 使用 `gated-v3-token-guardian`，每 run UUID 会同时写入 `task_runs.locked_by` 和 launcher argv。Watchdog 只有在 launcher、OpenCode 参数与 UUID 全部匹配时才终止进程组；Worker 仅在收到 launcher 通过独立 IPC 返回的同 UUID 排空证明后才结算正常退出。guardian 无证明退出会保持 run 和批次隔离，进程组明确消失后才作失败收敛。旧 v2/legacy 记录的 PID 或 PGID 仍存活、被复用或无法确认时只隔离且不发信号，只有二者都明确消失才恢复。无法确认子进程退出时 `/health` 会降级；旧版 `started_at`/`heartbeat_at` 同时缺失的运行记录也会立即进入诊断隔离。

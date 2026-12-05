@@ -615,15 +615,20 @@ export const APP_JS = `
       frag.appendChild(sec);
     }
 
-    // Errors (deduplicate against toolCalls errors: if tools already report the error, show a single root-cause line)
+    // Errors (deduplicate only against exact tool errors, preserving distinct top-level/provider errors)
     if (Array.isArray(p.errors) && p.errors.length > 0) {
-      const toolErrors = Array.isArray(p.toolCalls)
-        ? p.toolCalls.filter(function (c) { return Boolean(c.error); }).map(function (c) { return String(c.error); })
+      const toolErrorEntries = Array.isArray(p.toolCalls)
+        ? p.toolCalls
+            .filter(function (c) { return Boolean(c.error); })
+            .map(function (c) {
+              const rawErr = String(c.error);
+              return { raw: rawErr, formatted: String(c.tool) + ': ' + rawErr };
+            })
         : [];
       const nonToolErrors = p.errors.filter(function (err) {
-        return !toolErrors.some(function (te) { return err === te || err.endsWith(': ' + te); });
+        return !toolErrorEntries.some(function (te) { return err === te.raw || err === te.formatted; });
       });
-      if (nonToolErrors.length === 0 && toolErrors.length > 0) {
+      if (nonToolErrors.length === 0 && toolErrorEntries.length > 0) {
         const rootCause = document.createElement('div');
         rootCause.className = 'log-root-cause';
         rootCause.textContent = text('logs.rootCause') + ' · ' + p.errors[0];
@@ -829,6 +834,7 @@ export const APP_JS = `
     data: null,
     activeRunId: null,
     stream: null,
+    reqSeq: 0,
   };
 
   function closeInspectorStream() {
@@ -852,6 +858,7 @@ export const APP_JS = `
   }
 
   function closeInspector() {
+    inspectorState.reqSeq += 1;
     closeInspectorStream();
     inspectorState.open = false;
     document.body.classList.remove('inspector-open');
@@ -873,6 +880,7 @@ export const APP_JS = `
   }
 
   function setInspectorTab(tab, runId) {
+    inspectorState.reqSeq += 1;
     closeInspectorStream();
     inspectorState.tab = tab;
     if (runId !== undefined) inspectorState.activeRunId = runId;
@@ -1230,6 +1238,8 @@ export const APP_JS = `
   }
 
   async function loadInspectorRunOutput(container, runId, isRunning) {
+    const reqSeq = inspectorState.reqSeq;
+    closeInspectorStream();
     container.textContent = text('logs.loading');
     if (isRunning && window.EventSource) {
       const holder = {};
@@ -1239,16 +1249,20 @@ export const APP_JS = `
     }
     try {
       const logData = await readJson(await fetch('/api/runs/' + runId + '/log'));
+      if (reqSeq !== inspectorState.reqSeq || !container.isConnected) return;
       container.replaceChildren(buildLogPresentationDom(runId, logData));
     } catch (error) {
+      if (reqSeq !== inspectorState.reqSeq || !container.isConnected) return;
       container.textContent = error.message;
     }
   }
 
   async function openTaskInspector(id, tab) {
+    const reqSeq = ++inspectorState.reqSeq;
     closeInspectorStream();
     try {
       const data = await readJson(await fetch('/api/tasks/' + id));
+      if (reqSeq !== inspectorState.reqSeq) return;
       inspectorState.type = 'task';
       inspectorState.id = id;
       inspectorState.data = data;
@@ -1258,6 +1272,7 @@ export const APP_JS = `
       openInspectorShell();
       renderInspectorBody();
     } catch (error) {
+      if (reqSeq !== inspectorState.reqSeq) return;
       showToast(error.message, 'error');
     }
   }
@@ -1265,8 +1280,11 @@ export const APP_JS = `
   async function refreshInspectorOverviewIfOpen() {
     if (!inspectorState.open || inspectorState.type !== 'task' || !inspectorState.id) return;
     if (inspectorState.tab === 'output' && inspectorState.stream) return;
+    const reqSeq = inspectorState.reqSeq;
+    const targetId = inspectorState.id;
     try {
-      const data = await readJson(await fetch('/api/tasks/' + inspectorState.id));
+      const data = await readJson(await fetch('/api/tasks/' + targetId));
+      if (reqSeq !== inspectorState.reqSeq || !inspectorState.open || inspectorState.type !== 'task' || inspectorState.id !== targetId) return;
       inspectorState.data = data;
       renderInspectorHeader();
       if (inspectorState.tab !== 'output') renderInspectorBody();
@@ -1274,9 +1292,11 @@ export const APP_JS = `
   }
 
   async function openRunInspector(id) {
+    const reqSeq = ++inspectorState.reqSeq;
     closeInspectorStream();
     try {
       const data = await readJson(await fetch('/api/runs/' + id));
+      if (reqSeq !== inspectorState.reqSeq) return;
       inspectorState.type = 'run';
       inspectorState.id = id;
       inspectorState.data = data;
@@ -1285,14 +1305,17 @@ export const APP_JS = `
       openInspectorShell();
       renderInspectorBody();
     } catch (error) {
+      if (reqSeq !== inspectorState.reqSeq) return;
       showToast(error.message, 'error');
     }
   }
 
   async function openTemplateInspector(id) {
+    const reqSeq = ++inspectorState.reqSeq;
     closeInspectorStream();
     try {
       const data = await readJson(await fetch('/api/templates/' + id));
+      if (reqSeq !== inspectorState.reqSeq) return;
       inspectorState.type = 'template';
       inspectorState.id = id;
       inspectorState.data = data;
@@ -1300,6 +1323,7 @@ export const APP_JS = `
       openInspectorShell();
       renderInspectorBody();
     } catch (error) {
+      if (reqSeq !== inspectorState.reqSeq) return;
       showToast(error.message, 'error');
     }
   }
