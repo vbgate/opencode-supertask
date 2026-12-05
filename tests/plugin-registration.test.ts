@@ -555,6 +555,9 @@ console.log(output);
     });
 
     test('supertask_upgrade 覆盖全部 5 状态与顶层异常边界，且升级后同会话立即拦截写入（Bug #7 & #61-3）', async () => {
+        const currentVersion = getPackageVersion();
+        const nextVersion = '99.1.0';
+        const newerVersion = '99.2.0';
         const hooks = await SuperTaskPlugin({} as Parameters<typeof SuperTaskPlugin>[0]);
         const upgradeTool = hooks.tool!.supertask_upgrade;
         const addTool = hooks.tool!.supertask_add;
@@ -570,9 +573,9 @@ console.log(output);
         setPluginDepsForTest({
             executeUpgrade: () => ({
                 status: 'up-to-date',
-                targetVersion: '0.1.41',
-                before: '0.1.41',
-                after: '0.1.41',
+                targetVersion: currentVersion,
+                before: currentVersion,
+                after: currentVersion,
                 restarted: false,
                 cli: {
                     installed: false,
@@ -591,8 +594,8 @@ console.log(output);
             executeUpgrade: () => ({
                 status: 'failed',
                 phase: 'plugin-install',
-                targetVersion: '0.2.0',
-                previousVersion: '0.1.41',
+                targetVersion: nextVersion,
+                previousVersion: currentVersion,
                 error: 'registry timeout',
                 pluginRolledBack: false,
                 pluginRollbackError: null,
@@ -616,9 +619,9 @@ console.log(output);
                 options?.onStage?.('installing-plugin');
                 return {
                     status: 'partial',
-                    targetVersion: '0.2.0',
-                    before: '0.1.41',
-                    after: '0.2.0',
+                    targetVersion: nextVersion,
+                    before: currentVersion,
+                    after: nextVersion,
                     restarted: true,
                     cliError: 'EACCES',
                 };
@@ -626,39 +629,39 @@ console.log(output);
         });
         const partial = JSON.parse(await upgradeTool.execute({}, ctx)) as { success: boolean; partial: boolean; hint: string };
         expect(partial).toMatchObject({ success: false, partial: true });
-        expect(partial.hint).toContain('0.2.0');
+        expect(partial.hint).toContain(nextVersion);
 
         const blockedAfterPartial = JSON.parse(await addTool.execute({
             name: '升级后不得写入', agent: 'build', prompt: 'p',
         }, ctx)) as { error?: string };
         expect(blockedAfterPartial.error).toContain('已阻止队列写入');
-        expect(blockedAfterPartial.error).toContain('0.2.0');
+        expect(blockedAfterPartial.error).toContain(nextVersion);
 
         // 5) upgraded → 同样阻断后续写入
         resetPluginInitStateForTest();
         setPluginDepsForTest({
             executeUpgrade: () => ({
                 status: 'upgraded',
-                targetVersion: '0.3.0',
-                before: '0.1.41',
-                after: '0.3.0',
+                targetVersion: newerVersion,
+                before: currentVersion,
+                after: newerVersion,
                 restarted: true,
                 cli: {
                     installed: true,
                     executable: '/usr/local/bin/supertask',
                     packageDir: '/usr/local/lib/node_modules/opencode-supertask',
-                    version: '0.3.0',
+                    version: newerVersion,
                     packageManager: 'npm',
                     action: 'updated',
                 },
             }),
         });
         const upgraded = JSON.parse(await upgradeTool.execute({}, ctx)) as { success: boolean; after: string };
-        expect(upgraded).toMatchObject({ success: true, after: '0.3.0' });
+        expect(upgraded).toMatchObject({ success: true, after: newerVersion });
         const blockedAfterUpgraded = JSON.parse(await addTool.execute({
             name: 'upgraded后不得写入', agent: 'build', prompt: 'p',
         }, ctx)) as { error?: string };
-        expect(blockedAfterUpgraded.error).toContain('0.3.0');
+        expect(blockedAfterUpgraded.error).toContain(newerVersion);
     });
 
     test('已初始化会话可实时检测外部 Gateway 升级漂移，且 readyGatewayVersion 异常 fail-closed 并自愈（Bug #7 & #61-2）', async () => {

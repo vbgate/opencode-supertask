@@ -4,6 +4,8 @@ All notable user-facing changes are recorded here. This project follows semantic
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-05
+
 ### Added
 
 - **OpenCode 2.x (tested through v2.4.3) support alongside 1.x (1.2.20+)**:
@@ -74,6 +76,8 @@ All notable user-facing changes are recorded here. This project follows semantic
 
 - **Minimum Bun `1.1.45` runtime verified**: Executed in an isolated `bun-v1.1.45` (`bun-darwin-aarch64.zip`, SHA256 verified) environment without touching `~/.bun`: `scripts/launcher-ipc-smoke.ts dist/worker/launcher.js` (`launcher IPC compatible with Bun 1.1.45`), 6 representative suites (`90 pass / 0 fail`), and `scripts/package-install-smoke.ts` (`installed package smoke passed`). This real run also caught and fixed a Bun 1.1.45 synchronous `spawn()` `ENOENT` difference in `src/worker/launcher.ts`.
 - **Cross-family multi-round adversarial review completed**: Completed with `zai-coding-plan/glm-5.4#low` plus **3 rounds of Codex CLI (`--sandbox read-only`) adversarial review**; every confirmed finding was fixed with targeted regression tests (`598 pass / 0 fail`, line coverage **88.97%**, function coverage **90.46%**).
+
+[0.2.0]: https://github.com/vbgate/opencode-supertask/compare/v0.1.41...v0.2.0
 
 ## [0.1.41] - 2026-07-19
 
