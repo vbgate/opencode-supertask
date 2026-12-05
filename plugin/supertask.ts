@@ -26,10 +26,24 @@ const DEFAULT_LOGS_TAIL_CHARS = 8_000;
 
 let _initialized = false;
 let _writeBlockedReason: string | null = null;
+let _upgradedTargetVersion: string | null = null;
+let _executeUpgrade: typeof executeUpgrade = executeUpgrade;
+let _ensureGateway: typeof ensureGateway = ensureGateway;
 
 export function resetPluginInitStateForTest(): void {
     _initialized = false;
     _writeBlockedReason = null;
+    _upgradedTargetVersion = null;
+    _executeUpgrade = executeUpgrade;
+    _ensureGateway = ensureGateway;
+}
+
+export function setPluginDepsForTest(deps: {
+    executeUpgrade?: typeof executeUpgrade;
+    ensureGateway?: typeof ensureGateway;
+}): void {
+    if (deps.executeUpgrade) _executeUpgrade = deps.executeUpgrade;
+    if (deps.ensureGateway) _ensureGateway = deps.ensureGateway;
 }
 
 function readyGatewayVersion(): { fresh: boolean; version: string | null } {
@@ -52,7 +66,32 @@ export function shouldAttemptGatewayReplacement(
 }
 
 function ensureInit() {
-    if (_initialized && _writeBlockedReason === null) return;
+    const expectedVersion = getPackageVersion();
+    if (_upgradedTargetVersion !== null) {
+        _initialized = false;
+        _writeBlockedReason = `SuperTask 已升级到 ${_upgradedTargetVersion}，当前会话仍运行旧版插件 ${expectedVersion}；请重启 OpenCode 后再写入队列`;
+        return;
+    }
+
+    if (_initialized && _writeBlockedReason === null) {
+        try {
+            const currentReady = readyGatewayVersion();
+            if (
+                currentReady.version !== null
+                && currentReady.version !== expectedVersion
+                && (currentReady.fresh || !shouldAttemptGatewayReplacement(expectedVersion, currentReady.version))
+            ) {
+                _initialized = false;
+                _writeBlockedReason = `Gateway 版本 ${currentReady.version} 与当前插件 ${expectedVersion} 不一致；请重启 OpenCode 或显式执行 supertask upgrade`;
+            }
+        } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            _initialized = false;
+            _writeBlockedReason = `Gateway 版本校验失败: ${message}`;
+            console.error("[supertask] Gateway version check failed:", message);
+        }
+        return;
+    }
 
     try {
         getDb();
@@ -63,7 +102,6 @@ function ensureInit() {
         return;
     }
 
-    const expectedVersion = getPackageVersion();
     let initialReady = { fresh: false, version: null as string | null };
     try {
         initialReady = readyGatewayVersion();
@@ -79,10 +117,15 @@ function ensureInit() {
             _writeBlockedReason = `Gateway 版本 ${initialReady.version} 与当前插件 ${expectedVersion} 不一致；请重启 OpenCode 或显式执行 supertask upgrade`;
             return;
         }
-    } catch {}
+    } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        _writeBlockedReason = `Gateway 版本校验失败: ${message}`;
+        console.error("[supertask] Gateway version check failed:", message);
+        return;
+    }
 
     try {
-        const gateway = ensureGateway();
+        const gateway = _ensureGateway();
         if (!gateway.ok) {
             if (initialReady.fresh) {
                 _writeBlockedReason = `Gateway 版本 ${initialReady.version ?? "unknown"} 与插件 ${expectedVersion} 不一致，且未安装 pm2 无法安全替换`;
@@ -283,7 +326,7 @@ const TOOLS = {
             name: tool.schema.string().trim().min(1).describe("任务名称（人类可读）"),
             agent: tool.schema.string().trim().min(1).describe("执行的 Agent 名称，如 build、localize-gen"),
             prompt: tool.schema.string().trim().min(1).describe("发送给 Agent 的完整提示词"),
-            model: tool.schema.string().optional().describe("使用的模型，如 openai/gpt-5"),
+            model: tool.schema.string().trim().min(1).optional().describe("使用的模型，如 openai/gpt-5"),
             variant: tool.schema.string().trim().min(1).max(128).optional().describe("模型 variant，如 low、high、xhigh；仅在模型支持时使用"),
             category: tool.schema.enum(["translate", "generate", "review", "test", "general"]).optional().describe("任务分类"),
             importance: tool.schema.number().int().min(1).max(5).optional().describe("重要程度 1-5（5 最重要）"),
@@ -747,13 +790,17 @@ const TOOLS = {
                 const tailChars = args.tail_chars ?? DEFAULT_LOGS_TAIL_CHARS;
 
                 if (args.runId !== undefined) {
-                    const slice = await TaskRunService.getLogById(args.runId, { tailLines });
-                    if (!slice) return JSON.stringify({ error: "Run not found" });
-                    if (args.id !== undefined && slice.taskId !== args.id) {
+                    const runOwner = sqlite.prepare(
+                        "SELECT task_id FROM task_runs WHERE id = ?",
+                    ).get(args.runId) as { task_id: number } | undefined;
+                    if (!runOwner) return JSON.stringify({ error: "Run not found" });
+                    const owner = await TaskService.getById(runOwner.task_id, { cwd: context.directory });
+                    if (!owner) return JSON.stringify({ error: "Run not found" });
+                    if (args.id !== undefined && runOwner.task_id !== args.id) {
                         return JSON.stringify({ error: "Run does not belong to the specified task" });
                     }
-                    const owner = await TaskService.getById(slice.taskId, { cwd: context.directory });
-                    if (!owner) return JSON.stringify({ error: "Run not found" });
+                    const slice = await TaskRunService.getLogById(args.runId, { tailLines });
+                    if (!slice) return JSON.stringify({ error: "Run not found" });
 
                     const capped = slice.log.length > tailChars;
                     return JSON.stringify({
@@ -813,7 +860,7 @@ const TOOLS = {
             name: tool.schema.string().trim().min(1).describe("模板名称"),
             agent: tool.schema.string().trim().min(1).describe("执行的 Agent 名称"),
             prompt: tool.schema.string().trim().min(1).describe("发送给 Agent 的完整提示词"),
-            model: tool.schema.string().optional().describe("使用的模型"),
+            model: tool.schema.string().trim().min(1).optional().describe("使用的模型"),
             variant: tool.schema.string().trim().min(1).max(128).optional().describe("模型 variant，如 low、high、xhigh；仅在模型支持时使用"),
             category: tool.schema.enum(["translate", "generate", "review", "test", "general"]).optional().describe("任务分类"),
             importance: tool.schema.number().int().min(1).max(5).optional().describe("重要程度 1-5"),
@@ -900,60 +947,74 @@ const TOOLS = {
             "升级 SuperTask 插件。通过 OpenCode 刷新插件缓存，校验新版构建产物后重启 Gateway。当用户说'升级插件'、'更新 supertask'、'upgrade'时使用。",
         args: {},
         async execute() {
-            const result = executeUpgrade({
-                fallbackPreviousVersion: getPackageVersion(),
-                onStage: (stage) => {
-                    if (stage === "installing-plugin") {
-                        console.log("[supertask] Updating OpenCode plugin cache...");
-                    }
-                },
-            });
+            try {
+                const currentVersion = getPackageVersion();
+                const result = _executeUpgrade({
+                    fallbackPreviousVersion: currentVersion,
+                    onStage: (stage) => {
+                        if (stage === "installing-plugin") {
+                            console.log("[supertask] Updating OpenCode plugin cache...");
+                        }
+                    },
+                });
 
-            switch (result.status) {
-                case "blocked":
-                    return JSON.stringify({
-                        success: false,
-                        error: result.error,
-                        hint: "请从外部终端执行 `supertask upgrade`，或在非队列 OpenCode 会话中调用升级工具。",
-                    });
-                case "up-to-date":
-                    return JSON.stringify({
-                        success: true,
-                        upToDate: true,
-                        before: result.before,
-                        after: result.after,
-                        restarted: false,
-                        cli: result.cli,
-                        message: `SuperTask 已是最新版本 ${result.targetVersion}，Gateway 未重启。`,
-                    });
-                case "upgraded":
-                    return JSON.stringify({
-                        success: true,
-                        before: result.before,
-                        after: result.after,
-                        restarted: result.restarted,
-                        cli: result.cli,
-                        message: `SuperTask 已从 ${result.before ?? "unknown"} 升级到 ${result.after}，Gateway 已重启，全局 CLI 已同步或本机未安装 CLI。请重启 opencode 以加载新版插件。`,
-                    });
-                case "partial":
-                    return JSON.stringify({
-                        success: false,
-                        partial: true,
-                        before: result.before,
-                        after: result.after,
-                        restarted: result.restarted,
-                        error: `插件和 Gateway 已升级，但全局 CLI 更新失败：${result.cliError}`,
-                        hint: `请执行 npm install -g opencode-supertask@${result.after} 或 bun add -g opencode-supertask@${result.after}，然后运行 supertask doctor。`,
-                    });
-                case "failed": {
-                    return JSON.stringify({
-                        success: false,
-                        error: result.error,
-                        ...(result.phase === "plugin-install"
-                            ? { hint: "Query npm dist-tags.latest, then install that exact version with opencode plugin." }
-                            : {}),
-                    });
+                switch (result.status) {
+                    case "blocked":
+                        return JSON.stringify({
+                            success: false,
+                            error: result.error,
+                            hint: "请从外部终端执行 `supertask upgrade`，或在非队列 OpenCode 会话中调用升级工具。",
+                        });
+                    case "up-to-date":
+                        return JSON.stringify({
+                            success: true,
+                            upToDate: true,
+                            before: result.before,
+                            after: result.after,
+                            restarted: false,
+                            cli: result.cli,
+                            message: `SuperTask 已是最新版本 ${result.targetVersion}，Gateway 未重启。`,
+                        });
+                    case "upgraded":
+                        _initialized = false;
+                        _upgradedTargetVersion = result.after;
+                        _writeBlockedReason = `SuperTask 已升级到 ${result.after}，当前会话仍运行旧版插件 ${currentVersion}；请重启 OpenCode 后再写入队列`;
+                        return JSON.stringify({
+                            success: true,
+                            before: result.before,
+                            after: result.after,
+                            restarted: result.restarted,
+                            cli: result.cli,
+                            message: `SuperTask 已从 ${result.before ?? "unknown"} 升级到 ${result.after}，Gateway 已重启，全局 CLI 已同步或本机未安装 CLI。请重启 opencode 以加载新版插件。`,
+                        });
+                    case "partial":
+                        _initialized = false;
+                        _upgradedTargetVersion = result.after;
+                        _writeBlockedReason = `SuperTask 已升级到 ${result.after}，当前会话仍运行旧版插件 ${currentVersion}；请重启 OpenCode 后再写入队列`;
+                        return JSON.stringify({
+                            success: false,
+                            partial: true,
+                            before: result.before,
+                            after: result.after,
+                            restarted: result.restarted,
+                            error: `插件和 Gateway 已升级，但全局 CLI 更新失败：${result.cliError}`,
+                            hint: `请执行 npm install -g opencode-supertask@${result.after} 或 bun add -g opencode-supertask@${result.after}，然后运行 supertask doctor。`,
+                        });
+                    case "failed": {
+                        return JSON.stringify({
+                            success: false,
+                            error: result.error,
+                            ...(result.phase === "plugin-install"
+                                ? { hint: "Query npm dist-tags.latest, then install that exact version with opencode plugin." }
+                                : {}),
+                        });
+                    }
                 }
+            } catch (error) {
+                return JSON.stringify({
+                    success: false,
+                    error: error instanceof Error ? error.message : String(error),
+                });
             }
         },
     }),

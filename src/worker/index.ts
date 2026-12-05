@@ -948,8 +948,9 @@ export class WorkerEngine {
     }
 
     private resolveModel(taskModel: string | null): string | null {
-        if (!taskModel || taskModel === 'default') return null;
-        return taskModel;
+        const normalized = taskModel?.trim();
+        if (!normalized || normalized === 'default') return null;
+        return normalized;
     }
 
     private resolveVariant(taskVariant: string | null): string | null {

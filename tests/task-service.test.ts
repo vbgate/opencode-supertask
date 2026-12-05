@@ -1694,4 +1694,103 @@ describe('TaskService', () => {
             expect(await TaskService.deleteOlderThan(-1)).toBe(1);
         });
     });
+
+    describe('后端 SQLite 性能与等价性回归（#59）', () => {
+        test('batchIdMatchCondition 区间点查与历史 ASCII/Unicode 前后空白 100% 等价', async () => {
+            const insertRaw = testDb.sqlite.prepare(`
+                INSERT INTO tasks (name, agent, prompt, batch_id, status) VALUES (?, 'build', 'p', ?, 'pending')
+            `);
+            insertRaw.run('精确匹配', 'alpha-1');
+            insertRaw.run('尾随空格', 'alpha-1   ');
+            insertRaw.run('前导空格', '  alpha-1');
+            insertRaw.run('前后制表符', '\talpha-1\r\n');
+            insertRaw.run('Unicode 不间断空格与全角空格', '\u3000alpha-1\u00a0');
+            insertRaw.run('双 BOM 前后空白', '\ufeff\ufeffalpha-1\ufeff\ufeff');
+            // 干扰项：不应命中
+            insertRaw.run('同前缀其他批次', 'alpha-10');
+            insertRaw.run('带后缀感叹号', 'alpha-1!');
+            insertRaw.run('空白内含其他字符', ' alpha-2 ');
+
+            const matched = await TaskService.list({ batchId: 'alpha-1' });
+            expect(matched.map((t) => t.name).sort()).toEqual([
+                'Unicode 不间断空格与全角空格',
+                '前导空格',
+                '前后制表符',
+                '双 BOM 前后空白',
+                '尾随空格',
+                '精确匹配',
+            ].sort());
+
+            const stats = await TaskService.stats({ batchId: 'alpha-1' });
+            expect(stats.total).toBe(6);
+            expect(stats.pending).toBe(6);
+        });
+
+        test('countRunning 在 cwd / legacyCwd / batchId 组合作用域下精确统计且兼容历史空白', async () => {
+            const cwdA = process.cwd();
+            const cwdB = '/tmp';
+
+            // 1) running task 带历史空白 batchId
+            const t1 = await TaskService.add({ name: 'R1', agent: 'build', prompt: 'p', cwd: cwdA });
+            testDb.sqlite.query("UPDATE tasks SET status = 'running', batch_id = '  batch-hot  ' WHERE id = ?").run(t1.id);
+
+            // 2) cancelled task 但仍有 running run（隔离中仍计入运行占用）
+            const t2 = await TaskService.add({ name: 'R2', agent: 'build', prompt: 'p', cwd: cwdB, batchId: 'batch-hot' });
+            await TaskService.cancel(t2.id);
+            await TaskRunService.create({ taskId: t2.id, status: 'running' });
+
+            // 3) legacyCwd 的 running task
+            testDb.sqlite.query(`
+                INSERT INTO tasks (name, agent, prompt, cwd, batch_id, status)
+                VALUES ('LegacyRun', 'build', 'p', NULL, 'batch-hot', 'running')
+            `).run();
+
+            expect(await TaskService.countRunning()).toBe(3);
+            expect(await TaskService.countRunning({ cwd: cwdA })).toBe(1);
+            expect(await TaskService.countRunning({ cwd: cwdB })).toBe(1);
+            expect(await TaskService.countRunning({ legacyCwd: true })).toBe(1);
+            expect(await TaskService.countRunning({ batchId: 'batch-hot' })).toBe(3);
+            expect(await TaskService.countRunning({ batchId: 'batch-hot', cwd: cwdA })).toBe(1);
+            expect(await TaskService.countRunning({ batchId: 'batch-hot', cwd: cwdB })).toBe(1);
+            expect(await TaskService.countRunning({ batchId: 'batch-hot', legacyCwd: true })).toBe(1);
+            expect(await TaskService.countRunning({ batchId: '   ' })).toBe(0);
+        });
+
+        test('dashboardOverview 进程内缓存命中且在同连接任意写入后零错读立即失效', async () => {
+            const cwdA = process.cwd();
+            const cwdB = '/tmp';
+            const t1 = await TaskService.add({ name: 'P1', agent: 'build', prompt: 'p', cwd: cwdA });
+            const t2 = await TaskService.add({ name: 'P2', agent: 'build', prompt: 'p', cwd: cwdB });
+
+            const ov1 = await TaskService.dashboardOverview({ cwd: cwdA });
+            expect(ov1.global.total).toBe(2);
+            expect(ov1.scoped.total).toBe(1);
+            expect(ov1.projects).toHaveLength(2);
+
+            // 调用方 mutate 返回对象不得污染缓存
+            ov1.global.total = 999;
+            ov1.projects[0].total = 999;
+            const ovCached = await TaskService.dashboardOverview({ cwd: cwdB });
+            expect(ovCached.global.total).toBe(2);
+            expect(ovCached.scoped.total).toBe(1);
+            expect(ovCached.projects[0].total).toBe(1);
+
+            // 通过 TaskRunService 直接写 task_runs（不经 TaskService）也必须通过 total_changes() 立即失效缓存
+            await TaskService.cancel(t1.id);
+            await TaskRunService.create({ taskId: t1.id, status: 'running' });
+            const ovAfterRun = await TaskService.dashboardOverview({ cwd: cwdA });
+            expect(ovAfterRun.global.cancelled).toBe(1);
+            expect(ovAfterRun.global.activeExecution).toBe(1);
+            expect(ovAfterRun.scoped.activeExecution).toBe(1);
+
+            // 直接用原生 sqlite.exec 更新任务状态也必须立即感知
+            testDb.sqlite.query("UPDATE tasks SET status = 'done', started_at = ?, finished_at = ? WHERE id = ?")
+                .run(Math.floor(Date.now() / 1000) - 5, Math.floor(Date.now() / 1000), t2.id);
+            const ovAfterRawSql = await TaskService.dashboardOverview({ cwd: cwdB });
+            expect(ovAfterRawSql.global.done).toBe(1);
+            expect(ovAfterRawSql.scoped.done).toBe(1);
+            expect(ovAfterRawSql.projects.find((p) => p.cwd === cwdB)?.done7d).toBe(1);
+            expect(ovAfterRawSql.projects.find((p) => p.cwd === cwdB)?.avgDurationMs7d).toBe(5000);
+        });
+    });
 });

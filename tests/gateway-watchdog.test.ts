@@ -3,6 +3,7 @@ import { setupTestDb } from './helpers/mock-db';
 import { checkHeartbeats } from '../src/gateway/watchdog/heartbeat';
 import { cleanupOldRecords } from '../src/gateway/watchdog/cleanup';
 import { Watchdog } from '../src/gateway/watchdog';
+import { getGatewayHealth, initializeGatewayHealth, resetGatewayHealth } from '../src/gateway/health';
 import { TaskService } from '../src/core/services/task.service';
 import { TaskRunService } from '../src/core/services/task-run.service';
 import { spawn } from 'child_process';
@@ -161,6 +162,82 @@ describe('Watchdog lifecycle', () => {
             releaseRecovery();
             await watchdog.stop();
             TaskService.recoverRun = originalRecoverRun;
+        }
+    });
+
+    test('runCleanup 正常执行、并发防重入、异常时记录 watchdogCleanup 失败，且隔离 run 触发 watchdog 不健康', async () => {
+        initializeGatewayHealth({
+            workerPollIntervalMs: 100,
+            schedulerEnabled: false,
+            schedulerCheckIntervalMs: 60_000,
+            watchdogCheckIntervalMs: 60_000,
+            watchdogCleanupIntervalMs: 60_000,
+        });
+        try {
+            // 1) 隔离 run 触发 watchdog 不健康
+            const quarantinedTask = await createTask({ name: '隔离任务' });
+            await TaskService.start(quarantinedTask.id);
+            await TaskRunService.create({ taskId: quarantinedTask.id, status: 'running' }); // legacy 无 childPid
+
+            const cfg = createWatchdogConfig();
+            const watchdog = new Watchdog(cfg);
+            const internals = watchdog as unknown as {
+                runHeartbeatCheck: () => Promise<void>;
+                runCleanup: () => Promise<void>;
+            };
+            await internals.runHeartbeatCheck();
+            const healthAfterQuarantine = getGatewayHealth();
+            expect(healthAfterQuarantine.components.watchdog.consecutiveFailures).toBe(1);
+            expect(healthAfterQuarantine.components.watchdog.lastError?.message).toContain('1 个隔离 run');
+
+            // 2) runCleanup 正常执行 + 并发重入返回同一 Promise
+            const oldDone = await createTask({ name: '可清理任务' });
+            await TaskService.start(oldDone.id);
+            await TaskService.done(oldDone.id, 'ok');
+            const cleanupCfg = createWatchdogConfig();
+            cleanupCfg.watchdog.retentionDays = -1;
+            const cleanupDog = new Watchdog(cleanupCfg);
+            const cleanupInternals = cleanupDog as unknown as { runCleanup: () => Promise<void> };
+            const originalDeleteOlderThan = TaskService.deleteOlderThan;
+            let deleteCalls = 0;
+            let releaseDelete = () => {};
+            const deleteGate = new Promise<void>((resolve) => { releaseDelete = resolve; });
+            TaskService.deleteOlderThan = async (...args) => {
+                deleteCalls += 1;
+                await deleteGate;
+                return originalDeleteOlderThan.apply(TaskService, args);
+            };
+            try {
+                const first = cleanupInternals.runCleanup();
+                const second = cleanupInternals.runCleanup();
+                expect(second).toBe(first);
+                releaseDelete();
+                await first;
+                expect(deleteCalls).toBe(1);
+                expect(getGatewayHealth().components.watchdogCleanup.consecutiveFailures).toBe(0);
+            } finally {
+                releaseDelete();
+                TaskService.deleteOlderThan = originalDeleteOlderThan;
+            }
+
+            // 3) runCleanup 异常记录 watchdogCleanup 失败
+            TaskService.deleteOlderThan = async () => {
+                throw new Error('disk full during cleanup');
+            };
+            try {
+                await cleanupInternals.runCleanup();
+                const healthAfterErr = getGatewayHealth();
+                expect(healthAfterErr.components.watchdogCleanup.consecutiveFailures).toBe(1);
+                expect(healthAfterErr.components.watchdogCleanup.lastError?.message).toContain('disk full during cleanup');
+            } finally {
+                TaskService.deleteOlderThan = originalDeleteOlderThan;
+            }
+
+            // 4) stopped 状态下 runHeartbeatCheck / runCleanup 均直接返回
+            await cleanupDog.stop();
+            await cleanupInternals.runCleanup();
+        } finally {
+            resetGatewayHealth();
         }
     });
 });

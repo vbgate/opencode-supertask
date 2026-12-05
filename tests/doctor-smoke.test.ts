@@ -131,7 +131,7 @@ describe('doctor real smoke task', () => {
         });
     });
 
-    test('超时未完成时自动请求取消并返回失败', async () => {
+    test('超时未完成时自动请求取消并返回 cancelled 最新状态', async () => {
         const result = await runDoctorSmoke({
             agent: 'build',
             cwd: process.cwd(),
@@ -141,8 +141,43 @@ describe('doctor real smoke task', () => {
         });
 
         expect(result.ok).toBe(false);
+        expect(result.status).toBe('cancelled');
         expect(result.error).toContain('超过 1000ms');
         const task = await TaskService.getById(result.taskId);
         expect(task?.status).toBe('cancelled');
+    });
+
+    test('任务在最后一次 sleep 跨越 deadline 临界点完成时返回 ok: true 而非误报超时（Bug #8）', async () => {
+        const marker = 'BOUNDARY_DONE_MARKER';
+        const pendingResult = runDoctorSmoke({
+            agent: 'build',
+            cwd: process.cwd(),
+            timeoutMs: 1_000,
+            marker,
+            pollIntervalMs: 1_500,
+        });
+
+        let task = (await TaskService.list({ category: 'diagnostic' }))[0];
+        while (!task) {
+            await Bun.sleep(5);
+            task = (await TaskService.list({ category: 'diagnostic' }))[0];
+        }
+        // 在轮询进入长 sleep（将直接跨过 deadline）后完成任务，退出循环后必须补判终态并返回 ok: true
+        await Bun.sleep(30);
+        await TaskService.start(task.id);
+        const run = await TaskRunService.create({ taskId: task.id, status: 'running' });
+        await TaskService.completeRun(task.id, run.id, JSON.stringify({
+            type: 'text',
+            part: { type: 'text', text: marker },
+        }));
+
+        const result = await pendingResult;
+        expect(result).toMatchObject({
+            ok: true,
+            taskId: task.id,
+            runId: run.id,
+            status: 'done',
+            error: null,
+        });
     });
 });

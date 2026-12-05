@@ -219,10 +219,10 @@ export function pm2CommandTimeoutMs(env: NodeJS.ProcessEnv = process.env): numbe
     return Number.isFinite(configured) && configured > 0 ? configured : 15_000;
 }
 
-export function resolvePm2Bin(): string {
-    const configured = pm2Bin();
+export function resolvePm2Bin(env: NodeJS.ProcessEnv = process.env): string {
+    const configured = pm2Bin(env);
     if (isAbsolute(configured)) return configured;
-    const result = spawnSync("which", [configured], { encoding: "utf8" });
+    const result = spawnSync("which", [configured], { encoding: "utf8", env });
     const resolved = result.status === 0 ? result.stdout.trim().split("\n")[0] : "";
     if (!resolved) throw new Error(`[supertask] 无法解析 pm2 可执行文件: ${configured}`);
     return resolved;
@@ -291,35 +291,45 @@ export function installPm2(): boolean {
     }
 }
 
-function resolveCommand(command: string): string | null {
+function resolveCommand(command: string, env: NodeJS.ProcessEnv = process.env): string | null {
     const lookup = process.platform === "win32" ? "where" : "which";
-    const result = spawnSync(lookup, [command], { encoding: "utf8" });
+    const result = spawnSync(lookup, [command], { encoding: "utf8", env });
     return result.status === 0 ? result.stdout.trim().split("\n")[0] || null : null;
 }
 
-function npmPreferredEnvironment(): { command: string; env: NodeJS.ProcessEnv } | null {
+function npmPreferredEnvironment(
+    baseEnv: NodeJS.ProcessEnv = process.env,
+): { command: string; env: NodeJS.ProcessEnv } | null {
     if (process.platform === "win32") return null;
-    const npm = resolveCommand("npm");
-    const node = resolveCommand("node");
+    const npm = resolveCommand("npm", baseEnv) ?? resolveCommand("npm", process.env);
+    const node = resolveCommand("node", baseEnv) ?? resolveCommand("node", process.env);
     if (!npm || !node) return null;
-    const command = resolvePm2Bin();
+    let command: string;
+    try {
+        command = resolvePm2Bin(baseEnv);
+    } catch {
+        return null;
+    }
+    const existingPathEntries = (baseEnv.PATH ?? "").split(delimiter).filter(Boolean);
     const path = [...new Set([
         dirname(command),
         dirname(npm),
         dirname(node),
+        ...existingPathEntries,
         "/usr/local/bin",
         "/usr/bin",
         "/bin",
     ])].join(delimiter);
-    return { command, env: { ...process.env, PATH: path } };
+    return { command, env: { ...baseEnv, PATH: path } };
 }
 
 export function pm2Exec(
     args: string[],
     options: { preferNpm?: boolean; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
 ): { ok: boolean; output: string } {
-    const npmEnvironment = options.preferNpm ? npmPreferredEnvironment() : null;
-    const effectiveEnv = options.env ?? npmEnvironment?.env ?? process.env;
+    const baseEnv = options.env ?? process.env;
+    const npmEnvironment = options.preferNpm ? npmPreferredEnvironment(baseEnv) : null;
+    const effectiveEnv = npmEnvironment?.env ?? baseEnv;
     const result = spawnSync(npmEnvironment?.command ?? pm2Bin(effectiveEnv), args, {
         stdio: ["pipe", "pipe", "pipe"],
         encoding: "utf-8",

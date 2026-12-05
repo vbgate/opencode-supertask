@@ -1,5 +1,6 @@
 import { spawn } from 'child_process';
 import { readdirSync, readFileSync } from 'fs';
+import { constants as osConstants } from 'os';
 import {
     drainProofForIdentity,
     isLaunchIdentity,
@@ -14,43 +15,104 @@ const GROUP_PROBE_TIMEOUT_MS = 2_000;
 const MAX_PS_OUTPUT_CHARS = 4 * 1024 * 1024;
 const DRAIN_PROOF_ACK_TIMEOUT_MS = 10_000;
 
-function waitForRelease(): Promise<boolean> {
+export type PsProbeResult = { output: string; inspectionPid: number | undefined } | null;
+export type PsProbeRunner = (args: string[]) => Promise<PsProbeResult>;
+
+export interface LauncherArgParseResult {
+    ok: boolean;
+    launchIdentity: string | null;
+    executable?: string;
+    args?: string[];
+    error?: string;
+}
+
+export function parseLauncherArgs(rawArgs: string[]): LauncherArgParseResult {
+    const launcherArgs = [...rawArgs];
+    let launchIdentity: string | null = null;
+    if (launcherArgs[0] === LAUNCH_IDENTITY_ARGUMENT) {
+        if (!isLaunchIdentity(launcherArgs[1])) {
+            return {
+                ok: false,
+                launchIdentity: null,
+                error: 'supertask launcher: missing launch identity',
+            };
+        }
+        launchIdentity = launcherArgs[1];
+        launcherArgs.splice(0, 2);
+    }
+    const [executable, ...args] = launcherArgs;
+    if (!executable) {
+        return {
+            ok: false,
+            launchIdentity,
+            error: 'supertask launcher: missing OpenCode executable',
+        };
+    }
+    return {
+        ok: true,
+        launchIdentity,
+        executable,
+        args,
+    };
+}
+
+export function signalExitCode(signal: NodeJS.Signals): number {
+    const signalNumber = osConstants.signals[signal];
+    return typeof signalNumber === 'number' && signalNumber > 0 ? 128 + signalNumber : 128;
+}
+
+export function waitForRelease(
+    stdin: NodeJS.ReadableStream = process.stdin,
+    onReleased?: () => void,
+): Promise<boolean> {
     return new Promise((resolve) => {
         let settled = false;
         let input = '';
         const finish = (released: boolean) => {
             if (settled) return;
             settled = true;
-            process.stdin.removeAllListeners();
+            stdin.removeAllListeners();
+            if (released) onReleased?.();
             resolve(released);
         };
 
-        process.stdin.setEncoding('utf8');
-        process.stdin.on('data', (chunk: string) => {
-            input += chunk;
+        stdin.setEncoding('utf8');
+        stdin.on('data', (chunk: string | Buffer) => {
+            input += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
             const newline = input.indexOf('\n');
             if (newline >= 0) finish(input.slice(0, newline).trim() === RELEASE_MESSAGE);
         });
-        process.stdin.once('end', () => finish(false));
-        process.stdin.once('error', () => finish(false));
-        process.stdin.resume();
+        stdin.once('end', () => finish(false));
+        stdin.once('error', () => finish(false));
+        stdin.resume();
     });
 }
 
-function hasOtherProcessGroupMembersLinuxProc(): boolean | null {
+export interface LinuxProcProbeDeps {
+    selfPid?: number;
+    readProcDir?: () => string[];
+    readProcStat?: (pidEntry: string) => string;
+}
+
+export function hasOtherProcessGroupMembersLinuxProc(
+    deps: LinuxProcProbeDeps = {},
+): boolean | null {
+    const selfPid = deps.selfPid ?? process.pid;
+    const readDir = deps.readProcDir ?? (() => readdirSync('/proc'));
+    const readStat = deps.readProcStat ?? ((entry: string) => readFileSync(`/proc/${entry}/stat`, 'utf8'));
     try {
-        const entries = readdirSync('/proc');
+        const entries = readDir();
         let sawSelf = false;
         for (const entry of entries) {
             if (!/^\d+$/.test(entry)) continue;
             const pid = Number(entry);
             let stat: string;
             try {
-                stat = readFileSync(`/proc/${entry}/stat`, 'utf8');
+                stat = readStat(entry);
             } catch {
                 continue;
             }
-            if (pid === process.pid) {
+            if (pid === selfPid) {
                 sawSelf = true;
                 continue;
             }
@@ -58,7 +120,7 @@ function hasOtherProcessGroupMembersLinuxProc(): boolean | null {
             if (closeParen < 0) continue;
             const fields = stat.slice(closeParen + 2).trim().split(/\s+/);
             const processGroupId = Number(fields[2]);
-            if (processGroupId === process.pid) return true;
+            if (processGroupId === selfPid) return true;
         }
         return sawSelf ? false : null;
     } catch {
@@ -66,14 +128,26 @@ function hasOtherProcessGroupMembersLinuxProc(): boolean | null {
     }
 }
 
-function runPsProbe(args: string[]): Promise<{ output: string; inspectionPid: number | undefined } | null> {
+export interface RunPsProbeOptions {
+    command?: string;
+    timeoutMs?: number;
+    maxOutputChars?: number;
+}
+
+export function runPsProbe(
+    args: string[],
+    options: RunPsProbeOptions = {},
+): Promise<PsProbeResult> {
+    const command = options.command ?? 'ps';
+    const timeoutMs = options.timeoutMs ?? GROUP_PROBE_TIMEOUT_MS;
+    const maxOutputChars = options.maxOutputChars ?? MAX_PS_OUTPUT_CHARS;
     return new Promise((resolve) => {
-        const inspection = spawn('ps', args, {
+        const inspection = spawn(command, args, {
             stdio: ['ignore', 'pipe', 'ignore'],
         });
         let output = '';
         let settled = false;
-        const finish = (result: { output: string; inspectionPid: number | undefined } | null) => {
+        const finish = (result: PsProbeResult) => {
             if (settled) return;
             settled = true;
             clearTimeout(timeout);
@@ -82,12 +156,12 @@ function runPsProbe(args: string[]): Promise<{ output: string; inspectionPid: nu
         const timeout = setTimeout(() => {
             inspection.kill('SIGKILL');
             finish(null);
-        }, GROUP_PROBE_TIMEOUT_MS);
+        }, timeoutMs);
 
         inspection.stdout.setEncoding('utf8');
         inspection.stdout.on('data', (chunk: string) => {
             output += chunk;
-            if (output.length <= MAX_PS_OUTPUT_CHARS) return;
+            if (output.length <= maxOutputChars) return;
             inspection.kill('SIGKILL');
             finish(null);
         });
@@ -102,37 +176,58 @@ function runPsProbe(args: string[]): Promise<{ output: string; inspectionPid: nu
     });
 }
 
-async function hasOtherProcessGroupMembers(): Promise<boolean | null> {
-    if (process.platform === 'linux') {
-        const procResult = hasOtherProcessGroupMembersLinuxProc();
+export interface ProcessGroupProbeDeps {
+    platform?: NodeJS.Platform;
+    selfPid?: number;
+    linuxProcProbe?: () => boolean | null;
+    psProbe?: PsProbeRunner;
+}
+
+export async function hasOtherProcessGroupMembers(
+    deps: ProcessGroupProbeDeps = {},
+): Promise<boolean | null> {
+    const platform = deps.platform ?? process.platform;
+    const selfPid = deps.selfPid ?? process.pid;
+    const psProbe = deps.psProbe ?? ((args: string[]) => runPsProbe(args));
+
+    if (platform === 'linux') {
+        const procResult = deps.linuxProcProbe
+            ? deps.linuxProcProbe()
+            : hasOtherProcessGroupMembersLinuxProc({ selfPid });
         if (procResult !== null) return procResult;
     }
 
-    if (process.platform === 'darwin') {
-        const groupProbe = await runPsProbe(['-g', String(process.pid), '-o', 'pid=']);
+    if (platform === 'darwin') {
+        const groupProbe = await psProbe(['-g', String(selfPid), '-o', 'pid=']);
         if (groupProbe) {
             const pids = groupProbe.output
                 .split('\n')
                 .map((line) => line.trim())
                 .filter((line) => /^\d+$/.test(line))
                 .map(Number);
-            if (pids.includes(process.pid)) {
-                return pids.some((pid) => pid !== process.pid && pid !== groupProbe.inspectionPid);
+            if (pids.includes(selfPid)) {
+                return pids.some((pid) => pid !== selfPid && pid !== groupProbe.inspectionPid);
             }
         }
     }
 
-    const allProbe = await runPsProbe(['-axo', 'pid=,pgid=']);
+    const allProbe = await psProbe(['-axo', 'pid=,pgid=']);
     if (!allProbe) return null;
-    return allProbe.output.split('\n').some((line) => {
+    let sawSelf = false;
+    for (const line of allProbe.output.split('\n')) {
         const match = line.trim().match(/^(\d+)\s+(\d+)$/);
-        if (!match) return false;
+        if (!match) continue;
         const pid = Number(match[1]);
         const processGroupId = Number(match[2]);
-        return pid !== process.pid
-            && pid !== allProbe.inspectionPid
-            && processGroupId === process.pid;
-    });
+        if (pid === selfPid) {
+            sawSelf = true;
+            continue;
+        }
+        if (pid !== allProbe.inspectionPid && processGroupId === selfPid) {
+            return true;
+        }
+    }
+    return sawSelf ? false : null;
 }
 
 export interface ProcessGroupDrainOptions {
@@ -159,8 +254,21 @@ export async function waitForProcessGroupDrain(
     }
 }
 
-async function sendDrainProof(launchIdentity: string): Promise<void> {
-    if (!process.send) throw new Error('supertask launcher: drain proof IPC unavailable');
+export interface DrainProofIpcAdapter {
+    send?: (message: unknown) => unknown;
+    on(event: 'message', listener: (message: unknown) => void): void;
+    once(event: 'disconnect', listener: () => void): void;
+    off(event: 'message', listener: (message: unknown) => void): void;
+    off(event: 'disconnect', listener: () => void): void;
+}
+
+export async function sendDrainProof(
+    launchIdentity: string,
+    options: { ipc?: DrainProofIpcAdapter; timeoutMs?: number } = {},
+): Promise<void> {
+    const ipc = options.ipc ?? process;
+    const timeoutMs = options.timeoutMs ?? DRAIN_PROOF_ACK_TIMEOUT_MS;
+    if (!ipc.send) throw new Error('supertask launcher: drain proof IPC unavailable');
 
     await new Promise<void>((resolve, reject) => {
         let settled = false;
@@ -168,8 +276,8 @@ async function sendDrainProof(launchIdentity: string): Promise<void> {
             if (settled) return;
             settled = true;
             clearTimeout(timeout);
-            process.off('message', onMessage);
-            process.off('disconnect', onDisconnect);
+            ipc.off('message', onMessage);
+            ipc.off('disconnect', onDisconnect);
             if (error) reject(error);
             else resolve();
         };
@@ -181,65 +289,79 @@ async function sendDrainProof(launchIdentity: string): Promise<void> {
         );
         const timeout = setTimeout(() => finish(
             new Error('supertask launcher: drain proof acknowledgment timed out'),
-        ), DRAIN_PROOF_ACK_TIMEOUT_MS);
+        ), timeoutMs);
 
-        process.on('message', onMessage);
-        process.once('disconnect', onDisconnect);
+        ipc.on('message', onMessage);
+        ipc.once('disconnect', onDisconnect);
         try {
             // Bun 1.1 can deliver IPC messages but does not reliably invoke
             // the Node-compatible process.send callback. A bound acknowledgment
             // proves delivery without depending on that callback.
-            process.send!(drainProofForIdentity(launchIdentity));
+            ipc.send!(drainProofForIdentity(launchIdentity));
         } catch (error) {
             finish(error instanceof Error ? error : new Error(String(error)));
         }
     });
 }
 
+function disconnectIpcSafely(): void {
+    try {
+        process.disconnect?.();
+    } catch {}
+}
+
 async function main(): Promise<void> {
-    const launcherArgs = Bun.argv.slice(2);
-    let launchIdentity: string | null = null;
-    if (launcherArgs[0] === LAUNCH_IDENTITY_ARGUMENT) {
-        if (!isLaunchIdentity(launcherArgs[1])) {
-            console.error('supertask launcher: missing launch identity');
-            process.exitCode = 127;
-            return;
-        }
-        launchIdentity = launcherArgs[1];
-        launcherArgs.splice(0, 2);
-    }
-    const [executable, ...args] = launcherArgs;
-    if (!executable) {
-        console.error('supertask launcher: missing OpenCode executable');
+    const parsed = parseLauncherArgs(Bun.argv.slice(2));
+    if (!parsed.ok || !parsed.executable) {
+        console.error(parsed.error ?? 'supertask launcher: invalid arguments');
         process.exitCode = 127;
+        disconnectIpcSafely();
         return;
     }
+    const { launchIdentity, executable, args = [] } = parsed;
 
-    if (!await waitForRelease()) {
+    let receivedSignal: NodeJS.Signals | null = null;
+    let signalHandlersInstalled = false;
+    const onTermSignal = () => {
+        if (!receivedSignal) receivedSignal = 'SIGTERM';
+    };
+    const onIntSignal = () => {
+        if (!receivedSignal) receivedSignal = 'SIGINT';
+    };
+    const installSignalHandlers = () => {
+        if (signalHandlersInstalled) return;
+        signalHandlersInstalled = true;
+        process.on('SIGTERM', onTermSignal);
+        process.on('SIGINT', onIntSignal);
+    };
+
+    if (!await waitForRelease(process.stdin, installSignalHandlers)) {
         // 握手失败（父进程退出或关闭管道）时显式退出：Bun 1.1.x 的 IPC 句柄会让事件循环常驻，
         // 仅设置 exitCode 会让未登记的 launcher 永久遗留。
         process.exit(125);
     }
 
-    const preserveGroupLeader = () => {};
-    process.on('SIGTERM', preserveGroupLeader);
-    process.on('SIGINT', preserveGroupLeader);
+    installSignalHandlers();
     let result: { code: number | null; signal: NodeJS.Signals | null };
     try {
-        const child = spawn(executable, args, {
-            stdio: ['ignore', 'pipe', 'pipe'],
-        });
-        child.stdout?.pipe(process.stdout, { end: false });
-        child.stderr?.pipe(process.stderr, { end: false });
-        result = await new Promise((resolve) => {
-            child.once('error', (error) => {
-                console.error(`supertask launcher: ${error.message}`);
-                resolve({ code: 127, signal: null });
+        if (receivedSignal) {
+            result = { code: null, signal: receivedSignal };
+        } else {
+            const child = spawn(executable, args, {
+                stdio: ['ignore', 'pipe', 'pipe'],
             });
-            // 使用独立 pipe 转发输出；exit 只等 OpenCode 主进程结束，
-            // 后续的进程组排空才是 guardian 退出的最终条件。
-            child.once('exit', (code, signal) => resolve({ code, signal }));
-        });
+            child.stdout?.pipe(process.stdout, { end: false });
+            child.stderr?.pipe(process.stderr, { end: false });
+            result = await new Promise((resolve) => {
+                child.once('error', (error) => {
+                    console.error(`supertask launcher: ${error.message}`);
+                    resolve({ code: 127, signal: null });
+                });
+                // 使用独立 pipe 转发输出；exit 只等 OpenCode 主进程结束，
+                // 后续的进程组排空才是 guardian 退出的最终条件。
+                child.once('exit', (code, signal) => resolve({ code, signal }));
+            });
+        }
 
         // 保持进程组长存活，直到仍属于该受管进程组的进程全部退出。
         // Watchdog 因而始终可以通过 launcher 命令验证进程组归属，避免 PID/PGID 复用误杀。
@@ -250,20 +372,24 @@ async function main(): Promise<void> {
             await sendDrainProof(launchIdentity);
         }
     } finally {
-        process.off('SIGTERM', preserveGroupLeader);
-        process.off('SIGINT', preserveGroupLeader);
+        process.off('SIGTERM', onTermSignal);
+        process.off('SIGINT', onIntSignal);
     }
 
     if (result.signal) {
+        // 先设置非零 exitCode 并断开 IPC：像 SIGPIPE 这类在 Bun 下默认 SIG_IGN 的信号，
+        // process.kill(process.pid, signal) 不会终止自身，绝不能以 0（假成功）退出。
+        process.exitCode = signalExitCode(result.signal);
+        disconnectIpcSafely();
         try {
             process.kill(process.pid, result.signal);
             return;
         } catch {
-            process.exitCode = 128;
             return;
         }
     }
     process.exitCode = result.code ?? 1;
+    disconnectIpcSafely();
 }
 
 if (import.meta.main) await main();

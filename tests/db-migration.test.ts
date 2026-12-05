@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { execFileSync, spawn } from 'child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
@@ -65,7 +65,59 @@ describe('数据库迁移入口', () => {
         `).all() as Array<{ detail: string }>;
         expect(dispatchPlan.some((row) => row.detail.includes('tasks_dispatch_order_idx'))).toBe(true);
         expect(dispatchPlan.some((row) => row.detail.includes('USE TEMP B-TREE'))).toBe(false);
+
+        const uv = sqlite.query('PRAGMA user_version').get() as { user_version: number };
+        const journal = JSON.parse(readFileSync(join(process.cwd(), 'drizzle/meta/_journal.json'), 'utf8')) as {
+            entries: unknown[];
+        };
+        expect(uv.user_version).toBe(journal.entries.length);
         sqlite.close();
+    });
+
+    test('PRAGMA user_version 匹配时快速跳过迁移扫描，重置为 0 后重新执行全量迁移与校验', () => {
+        const dir = mkdtempSync(join(tmpdir(), 'supertask-user-version-'));
+        dirs.push(dir);
+        const dbPath = join(dir, 'fast-skip.db');
+        const recheckPath = join(dir, 'recheck.db');
+        const journal = JSON.parse(readFileSync(join(process.cwd(), 'drizzle/meta/_journal.json'), 'utf8')) as {
+            entries: unknown[];
+        };
+
+        const script = `
+import { Database } from 'bun:sqlite';
+import { EXPECTED_SCHEMA_USER_VERSION, migrateSqliteDatabase } from ${JSON.stringify(join(process.cwd(), 'src/core/db/index.ts'))};
+
+const sqlite = new Database(${JSON.stringify(dbPath)});
+migrateSqliteDatabase(sqlite);
+const firstUv = sqlite.query('PRAGMA user_version').get().user_version;
+sqlite.exec('DROP TABLE __drizzle_migrations');
+migrateSqliteDatabase(sqlite);
+const missingTable = sqlite.query("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = '__drizzle_migrations'").get();
+sqlite.close();
+
+const fresh = new Database(${JSON.stringify(recheckPath)});
+migrateSqliteDatabase(fresh);
+fresh.exec('PRAGMA user_version = 0');
+migrateSqliteDatabase(fresh);
+const restoredUv = fresh.query('PRAGMA user_version').get().user_version;
+fresh.close();
+
+console.log(JSON.stringify({ expected: EXPECTED_SCHEMA_USER_VERSION, firstUv, missingTable, restoredUv }));
+`;
+        const output = execFileSync(process.execPath, ['-e', script], {
+            cwd: process.cwd(),
+            encoding: 'utf8',
+        });
+        const parsed = JSON.parse(output.trim()) as {
+            expected: number;
+            firstUv: number;
+            missingTable: unknown;
+            restoredUv: number;
+        };
+        expect(parsed.expected).toBe(journal.entries.length);
+        expect(parsed.firstUv).toBe(journal.entries.length);
+        expect(parsed.missingTable).toBeNull();
+        expect(parsed.restoredUv).toBe(journal.entries.length);
     });
 });
 

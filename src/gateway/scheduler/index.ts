@@ -30,6 +30,7 @@ export class Scheduler {
         markGatewayActivity('scheduler');
 
         await this.initializeTemplates();
+        if (this.stopped) return;
         markGatewaySuccess('scheduler');
 
         this.timer = setInterval(() => {

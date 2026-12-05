@@ -12,6 +12,7 @@ import {
 import { tmpdir } from 'os';
 import { basename, dirname, resolve } from 'path';
 import { DB_FILE_PATH, getSqlite, migrateSqliteDatabase } from '@core/db';
+import { invalidateDashboardOverviewCache } from '@core/services/task.service';
 import { isProcessAlive } from '@core/process-control';
 
 const REQUIRED_TABLES = ['gateway_lock', 'tasks', 'task_runs', 'task_templates'] as const;
@@ -154,6 +155,7 @@ export class DatabaseMaintenanceService {
                 sqlite.exec(`DELETE FROM main.${quoteIdentifier(table.name)}`);
             }
             sqlite.exec('COMMIT');
+            invalidateDashboardOverviewCache(sqlite);
 
             return {
                 backupPath: backup.path,
@@ -176,6 +178,13 @@ export class DatabaseMaintenanceService {
         const source = normalizedPath(sourcePath);
         const livePath = normalizedPath(DB_FILE_PATH);
         if (source === livePath) throw new Error('恢复来源不能是当前数据库文件');
+        if (existsSync(source) && existsSync(livePath)) {
+            const preSourceStat = statSync(source);
+            const preLiveStat = statSync(livePath);
+            if (preSourceStat.dev === preLiveStat.dev && preSourceStat.ino === preLiveStat.ino) {
+                throw new Error('恢复来源不能是当前数据库的符号链接或硬链接别名');
+            }
+        }
 
         const current = getSqlite();
         const stagePath = `${livePath}.restore-${process.pid}-${randomUUID()}.tmp`;
@@ -203,9 +212,22 @@ export class DatabaseMaintenanceService {
                     sourceDatabase.exec('BEGIN');
                     sourceCheck = this.inspect(sourceDatabase, source);
                     if (!sourceCheck.ok) {
-                        throw new Error(
-                            sourceCheck.integrityMessages.join('; ') || 'schema/foreign key error',
-                        );
+                        const reasons: string[] = [];
+                        if (
+                            sourceCheck.integrityMessages.length !== 1
+                            || sourceCheck.integrityMessages[0] !== 'ok'
+                        ) {
+                            reasons.push(
+                                sourceCheck.integrityMessages.join('; ') || 'integrity check failed',
+                            );
+                        }
+                        if (sourceCheck.missingTables.length > 0) {
+                            reasons.push(`缺少必需表: ${sourceCheck.missingTables.join(', ')}`);
+                        }
+                        if (sourceCheck.foreignKeyViolations > 0) {
+                            reasons.push(`存在 ${sourceCheck.foreignKeyViolations} 条外键违规`);
+                        }
+                        throw new Error(reasons.join('; ') || 'schema/foreign key error');
                     }
                     writeFileSync(stagePath, sourceDatabase.serialize(), {
                         flag: 'wx',
@@ -296,6 +318,8 @@ export class DatabaseMaintenanceService {
                     WHERE status = 'running'
                 `);
                 sqlite.exec('DELETE FROM gateway_lock');
+                // 重置 user_version，确保后续打开该库时必重跑迁移与外键校验（兼容 N-1/N+1 恢复）。
+                sqlite.exec('PRAGMA user_version = 0');
 
                 const violations = sqlite.query('PRAGMA foreign_key_check').all();
                 if (violations.length > 0) {
@@ -305,6 +329,7 @@ export class DatabaseMaintenanceService {
                 if (!transactionCheck.ok) throw new Error('恢复后的数据库未通过完整性校验');
 
                 sqlite.exec('COMMIT');
+            invalidateDashboardOverviewCache(sqlite);
                 committed = true;
             } catch (error) {
                 if (sqlite.inTransaction) sqlite.exec('ROLLBACK');
@@ -336,6 +361,7 @@ export class DatabaseMaintenanceService {
             safeUnlink(`${stagePath}-journal`);
             safeUnlink(`${stagePath}-wal`);
             safeUnlink(`${stagePath}-shm`);
+            if (error instanceof DatabaseMaintenanceConflictError) throw error;
 
             const backupHint = safetyBackup ? `；当前库安全备份：${safetyBackup.path}` : '';
             const rollbackHint = committed ? '；事务已提交，未自动覆盖后续写入' : '；事务已回滚';

@@ -6,6 +6,7 @@ import { Database } from 'bun:sqlite';
 import {
     ensurePm2LogRotation,
     ensureGateway,
+    getGatewayDiagnostic,
     getPackageVersion,
     installMacLaunchAgent,
     isLinuxStartupConfigured,
@@ -1372,5 +1373,169 @@ if (args[0] === 'start') {
         expect(starts.map((call) => call.at(-1))).toEqual([newGateway, oldGateway]);
         expect(readFileSync(versionFile, 'utf8')).toBe('0.1.20');
         expect(isGatewayRunning()).toBe(true);
+    });
+
+    test('ensurePm2LogRotation 仅在子环境存在 pm2 时使用该环境 PATH 且解析失败不抛错（Bug #9）', () => {
+        const dir = mkdtempSync(join(tmpdir(), 'supertask-pm2-logrotate-env-'));
+        dirs.push(dir);
+        const customBinDir = join(dir, 'custom-bin');
+        mkdirSync(customBinDir);
+        const fakePm2 = join(customBinDir, 'pm2');
+        const calls = join(dir, 'calls.jsonl');
+        writeFileSync(fakePm2, `#!/usr/bin/env bun
+import { appendFileSync } from 'fs';
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ args, hasCustomBin: (process.env.PATH ?? '').includes(${JSON.stringify(customBinDir)}) }) + '\\n');
+if (args[0] === '--version') process.exit(0);
+if (args[0] === 'jlist') { console.log('[]'); process.exit(0); }
+process.exit(0);
+`);
+        chmodSync(fakePm2, 0o755);
+
+        // 主进程找不到 pm2，但子环境 env 指定了 SUPERTASK_PM2_BIN 与自定义 PATH
+        process.env.SUPERTASK_PM2_BIN = '/definitely/missing/pm2-in-parent';
+        const childEnv: NodeJS.ProcessEnv = {
+            ...process.env,
+            SUPERTASK_PM2_BIN: fakePm2,
+            PATH: `${customBinDir}${delimiter}${process.env.PATH ?? ''}`,
+        };
+
+        expect(ensurePm2LogRotation(childEnv)).toBe(true);
+        const recorded = readFileSync(calls, 'utf8').trim().split('\n')
+            .map((line) => JSON.parse(line) as { args: string[]; hasCustomBin: boolean });
+        const installCall = recorded.find((entry) => entry.args[0] === 'install');
+        expect(installCall).toBeDefined();
+        expect(installCall!.hasCustomBin).toBe(true);
+    });
+
+    test('withGatewayMaintenance 停机后检测到新 run 触发恢复，且恢复失败时保留原始冲突错误（Bug #11a）', () => {
+        const dir = mkdtempSync(join(tmpdir(), 'supertask-pm2-maint-guard-'));
+        dirs.push(dir);
+        const fakePm2 = join(dir, 'pm2');
+        const fakeBun = join(dir, 'bun');
+        const gateway = join(dir, 'gateway.js');
+        const dbPath = join(dir, 'tasks.db');
+        writeFileSync(gateway, '');
+        writeFileSync(fakeBun, '#!/bin/sh\nexit 0\n');
+        chmodSync(fakeBun, 0o755);
+        writeFileSync(fakePm2, `#!/usr/bin/env bun
+const args = process.argv.slice(2);
+if (args[0] === '--version') process.exit(0);
+if (args[0] === 'jlist') {
+    console.log(JSON.stringify([{ name: 'supertask-gateway', pid: 4242, pm2_env: { status: 'online', kill_timeout: 45000, args: [${JSON.stringify(gateway)}], pm_exec_path: ${JSON.stringify(fakeBun)}, pm_cwd: ${JSON.stringify(process.cwd())}, env: process.env } }]));
+    process.exit(0);
+}
+if (args[0] === 'stop') process.exit(0);
+if (args[0] === 'start') { console.error('restart exploded'); process.exit(1); }
+process.exit(0);
+`);
+        chmodSync(fakePm2, 0o755);
+        const db = new Database(dbPath);
+        db.exec('CREATE TABLE gateway_lock (id INTEGER PRIMARY KEY, pid INTEGER NOT NULL, acquired_at INTEGER NOT NULL, heartbeat_at INTEGER NOT NULL, ready_at INTEGER)');
+        db.query('INSERT INTO gateway_lock VALUES (1, ?, ?, ?, ?)').run(4242, Date.now(), Date.now(), Date.now());
+        db.close();
+
+        process.env.SUPERTASK_PM2_BIN = fakePm2;
+        process.env.SUPERTASK_BUN_BIN = fakeBun;
+        process.env.SUPERTASK_GATEWAY_ENTRY = gateway;
+        process.env.SUPERTASK_DB_PATH = dbPath;
+        process.env.SUPERTASK_PM2_KILL_TIMEOUT_MS = '45000';
+        process.env.SUPERTASK_PM2_MANAGEMENT_LOCK = join(dir, 'manage.sqlite');
+
+        expect(() => withGatewayMaintenance(
+            true,
+            () => 'should-not-run',
+            {
+                assertIdleBeforeStop: () => 10,
+                assertNoRunsStartedSince: () => { throw new Error('停止 Gateway 期间有 1 个任务开始执行'); },
+            },
+        )).toThrow(/停止 Gateway 期间有 1 个任务开始执行.*Gateway 自动恢复也失败.*restart exploded/);
+    });
+
+    test('getGatewayDiagnostic 与 isLinuxStartupConfigured 规范化尾斜杠 PM2_HOME（Bug #11b）', () => {
+        const dir = mkdtempSync(join(tmpdir(), 'supertask-pm2-diag-norm-'));
+        dirs.push(dir);
+        const pm2Home = join(dir, '.pm2');
+        mkdirSync(pm2Home, { recursive: true });
+        const fakeSystemctl = join(dir, 'systemctl');
+        const fakeBun = join(dir, 'bun');
+        const gateway = join(dir, 'gateway.js');
+        writeFileSync(gateway, '');
+        writeFileSync(fakeBun, '#!/bin/sh\nexit 0\n');
+        chmodSync(fakeBun, 0o755);
+        writeFileSync(fakeSystemctl, `#!/usr/bin/env bun
+const args = process.argv.slice(2);
+if (args[0] === 'is-enabled') { console.log('enabled'); process.exit(0); }
+if (args[0] === 'cat') { console.log('Environment=PM2_HOME=${pm2Home}\\nExecStart=pm2 resurrect'); process.exit(0); }
+process.exit(1);
+`);
+        chmodSync(fakeSystemctl, 0o755);
+
+        const runtimeEnv: NodeJS.ProcessEnv = {
+            ...process.env,
+            HOME: dir,
+            PM2_HOME: `${pm2Home}/`,
+            SUPERTASK_SYSTEMCTL_BIN: fakeSystemctl,
+            SUPERTASK_PM2_SYSTEMD_UNIT: 'pm2-test.service',
+        };
+        writeFileSync(join(pm2Home, 'dump.pm2'), JSON.stringify([{
+            name: 'supertask-gateway',
+            pid: 4242,
+            pm2_env: {
+                status: 'online',
+                args: [gateway],
+                pm_exec_path: fakeBun,
+                pm_cwd: dir,
+                env: runtimeEnv,
+            },
+        }]));
+
+        expect(isLinuxStartupConfigured(runtimeEnv, dir)).toBe(true);
+
+        // 同时覆盖 getGatewayDiagnostic 在未装 pm2 时的返回结构
+        process.env.SUPERTASK_PM2_BIN = '/definitely/missing/pm2-diag';
+        const diag = getGatewayDiagnostic();
+        expect(diag.pm2Installed).toBe(false);
+        expect(diag.processFound).toBe(false);
+        expect(diag.ready).toBe(false);
+    });
+
+    test('upgrade 在 PM2 中无既有 Gateway 且启动失败时不会凭空拉起旧 Gateway（Bug #11c）', () => {
+        const dir = mkdtempSync(join(tmpdir(), 'supertask-pm2-upgrade-no-old-'));
+        dirs.push(dir);
+        const fakePm2 = join(dir, 'pm2');
+        const fakeBun = join(dir, 'bun');
+        const log = join(dir, 'calls.jsonl');
+        const oldEntry = join(dir, 'old-gateway.js');
+        const newEntry = join(dir, 'new-broken-gateway.js');
+        const dbPath = join(dir, 'tasks.db');
+        writeFileSync(oldEntry, '');
+        writeFileSync(newEntry, '');
+        writeFileSync(fakeBun, '#!/bin/sh\nexit 0\n');
+        chmodSync(fakeBun, 0o755);
+        writeFileSync(fakePm2, `#!/usr/bin/env bun
+import { appendFileSync } from 'fs';
+const args = process.argv.slice(2);
+if (args[0] === '--version') process.exit(0);
+if (args[0] === 'jlist') { console.log('[]'); process.exit(0); }
+appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
+if (args[0] === 'start') { console.error('new failed'); process.exit(1); }
+process.exit(0);
+`);
+        chmodSync(fakePm2, 0o755);
+
+        process.env.SUPERTASK_PM2_BIN = fakePm2;
+        process.env.SUPERTASK_BUN_BIN = fakeBun;
+        process.env.SUPERTASK_GATEWAY_ENTRY = oldEntry;
+        process.env.SUPERTASK_DB_PATH = dbPath;
+        process.env.SUPERTASK_PM2_KILL_TIMEOUT_MS = '45000';
+        process.env.SUPERTASK_PM2_MANAGEMENT_LOCK = join(dir, 'manage.sqlite');
+
+        expect(() => upgrade({ gatewayEntry: newEntry, version: '0.2.0' })).toThrow('pm2 start failed');
+        const starts = readFileSync(log, 'utf8').trim().split('\n')
+            .map((line) => JSON.parse(line) as string[])
+            .filter((call) => call[0] === 'start');
+        // 只尝试启动一次 newEntry，绝不会回滚启动不存在的 oldEntry
+        expect(starts.map((call) => call.at(-1))).toEqual([newEntry]);
     });
 });
