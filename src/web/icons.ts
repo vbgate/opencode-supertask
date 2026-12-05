@@ -61,6 +61,16 @@ const ICON_PATHS: Record<IconName, string> = {
     link: '<path d="M10 13a5 5 0 0 0 7.54.54l2.92-2.92a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-2.92 2.92a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
 };
 
+const ICON_SPRITE = `<svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="display:none">${
+    (Object.keys(ICON_PATHS) as IconName[])
+        .map((name) => `<symbol id="ic-${name}" viewBox="0 0 24 24">${ICON_PATHS[name]}</symbol>`)
+        .join('')
+}</svg>`;
+
+export function iconSprite(): string {
+    return ICON_SPRITE;
+}
+
 export function icon(name: IconName, className = 'icon'): string {
-    return `<svg class="${className}" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">${ICON_PATHS[name]}</svg>`;
+    return `<svg class="${className}" aria-hidden="true"><use href="#ic-${name}"/></svg>`;
 }

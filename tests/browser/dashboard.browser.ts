@@ -158,3 +158,117 @@ test('/runs 展开超长单行命令仅在命令框内横向滚动，不撑破�
     expect(commandBox!.x + commandBox!.width).toBeLessThanOrEqual(wrapBox!.x + wrapBox!.width + 2);
     expect(rightActionBox!.x + rightActionBox!.width).toBeLessThanOrEqual(wrapBox!.x + wrapBox!.width + 2);
 });
+
+test('模态弹窗内提交报错时 Error Toast 浮在 Top Layer 顶层且命中 elementFromPoint，同时共享行菜单正常开关', async ({ page }) => {
+    await page.route('**/api/opencode/catalog*', async (route) => {
+        await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+                agents: [{ name: 'build', mode: 'primary' }],
+                models: ['openai/gpt-5'],
+                variantsByModel: {},
+            }),
+        });
+    });
+
+    await page.goto('/');
+
+    // 顺带验证单共享浮动行菜单（点击打开 -> 菜单项可见 -> Esc 关闭）
+    const menuTrigger = page.locator('button[data-menu-task-id]').first();
+    await menuTrigger.click();
+    const sharedMenu = page.locator('#global-row-menu');
+    await expect(sharedMenu).toBeVisible();
+    await expect(sharedMenu.locator('.menu-item').first()).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(sharedMenu).toBeHidden();
+
+    // 打开新建任务模态弹窗并提交不存在的目录，触发服务端 400 Error Toast
+    await page.locator('button[onclick="openTaskCreator()"]').click();
+    await expect(page.locator('#task-dialog')).toBeVisible();
+    await page.locator('#task-name').fill('Top Layer Toast Check');
+    await page.locator('#task-cwd').fill('/definitely-nonexistent-supertask-dir-99999');
+    await page.locator('#task-prompt').fill('trigger invalid cwd error');
+    await expect(page.locator('#task-agent')).toHaveValue('build');
+
+    const failedSubmit = page.waitForResponse(
+        (res) => res.url().endsWith('/api/tasks') && res.request().method() === 'POST',
+    );
+    await page.locator('#task-save').click();
+    const submitRes = await failedSubmit;
+    expect(submitRes.status()).toBe(400);
+
+    // 弹窗仍保持打开，且错误 Toast 位于 Top Layer 顶层、不被 dialog/backdrop 遮挡
+    await expect(page.locator('#task-dialog')).toBeVisible();
+    const errorToast = page.locator('#toast-region .toast.error').last();
+    await expect(errorToast).toBeVisible();
+
+    const hitCheck = await errorToast.evaluate((toast) => {
+        const region = toast.parentElement;
+        if (!region) return null;
+        const rect = toast.getBoundingClientRect();
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        const hit = toast.ownerDocument.elementFromPoint(cx, cy);
+        return {
+            popoverOpen: region.matches(':popover-open'),
+            hitInsideToast: Boolean(hit && toast.contains(hit)),
+            hitTag: hit?.tagName ?? null,
+            hitClass: hit?.className ?? null,
+        };
+    });
+    expect(hitCheck).not.toBeNull();
+    expect(hitCheck!.popoverOpen).toBe(true);
+    expect(hitCheck!.hitInsideToast).toBe(true);
+
+    await page.locator('#task-dialog button[aria-label]').first().click();
+    await expect(page.locator('#task-dialog')).toBeHidden();
+});
+
+test('SSE /api/events 断线时脉搏条提示重连中，重连收到 connected 后自动同步遗漏的新任务', async ({ page }) => {
+    let sseAttempts = 0;
+    let createdTaskId: number | null = null;
+    const missedTaskName = `SSE Missed Sync ${Date.now()}`;
+
+    await page.route('**/api/events', async (route) => {
+        sseAttempts += 1;
+        if (sseAttempts === 1) {
+            await route.abort('connectionreset');
+            return;
+        }
+        await route.continue();
+    });
+
+    try {
+        await page.goto('/');
+
+        // 首次 SSE 断线后，左侧脉搏条温和提示重连中，不刷屏弹 Toast
+        const pulse = page.locator('#gateway-pulse');
+        await expect(pulse).toHaveAttribute('data-sse-state', 'reconnecting');
+        await expect(pulse).toContainText(/Reconnecting|重连中/);
+        await expect(page.locator('#toast-region .toast')).toHaveCount(0);
+
+        // 断线窗口期间通过 API 创建新任务（客户端处于断连态，收不到 task:changed 推送）
+        const createRes = await page.request.post('/api/tasks', {
+            data: {
+                name: missedTaskName,
+                cwd: process.cwd(),
+                agent: 'build',
+                prompt: 'created while sse disconnected',
+            },
+        });
+        expect(createRes.status()).toBe(201);
+        const body = await createRes.json() as { task: { id: number } };
+        createdTaskId = body.task.id;
+
+        // 浏览器自动重连收到 event: connected 后，脉搏条恢复且自动 softRefresh 补齐新任务
+        await expect(pulse).toHaveAttribute('data-sse-state', 'connected', { timeout: 10_000 });
+        await expect(page.locator('tr[data-task-row]', { hasText: missedTaskName })).toBeVisible({ timeout: 10_000 });
+        expect(sseAttempts).toBeGreaterThanOrEqual(2);
+    } finally {
+        await page.unroute('**/api/events');
+        if (createdTaskId !== null) {
+            await page.request.delete(`/api/tasks/${createdTaskId}`);
+        }
+    }
+});

@@ -82,7 +82,11 @@ code, pre, .mono, .m {
 .num, .kpi-count, .nav-badge, .proj-metrics, .pulse-meta, td[data-num], .stat-value {
   font-variant-numeric: tabular-nums;
 }
-.icon { width: 15px; height: 15px; flex: 0 0 auto; }
+.icon {
+  width: 15px; height: 15px; flex: 0 0 auto;
+  fill: none; stroke: currentColor; stroke-width: 1.75;
+  stroke-linecap: round; stroke-linejoin: round;
+}
 [hidden] { display: none !important; }
 :focus-visible { outline: none; box-shadow: var(--focus); }
 
@@ -245,7 +249,8 @@ code, pre, .mono, .m {
   min-width: 24px;
   font-weight: 560;
 }
-.proj-slot .slot-dot {
+.proj-slot::before {
+  content: "";
   width: 5.5px;
   height: 5.5px;
   border-radius: 50%;
@@ -253,11 +258,11 @@ code, pre, .mono, .m {
   background: var(--text-3);
 }
 .proj-slot.running { color: var(--blue); }
-.proj-slot.running .slot-dot { background: var(--blue); }
+.proj-slot.running::before { background: var(--blue); }
 .proj-slot.pending { color: var(--text-2); }
-.proj-slot.pending .slot-dot { background: var(--text-3); }
+.proj-slot.pending::before { background: var(--text-3); }
 .proj-slot.failed { color: var(--red); }
-.proj-slot.failed .slot-dot { background: var(--red); }
+.proj-slot.failed::before { background: var(--red); }
 .proj-slot.is-zero { opacity: 0.4; font-weight: 450; color: var(--text-3); }
 .proj-pill { display: inline-flex; align-items: center; gap: 3px; }
 .proj-pill.running { color: var(--blue); font-weight: 600; }
@@ -304,7 +309,9 @@ code, pre, .mono, .m {
   box-shadow: 0 0 0 3px var(--green-soft);
 }
 .pulse-dot.degraded { background: var(--red); box-shadow: 0 0 0 3px var(--red-soft); }
+.pulse-dot.reconnecting { background: var(--amber); box-shadow: 0 0 0 3px var(--amber-soft); animation: pulse 1.2s ease-in-out infinite; }
 .pulse-dot.offline { background: var(--text-3); box-shadow: none; }
+.pulse-box.is-reconnecting { border-color: color-mix(in srgb, var(--amber) 45%, var(--border)); }
 .pulse-meta { color: var(--text-2); font-weight: 600; }
 .pulse-bar {
   height: 4px; border-radius: 999px;
@@ -680,6 +687,9 @@ tbody tr.row-active {
   border: 1px solid var(--border); border-radius: 8px;
   background: var(--surface); box-shadow: var(--shadow-md);
   display: flex; flex-direction: column; gap: 1px;
+}
+.menu-dropdown.menu-floating {
+  position: fixed; right: auto; top: 0; left: 0; z-index: 160;
 }
 .menu-item {
   height: 30px; padding: 0 9px; border: 0; border-radius: 6px;
@@ -1091,15 +1101,19 @@ dialog::backdrop { background: rgba(8, 12, 20, 0.56); backdrop-filter: blur(2px)
 .danger-input:focus { border-color: var(--red); box-shadow: 0 0 0 3px var(--red-soft); }
 .copy-manual { width: 100%; min-width: min(520px, 80vw); resize: vertical; word-break: break-all; }
 .toast-region {
-  position: fixed; top: 14px; right: 16px; z-index: 300;
+  position: fixed; inset: auto; top: 14px; right: 16px; z-index: 300;
+  margin: 0; padding: 0; border: 0; background: transparent; color: inherit;
+  overflow: visible; width: auto; height: auto; max-width: none; max-height: none;
   display: flex; flex-direction: column; gap: 6px; pointer-events: none;
 }
+.toast-region[popover]:not(:popover-open) { display: none; }
 .toast {
   min-width: 240px; max-width: min(400px, calc(100vw - 32px));
   padding: 10px 12px; border-radius: 9px;
   border: 1px solid var(--border); background: var(--surface);
   box-shadow: var(--shadow-lg);
   display: flex; align-items: center; gap: 8px; font-size: 12.5px;
+  pointer-events: auto;
   animation: toast-in 0.18s ease both;
 }
 .toast .icon { width: 16px; height: 16px; flex: 0 0 auto; }

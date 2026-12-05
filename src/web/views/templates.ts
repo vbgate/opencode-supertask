@@ -49,40 +49,24 @@ export function renderTemplatesView(params: TemplatesViewParams): { topbar: stri
         if (template.scheduleType === 'recurring' && template.intervalMs) rule = formatInterval(template.intervalMs, locale);
         if (template.scheduleType === 'delayed') rule = formatDateTime(template.runAt, locale);
 
-        return `<tr data-template-row onclick="openTemplateInspector(${template.id})">
-          <td class="col-id">#${template.id}</td>
-          <td>
-            <div class="task-name">${esc(template.name)}</div>
-            <div class="task-prompt" title="${esc(template.prompt)}">${esc(template.prompt.slice(0, 120))}</div>
-            <div class="task-meta">
-              <span class="tag">${esc(template.agent)}</span>
-              ${template.model && template.model !== 'default' ? `<span class="tag">${esc(template.model)}</span>` : ''}
-              ${template.variant ? `<span class="tag">${esc(template.variant)}</span>` : ''}
-            </div>
-          </td>
-          <td><span class="tag t-${scheduleType}">${typeLabel}</span></td>
-          <td class="mono small">${esc(rule)}</td>
-          <td><span class="badge ${template.enabled ? 'b-done' : 'b-cancelled'}">${t(locale, template.enabled ? 'schedule.enabled' : 'schedule.disabled')}</span></td>
-          <td class="small muted">${formatRelative(template.lastRunAt, locale)}</td>
-          <td class="small">${formatFuture(template.nextRunAt, locale)}</td>
-          <td class="col-actions" onclick="event.stopPropagation()">
-            <div class="row-actions">
-              <button type="button" class="btn btn-xs btn-primary" onclick="triggerTmpl(${template.id})">${t(locale, 'action.trigger')}</button>
-              <a class="btn btn-xs" href="/?templateId=${template.id}">${t(locale, 'action.viewTasks')}</a>
-              <div class="menu-wrap">
-                <button type="button" class="icon-btn" onclick="toggleRowMenu(this,event)" aria-label="${t(locale, 'action.more')}">${icon('more')}</button>
-                <div class="menu-dropdown" hidden>
-                  <button type="button" class="menu-item" onclick="openTemplateEditor(${template.id})">${icon('edit')}${t(locale, 'action.edit')}</button>
-                  <button type="button" class="menu-item" onclick="openTemplateInspector(${template.id})">${icon('terminal')}${t(locale, 'action.details')}</button>
-                  ${template.enabled
-                      ? `<button type="button" class="menu-item" onclick="disableTmpl(${template.id})">${icon('close')}${t(locale, 'action.disable')}</button>`
-                      : `<button type="button" class="menu-item" onclick="enableTmpl(${template.id})">${icon('check')}${t(locale, 'action.enable')}</button>`}
-                  <button type="button" class="menu-item danger" onclick="deleteTmpl(${template.id})">${icon('trash')}${t(locale, 'action.delete')}</button>
-                </div>
-              </div>
-            </div>
-          </td>
-        </tr>`;
+        const promptTitle = template.prompt.length > 120 ? ` title="${esc(template.prompt.slice(0, 240))}"` : '';
+        return `<tr data-template-row onclick="openTemplateInspector(${template.id})">`
+            + `<td class="col-id">#${template.id}</td>`
+            + `<td><div class="task-name">${esc(template.name)}</div>`
+            + `<div class="task-prompt"${promptTitle}>${esc(template.prompt.slice(0, 120))}</div>`
+            + `<div class="task-meta"><span class="tag">${esc(template.agent)}</span>`
+            + `${template.model && template.model !== 'default' ? `<span class="tag">${esc(template.model)}</span>` : ''}`
+            + `${template.variant ? `<span class="tag">${esc(template.variant)}</span>` : ''}</div></td>`
+            + `<td><span class="tag t-${scheduleType}">${typeLabel}</span></td>`
+            + `<td class="mono small">${esc(rule)}</td>`
+            + `<td><span class="badge ${template.enabled ? 'b-done' : 'b-cancelled'}">${t(locale, template.enabled ? 'schedule.enabled' : 'schedule.disabled')}</span></td>`
+            + `<td class="small muted">${formatRelative(template.lastRunAt, locale)}</td>`
+            + `<td class="small">${formatFuture(template.nextRunAt, locale)}</td>`
+            + `<td class="col-actions" onclick="event.stopPropagation()"><div class="row-actions">`
+            + `<button type="button" class="btn btn-xs btn-primary" onclick="triggerTmpl(${template.id})">${t(locale, 'action.trigger')}</button>`
+            + `<a class="btn btn-xs" href="/?templateId=${template.id}">${t(locale, 'action.viewTasks')}</a>`
+            + `<button type="button" class="icon-btn" data-menu-template-id="${template.id}" data-menu-enabled="${template.enabled ? '1' : '0'}" onclick="toggleRowMenu(this,event)" aria-label="${t(locale, 'action.more')}">${icon('more')}</button>`
+            + `</div></td></tr>`;
     }).join('');
 
     const cronPresets = [

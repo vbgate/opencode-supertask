@@ -252,7 +252,7 @@ describe('Dashboard 安全边界', () => {
         expect(legacyHtml).toContain('旧版未分组');
         expect(legacyHtml).not.toContain('项目任务 100');
         expect(legacyHtml).not.toContain(`openTaskEditor(${legacyTask.id})`);
-        expect(legacyHtml).toContain(`cancelTask(${legacyTask.id})`);
+        expect(legacyHtml).toContain(`data-menu-task-id="${legacyTask.id}" data-menu-acts="cancel,delete"`);
     });
 
     test('运行中视图包含已取消但进程尚未退出的任务，并明确提示占用并发', async () => {
@@ -794,6 +794,11 @@ describe('Dashboard 安全边界', () => {
 
         const cancellingHtml = await (await dashboardApp.request('http://localhost/')).text();
         expect(cancellingHtml).not.toContain(`onclick="deleteTask(${task.id})"`);
+        const menuTriggerMatch = cancellingHtml.match(
+            new RegExp(`<button[^>]*data-menu-task-id="${task.id}"[^>]*>`),
+        );
+        expect(menuTriggerMatch).not.toBeNull();
+        expect(menuTriggerMatch![0]).not.toContain('delete');
 
         const stillRunning = await dashboardApp.request(`http://localhost/api/tasks/${task.id}`, {
             method: 'DELETE',
@@ -1095,6 +1100,28 @@ describe('Dashboard 安全边界', () => {
         const jsRes = await dashboardApp.request('http://localhost/assets/app.js');
         expect(jsRes.status).toBe(200);
         expect(jsRes.headers.get('Content-Type')).toContain('application/javascript');
+
+        for (const locale of ['zh-CN', 'en'] as const) {
+            const i18nRes = await dashboardApp.request(`http://localhost/assets/i18n-${locale}.js`);
+            expect(i18nRes.status).toBe(200);
+            expect(i18nRes.headers.get('Content-Type')).toContain('application/javascript');
+            const i18nEtag = i18nRes.headers.get('ETag');
+            expect(i18nEtag).toBeTruthy();
+            const i18nBody = await i18nRes.text();
+            expect(() => new Function(i18nBody)).not.toThrow();
+            expect(i18nBody).toContain('window.__SUPERTASK_I18N__=');
+
+            const hash = i18nEtag!.replace(/"/g, '');
+            const immutableRes = await dashboardApp.request(
+                `http://localhost/assets/i18n-${locale}.js?v=${hash}`,
+            );
+            expect(immutableRes.headers.get('Cache-Control')).toContain('immutable');
+
+            const i18n304 = await dashboardApp.request(`http://localhost/assets/i18n-${locale}.js`, {
+                headers: { 'If-None-Match': i18nEtag! },
+            });
+            expect(i18n304.status).toBe(304);
+        }
     });
 
     test('POST /api/internal/wake 支持无 Origin 本机唤醒并拒绝跨站请求', async () => {
@@ -1472,5 +1499,86 @@ describe('Dashboard 安全边界', () => {
         expect(html).toContain('旧版无目录任务');
         expect(html).not.toContain('正常项目任务');
         expect(html).toContain('<span class="kpi-count">1</span>');
+    });
+
+    test('SSR 精简体积与数据覆盖：Sprite 复用、共享行菜单、长 prompt title 截断、超 200 任务筛选项与 UNION 批次占用', async () => {
+        const projectA = process.cwd();
+        const projectB = tmpdir();
+        // 插入 205 条老任务，再插入 1 条带新 Agent 和新 Batch 的任务，验证筛选项不局限于前 200 条
+        await testDb.db.insert(testDb.schema.tasks).values([
+            ...Array.from({ length: 205 }, (_, idx) => ({
+                name: `老任务-${idx}`,
+                agent: 'build',
+                prompt: idx === 0 ? 'A'.repeat(400) : '短提示词',
+                cwd: projectA,
+                batchId: 'batch-initial',
+            })),
+            {
+                name: '第 206 条新能力任务',
+                agent: 'z-special-agent',
+                prompt: 'B'.repeat(300),
+                cwd: projectA,
+                batchId: 'z-batch-206',
+            },
+            {
+                name: '项目 B 专属任务',
+                agent: 'only-in-b',
+                prompt: '短提示词',
+                cwd: projectB,
+                batchId: 'batch-b-only',
+            },
+        ]);
+
+        // 验证 UNION 批次占用查询：已取消但仍有 running run 的任务也应占用同批次
+        const blockingTask = await TaskService.add({
+            name: '正在退出的同批次任务',
+            agent: 'build',
+            prompt: 'running run',
+            cwd: projectA,
+            batchId: 'busy-union-batch',
+        });
+        await TaskService.start(blockingTask.id);
+        await TaskRunService.create({ taskId: blockingTask.id, status: 'running' });
+        await TaskService.cancel(blockingTask.id);
+        await TaskService.add({
+            name: '等待批次释放的任务',
+            agent: 'build',
+            prompt: 'waiting batch',
+            cwd: projectA,
+            batchId: 'busy-union-batch',
+        });
+
+        const html = await (await dashboardApp.request(
+            `http://localhost/?cwd=${encodeURIComponent(projectA)}`,
+        )).text();
+
+        // 1. 筛选项覆盖超过 200 条后的新 Agent/Batch，且按当前 cwd 作用域隔离
+        expect(html).toContain('<option>z-special-agent</option>');
+        expect(html).toContain('<option>z-batch-206</option>');
+        expect(html).not.toContain('only-in-b');
+        expect(html).not.toContain('batch-b-only');
+
+        // 2. UNION 批次占用提示正常命中
+        expect(html).toContain('批次占用');
+
+        // 3. Boot payload 极小（<300B），i18n 拆为独立静态脚本
+        const bootMatch = html.match(/<script type="application\/json" id="supertask-boot">([^<]+)<\/script>/);
+        expect(bootMatch).not.toBeNull();
+        expect(bootMatch![1].length).toBeLessThan(300);
+        expect(html).toContain('/assets/i18n-zh-CN.js?v=');
+
+        // 4. SVG Sprite + <use> 复用，tbody 内不再预渲染隐藏 .menu-dropdown
+        expect(html).toContain('<symbol id="ic-more"');
+        expect(html).toContain('<use href="#ic-more"/>');
+        expect(html).toContain('id="global-row-menu"');
+        expect(html).toContain('id="toast-region" class="toast-region" popover="manual"');
+        const tbodyMatch = html.match(/<tbody>([\s\S]*?)<\/tbody>/);
+        expect(tbodyMatch).not.toBeNull();
+        expect(tbodyMatch![1]).not.toContain('menu-dropdown');
+
+        // 5. 长 prompt title 截断至 240 字符，短 prompt 不输出 title
+        expect(tbodyMatch![1]).toContain(`title="${'B'.repeat(240)}"`);
+        expect(tbodyMatch![1]).not.toContain('B'.repeat(241));
+        expect(tbodyMatch![1]).not.toContain('title="短提示词"');
     });
 });
