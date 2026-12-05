@@ -115,6 +115,7 @@ function createTaskFromTemplate(
                 timeoutMs: tmpl.timeoutMs,
                 templateId: tmpl.id,
                 scheduledAt: options.advanceSchedule ? (tmpl.nextRunAt ?? nowMs) : nowMs,
+                metadata: tmpl.metadata ?? null,
             })
             .returning()
             .get();

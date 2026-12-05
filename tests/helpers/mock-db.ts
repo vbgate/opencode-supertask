@@ -45,7 +45,8 @@ export function setupTestDb() {
             retry_after INTEGER,
             timeout_ms INTEGER,
             template_id INTEGER,
-            scheduled_at INTEGER
+            scheduled_at INTEGER,
+            metadata TEXT
         );
     `);
 
@@ -95,7 +96,8 @@ export function setupTestDb() {
             next_run_at INTEGER,
             enabled INTEGER DEFAULT 1,
             created_at INTEGER DEFAULT 0,
-            updated_at INTEGER DEFAULT 0
+            updated_at INTEGER DEFAULT 0,
+            metadata TEXT
         );
         CREATE INDEX task_templates_retention_idx
         ON task_templates(schedule_type, enabled, last_run_at, id);

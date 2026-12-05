@@ -1,4 +1,5 @@
 import { Hono, type Context } from 'hono';
+import { timingSafeEqual } from 'crypto';
 import { and, asc, eq, inArray, isNull, or, sql, type SQL } from 'drizzle-orm';
 import {
     existsSync,
@@ -13,6 +14,7 @@ import { homedir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { DB_FILE_PATH, db, schema, sqlite } from '@core/db';
 import type { TaskRunStatus, TaskStatus } from '@core/db/schema';
+import { parseTaskMetadata } from '@core/metadata';
 import { loadOpenCodeCatalog } from '@core/opencode-catalog';
 import { openCodeExecutable } from '@core/opencode-cli';
 import { TASK_BATCH_TRIM_CHARACTERS } from '@core/task-batch';
@@ -364,6 +366,26 @@ app.use('/api/*', async (c, next) => {
     return next();
 });
 
+function isValidApiBearerToken(headerValue: string | undefined, expected: string): boolean {
+    if (!headerValue) return false;
+    const match = /^Bearer\s+(.+)$/i.exec(headerValue.trim());
+    if (!match) return false;
+    const provided = Buffer.from(match[1], 'utf8');
+    const target = Buffer.from(expected, 'utf8');
+    if (provided.length !== target.length) return false;
+    return timingSafeEqual(provided, target);
+}
+
+// Optional Bearer token authentication for /api/* (enabled when SUPERTASK_API_TOKEN is set)
+app.use('/api/*', async (c, next) => {
+    const configured = process.env.SUPERTASK_API_TOKEN?.trim();
+    if (!configured) return next();
+    if (!isValidApiBearerToken(c.req.header('Authorization'), configured)) {
+        return c.json({ error: 'Unauthorized' }, 401);
+    }
+    return next();
+});
+
 // Static assets with content-hash ETag & immutable Cache-Control
 app.get('/assets/app.css', (c) => serveAppCss(c));
 app.get('/assets/app.js', (c) => serveAppJs(c));
@@ -387,8 +409,9 @@ app.post('/api/internal/wake', async (c) => {
     return c.body(null, 204);
 });
 
-// Global SSE event stream
+// Global SSE event stream (supports optional ?cwd= scope isolation)
 app.get('/api/events', (c) => {
+    const scopeCwd = c.req.query('cwd')?.trim() || '';
     const encoder = new TextEncoder();
     let cleanup: (() => void) | null = null;
 
@@ -404,6 +427,10 @@ app.get('/api/events', (c) => {
                 }
             };
             const unsubscribe = gatewayEvents.subscribe((event: GatewayEvent) => {
+                if (scopeCwd) {
+                    const eventCwd = 'cwd' in event ? event.cwd : undefined;
+                    if (eventCwd !== undefined && eventCwd !== scopeCwd) return;
+                }
                 safeEnqueue(formatSseFrame(event.type, event));
             }, { excludeRunLogs: true });
 
@@ -803,13 +830,31 @@ app.get('/api/tasks', async (c) => {
         TaskService.listCompact(listOptions),
         countFilteredTasks(listOptions),
     ]);
-    const latestRuns = await TaskRunService.getLatestMetaByTaskIds(tasks.map((task) => task.id));
+    const taskIds = tasks.map((task) => task.id);
+    const latestRuns = await TaskRunService.getLatestMetaByTaskIds(taskIds);
+    const runCountMap = new Map<number, number>();
+    if (taskIds.length > 0) {
+        const placeholders = taskIds.map(() => '?').join(',');
+        const countRows = sqlite.prepare(
+            `SELECT task_id AS taskId, COUNT(*) AS cnt FROM task_runs WHERE task_id IN (${placeholders}) GROUP BY task_id`,
+        ).all(...taskIds) as Array<{ taskId: number; cnt: number }>;
+        for (const row of countRows) {
+            runCountMap.set(Number(row.taskId), Number(row.cnt));
+        }
+    }
 
     return c.json({
         tasks: tasks.map((task) => {
             const run = latestRuns.get(task.id);
+            const runCount = runCountMap.get(task.id) ?? 0;
+            const actualRetries = Math.max(0, runCount - 1);
+            const displayStatus = task.status === 'cancelled' && run?.status === 'running'
+                ? 'cancelling'
+                : (task.status ?? 'pending');
             return {
                 ...task,
+                actualRetries,
+                displayStatus,
                 latestRun: run
                     ? {
                         id: run.id,
@@ -829,6 +874,120 @@ app.get('/api/tasks', async (c) => {
         limit: parsedLimit,
         totalPages: Math.max(1, Math.ceil(total / parsedLimit)),
     });
+});
+
+// Queue statistics (supports optional cwd scope)
+app.get('/api/stats', (c) => {
+    const cwd = c.req.query('cwd')?.trim() || '';
+    const params = cwd ? [cwd] : [];
+    const whereClause = cwd ? 'WHERE cwd = ?' : '';
+    const andClause = cwd ? 'AND cwd = ?' : '';
+    const joinAndClause = cwd ? 'AND t.cwd = ?' : '';
+
+    const byStatus: Record<string, number> = {};
+    let total = 0;
+    const statusRows = sqlite.prepare(
+        `SELECT status, COUNT(*) AS c FROM tasks ${whereClause} GROUP BY status`,
+    ).all(...params) as Array<{ status: string | null; c: number }>;
+    for (const row of statusRows) {
+        const count = Number(row.c ?? 0);
+        byStatus[String(row.status ?? 'pending')] = count;
+        total += count;
+    }
+
+    const avgRow = sqlite.prepare(
+        `SELECT AVG((finished_at - started_at) * 1000) AS ms FROM tasks WHERE started_at > 0 AND finished_at > started_at ${andClause}`,
+    ).get(...params) as { ms: number | null } | undefined;
+
+    const runRows = sqlite.prepare(
+        `SELECT r.started_at AS startedAt, r.finished_at AS finishedAt, r.status AS status
+         FROM task_runs r JOIN tasks t ON t.id = r.task_id
+         WHERE r.started_at > 0 ${joinAndClause}
+         ORDER BY r.started_at ASC, r.id ASC`,
+    ).all(...params) as Array<{ startedAt: number; finishedAt: number | null; status: string | null }>;
+
+    const points: Array<{ t: number; delta: number }> = [];
+    const nowMs = Date.now();
+    for (const row of runRows) {
+        const s = Number(row.startedAt) * 1000;
+        const finished = row.finishedAt ? Number(row.finishedAt) * 1000 : 0;
+        const end = finished || (row.status === 'running' ? nowMs : s);
+        points.push({ t: s, delta: 1 });
+        points.push({ t: Math.max(s + 1, end), delta: -1 });
+    }
+    points.sort((a, b) => a.t - b.t || a.delta - b.delta);
+    let cur = 0;
+    let peakConcurrency = 0;
+    for (const point of points) {
+        cur += point.delta;
+        if (cur > peakConcurrency) peakConcurrency = cur;
+    }
+
+    const runningRow = sqlite.prepare(
+        `SELECT COUNT(*) AS c FROM task_runs r JOIN tasks t ON t.id = r.task_id WHERE r.status = 'running' ${joinAndClause}`,
+    ).get(...params) as { c: number } | undefined;
+
+    return c.json({
+        byStatus,
+        total,
+        running: Number(runningRow?.c ?? 0),
+        peakConcurrency,
+        avgDurationMs: Math.round(Number(avgRow?.ms ?? 0)),
+    });
+});
+
+// Lookup latest scheduled task run by OpenCode session ID
+app.get('/api/runs/by-session/:sessionId', (c) => {
+    const sessionId = c.req.param('sessionId')?.trim() || '';
+    if (!isValidSessionId(sessionId)) {
+        return c.json({ error: 'invalid sessionId' }, 400);
+    }
+    const row = sqlite.prepare(
+        `SELECT r.id AS runId, r.task_id AS taskId, r.status AS runStatus,
+                t.template_id AS templateId, t.cwd AS cwd, t.metadata AS metadata, t.status AS taskStatus
+         FROM task_runs r
+         JOIN tasks t ON t.id = r.task_id
+         WHERE r.session_id = ?
+         ORDER BY r.id DESC
+         LIMIT 1`,
+    ).get(sessionId) as {
+        runId: number;
+        taskId: number;
+        runStatus: string | null;
+        templateId: number | null;
+        cwd: string | null;
+        metadata: string | null;
+        taskStatus: string | null;
+    } | undefined;
+    if (!row) return c.json({ error: 'not found' }, 404);
+    const templateId = row.templateId != null && Number(row.templateId) > 0 ? Number(row.templateId) : null;
+    return c.json({
+        runId: Number(row.runId),
+        taskId: Number(row.taskId),
+        templateId,
+        cwd: row.cwd ?? null,
+        metadata: parseTaskMetadata(row.metadata),
+        status: row.taskStatus ?? row.runStatus ?? 'running',
+    });
+});
+
+// List scheduled templates (supports optional cwd / enabled / limit filters)
+app.get('/api/templates', async (c) => {
+    const cwd = c.req.query('cwd')?.trim() || undefined;
+    const enabledParam = c.req.query('enabled');
+    let enabled: boolean | undefined;
+    if (enabledParam === 'true' || enabledParam === '1') enabled = true;
+    else if (enabledParam === 'false' || enabledParam === '0') enabled = false;
+    else if (enabledParam !== undefined && enabledParam !== '') {
+        return c.json({ error: 'invalid enabled filter' }, 400);
+    }
+
+    const limitParam = c.req.query('limit') || '200';
+    const limit = parsePositiveInteger(limitParam);
+    if (limit === null || limit > 500) return c.json({ error: 'invalid limit' }, 400);
+
+    const templates = await TaskTemplateService.listFiltered({ cwd, enabled, limit });
+    return c.json({ templates });
 });
 
 // Task mutations & batch APIs

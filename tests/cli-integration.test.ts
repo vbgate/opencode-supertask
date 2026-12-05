@@ -362,6 +362,7 @@ describe('CLI output formatters & Gateway wake', () => {
         timeoutMs: null,
         templateId: null,
         scheduledAt: null,
+        metadata: null,
     };
 
     test('TTY 输出紧凑可读摘要，非 TTY 或 --json 保持可解析 JSON', () => {

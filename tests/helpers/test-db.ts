@@ -43,7 +43,8 @@ export function createTestDb() {
             retry_after INTEGER,
             timeout_ms INTEGER,
             template_id INTEGER,
-            scheduled_at INTEGER
+            scheduled_at INTEGER,
+            metadata TEXT
         );
     `);
 
@@ -92,7 +93,8 @@ export function createTestDb() {
             next_run_at INTEGER,
             enabled INTEGER DEFAULT 1,
             created_at INTEGER DEFAULT 0,
-            updated_at INTEGER DEFAULT 0
+            updated_at INTEGER DEFAULT 0,
+            metadata TEXT
         );
     `);
 

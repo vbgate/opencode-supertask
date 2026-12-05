@@ -10,7 +10,7 @@ import { fileURLToPath } from 'url';
 const DEFAULT_DB_PATH = join(homedir(), '.local/share/opencode/tasks.db');
 export const DB_FILE_PATH = process.env.SUPERTASK_DB_PATH || DEFAULT_DB_PATH;
 /** 与 drizzle/meta/_journal.json 迁移数一致；仅在全量迁移+gateway_lock+FK 校验通过后写入 PRAGMA user_version。 */
-export const EXPECTED_SCHEMA_USER_VERSION = 10;
+export const EXPECTED_SCHEMA_USER_VERSION = 11;
 export { schema };
 
 let _sqlite: Database | null = null;

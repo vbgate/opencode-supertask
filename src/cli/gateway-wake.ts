@@ -78,10 +78,19 @@ export async function wakeGateway(
     );
     const fetchFn = options.fetchImpl ?? fetch;
 
+    const env = options.env ?? process.env;
+    const apiToken = env.SUPERTASK_API_TOKEN?.trim();
+    const headers: Record<string, string> = {
+        'content-type': 'application/json',
+    };
+    if (apiToken) {
+        headers.authorization = `Bearer ${apiToken}`;
+    }
+
     try {
         const response = await fetchFn(url, {
             method: 'POST',
-            headers: { 'content-type': 'application/json' },
+            headers,
             body: JSON.stringify({ reason }),
             signal: AbortSignal.timeout(timeoutMs),
         });

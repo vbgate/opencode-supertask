@@ -405,6 +405,7 @@ export async function runGatewayMain(deps: GatewayRuntimeDeps = {}): Promise<voi
         if (shuttingDown) return;
 
         initializeGatewayHealth({
+            workerMaxConcurrency: cfg.worker.maxConcurrency,
             workerPollIntervalMs: cfg.worker.pollIntervalMs,
             schedulerEnabled: cfg.scheduler.enabled,
             schedulerCheckIntervalMs: cfg.scheduler.checkIntervalMs,

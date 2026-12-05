@@ -44,6 +44,8 @@ export const tasks = sqliteTable('tasks', {
     timeoutMs: integer('timeout_ms'),
     templateId: integer('template_id'),
     scheduledAt: integer('scheduled_at'),
+    // 调用方不透明元数据（JSON 对象字符串，供上层平台存储归属/应用标识等）
+    metadata: text('metadata'),
 }, (table) => [
     index('tasks_queue_idx').on(table.status, table.retryAfter, table.urgency, table.importance, table.createdAt, table.id),
     index('tasks_batch_status_idx').on(table.batchId, table.status),
@@ -143,6 +145,7 @@ export const taskTemplates = sqliteTable('task_templates', {
 
     createdAt: integer('created_at').default(0),
     updatedAt: integer('updated_at').default(0),
+    metadata: text('metadata'),
 }, (table) => [
     index('task_templates_due_idx').on(table.enabled, table.nextRunAt, table.id),
     index('task_templates_retention_idx').on(

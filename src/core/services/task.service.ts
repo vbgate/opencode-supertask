@@ -12,6 +12,7 @@ import {
     TASK_BATCH_TRIM_CHARACTERS,
 } from '@core/task-batch';
 import { normalizeModelVariant } from '@core/model-variant';
+import { normalizeTaskMetadata } from '@core/metadata';
 
 const { tasks, taskRuns } = schema;
 let cleanupInvocation = 0;
@@ -87,6 +88,7 @@ export interface EditableTaskUpdate {
     maxRetries?: number;
     retryBackoffMs?: number;
     timeoutMs?: number | null;
+    metadata?: string | null;
 }
 
 export interface TaskCloneOverrides extends EditableTaskUpdate {
@@ -676,6 +678,7 @@ export class TaskService {
             ...data,
             batchId: normalizeTaskBatchId(data.batchId),
             variant: normalizeModelVariant(data.variant),
+            metadata: normalizeTaskMetadata(data.metadata) ?? null,
         };
         this.validateNewTask(normalizedData);
         return db.transaction((tx) => {
@@ -735,6 +738,7 @@ export class TaskService {
             maxRetries: overrides.maxRetries ?? original.maxRetries ?? 3,
             retryBackoffMs: overrides.retryBackoffMs ?? original.retryBackoffMs ?? 30000,
             timeoutMs: overrides.timeoutMs === undefined ? original.timeoutMs : overrides.timeoutMs,
+            metadata: overrides.metadata === undefined ? original.metadata : overrides.metadata,
         });
     }
 
@@ -752,6 +756,9 @@ export class TaskService {
             ...(data.variant === undefined
                 ? {}
                 : { variant: normalizeModelVariant(data.variant) ?? null }),
+            ...(data.metadata === undefined
+                ? {}
+                : { metadata: normalizeTaskMetadata(data.metadata) ?? null }),
         };
         return db.transaction((tx) => {
             const task = tx.select().from(tasks).where(and(
@@ -1548,6 +1555,7 @@ export class TaskService {
                 timeoutMs: tasks.timeoutMs,
                 templateId: tasks.templateId,
                 scheduledAt: tasks.scheduledAt,
+                metadata: tasks.metadata,
             }).from(tasks)
             : db.select().from(tasks)
         ).$dynamic();
@@ -1595,6 +1603,7 @@ export class TaskService {
                 timeoutMs: tasks.timeoutMs,
                 templateId: tasks.templateId,
                 scheduledAt: tasks.scheduledAt,
+                metadata: tasks.metadata,
                 hasResultLog: sql<number>`CASE WHEN ${tasks.resultLog} IS NOT NULL AND length(${tasks.resultLog}) > 0 THEN 1 ELSE 0 END`,
                 resultLogPreview: sql<string | null>`CASE WHEN ${tasks.resultLog} IS NULL THEN NULL WHEN ${tasks.status} IN ('failed', 'dead_letter') THEN substr(${tasks.resultLog}, -512) ELSE substr(${tasks.resultLog}, 1, 512) END`,
             })

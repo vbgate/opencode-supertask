@@ -5,6 +5,7 @@ const LOCK_STALE_MS = 30_000;
 type GatewayComponent = 'worker' | 'scheduler' | 'watchdog' | 'watchdogCleanup';
 
 interface GatewayHealthConfig {
+    workerMaxConcurrency?: number;
     workerPollIntervalMs: number;
     schedulerEnabled: boolean;
     schedulerCheckIntervalMs: number;
@@ -170,6 +171,7 @@ export function getGatewayHealth(now = Date.now()) {
         pid: process.pid,
         dbPath: DB_FILE_PATH,
         uptimeMs: state ? Math.max(0, now - state.startedAt) : 0,
+        maxConcurrency: state?.config.workerMaxConcurrency ?? 0,
         lock,
         components: { worker, scheduler, watchdog, watchdogCleanup },
     };

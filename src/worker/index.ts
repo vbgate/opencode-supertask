@@ -9,6 +9,7 @@ import {
     markGatewaySuccess,
 } from '@gateway/health';
 import { gatewayEvents } from '@gateway/events';
+import { buildTaskWebhookPayload, dispatchTaskWebhook } from '@gateway/webhook';
 import {
     inspectSpawnedProcessTreePresence,
     signalRecordedProcessTreeWithResult,
@@ -54,6 +55,7 @@ interface TaskTermination {
 interface RunningTask {
     task: Task;
     runId: number;
+    sessionId: string | null;
     launchIdentity: string;
     child: ChildProcess;
     commandContext: string;
@@ -335,6 +337,12 @@ export class WorkerEngine {
                 } catch (error) {
                     const message = error instanceof Error ? error.message : String(error);
                     await TaskService.failRun(task.id, run.id, message, { setDeadLetter: true });
+                    void dispatchTaskWebhook(buildTaskWebhookPayload(
+                        'task.dead_letter',
+                        { ...task, status: 'dead_letter', finishedAt: new Date(), resultLog: message },
+                        { id: run.id, sessionId: null, status: 'failed' },
+                        message,
+                    ));
                     this.releaseBatch(task);
                     continue;
                 }
@@ -350,7 +358,14 @@ export class WorkerEngine {
                     });
                 } catch (error) {
                     if (!(error instanceof OpenCodeInvocationError)) throw error;
-                    await TaskService.failRun(task.id, run.id, `${error.message}（OpenCode ${openCode.version}）`, { setDeadLetter: true });
+                    const message = `${error.message}（OpenCode ${openCode.version}）`;
+                    await TaskService.failRun(task.id, run.id, message, { setDeadLetter: true });
+                    void dispatchTaskWebhook(buildTaskWebhookPayload(
+                        'task.dead_letter',
+                        { ...task, status: 'dead_letter', finishedAt: new Date(), resultLog: message },
+                        { id: run.id, sessionId: null, status: 'failed' },
+                        message,
+                    ));
                     this.releaseBatch(task);
                     continue;
                 }
@@ -395,6 +410,15 @@ export class WorkerEngine {
     private async spawnTask(task: Task, runId: number, launchIdentity: string, args: string[]): Promise<void> {
         const cwd = task.cwd || process.cwd();
 
+        const childEnv: NodeJS.ProcessEnv = {
+            ...process.env,
+            PWD: cwd,
+            [MANAGED_RUN_ENV]: MANAGED_RUN_ENV_VALUE,
+        };
+        // 剥离网关级鉴权与回调密钥，防止具备本地命令执行能力的任务进程窃取。
+        delete childEnv.SUPERTASK_API_TOKEN;
+        delete childEnv.SUPERTASK_WEBHOOK_SECRET;
+        delete childEnv.SUPERTASK_WEBHOOK_URL;
         const child = spawn(process.execPath, [
             this.launcherEntry(),
             LAUNCH_IDENTITY_ARGUMENT,
@@ -403,23 +427,21 @@ export class WorkerEngine {
             ...args,
         ], {
             cwd,
-            env: {
-                ...process.env,
-                PWD: cwd,
-                [MANAGED_RUN_ENV]: MANAGED_RUN_ENV_VALUE,
-            },
+            env: childEnv,
             stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
             detached: process.platform !== 'win32',
         });
         const entry: RunningTask = {
             task,
             runId,
+            sessionId: null,
             launchIdentity,
             child,
             commandContext: runCommandContext(this.opencodeBin, args, cwd),
             output: new RunOutput(
                 this.maxOutputChars,
                 (sessionId) => {
+                    entry.sessionId = sessionId;
                     TaskRunService.updateSessionId(runId, sessionId).catch((err) => {
                         this.logError('sessionId update failed', err, task.id);
                     });
@@ -713,6 +735,12 @@ export class WorkerEngine {
                 status: 'cancelled',
                 reason: 'run-cancelled',
             });
+            void dispatchTaskWebhook(buildTaskWebhookPayload(
+                'task.cancelled',
+                { ...entry.task, status: 'cancelled', finishedAt: new Date(), resultLog: log },
+                { id: entry.runId, sessionId: entry.sessionId, status: 'failed' },
+                log,
+            ));
             console.log(JSON.stringify({
                 ts: new Date().toISOString(),
                 level: 'info',
@@ -746,6 +774,12 @@ export class WorkerEngine {
                     status: 'done',
                     reason: 'run-done',
                 });
+                void dispatchTaskWebhook(buildTaskWebhookPayload(
+                    'task.done',
+                    { ...entry.task, status: 'done', finishedAt: new Date(), resultLog: log },
+                    { id: entry.runId, sessionId: entry.sessionId, status: 'done' },
+                    log,
+                ));
                 console.log(JSON.stringify({
                     ts: new Date().toISOString(),
                     level: 'info',
@@ -793,6 +827,13 @@ export class WorkerEngine {
             status: failed.status,
             reason: 'run-failed',
         });
+        const webhookEvent = failed.status === 'dead_letter' ? 'task.dead_letter' : 'task.failed';
+        void dispatchTaskWebhook(buildTaskWebhookPayload(
+            webhookEvent,
+            { ...entry.task, status: failed.status, finishedAt: new Date(), resultLog: log },
+            { id: entry.runId, sessionId: entry.sessionId, status: 'failed' },
+            log,
+        ));
         console.error(JSON.stringify({
             ts: new Date().toISOString(),
             level: 'error',

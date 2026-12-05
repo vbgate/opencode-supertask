@@ -1,5 +1,6 @@
 import type { NewTask } from '@core/db/schema';
 import { parseDuration } from '@core/duration';
+import { normalizeTaskMetadata } from '@core/metadata';
 import type { EditableTaskUpdate, TaskCloneOverrides } from '@core/services/task.service';
 import type { TaskTemplateUpdate } from '@core/services/task-template.service';
 
@@ -73,6 +74,7 @@ export function parseTaskPayload(value: unknown): NewTask {
         maxRetries: integer('maxRetries', 3),
         retryBackoffMs: duration('retryBackoff', '30s', true),
         timeoutMs: duration('timeout', null),
+        ...(Object.hasOwn(input, 'metadata') ? { metadata: normalizeTaskMetadata(input.metadata) } : {}),
     };
 }
 
@@ -90,6 +92,7 @@ export function editableTaskPayload(input: NewTask): EditableTaskUpdate {
         maxRetries: input.maxRetries ?? 3,
         retryBackoffMs: input.retryBackoffMs ?? 30_000,
         timeoutMs: input.timeoutMs ?? null,
+        ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
     };
 }
 
@@ -154,6 +157,9 @@ export function parseCloneOverrides(value: unknown): TaskCloneOverrides {
     if (Object.hasOwn(input, 'timeout')) {
         overrides.timeoutMs = duration('timeout', null);
     }
+    if (Object.hasOwn(input, 'metadata')) {
+        overrides.metadata = normalizeTaskMetadata(input.metadata);
+    }
     return overrides;
 }
 
@@ -183,6 +189,7 @@ export function parseTemplatePayload(value: unknown): TaskTemplateUpdate {
         maxRetries: integer('maxRetries', 3),
         retryBackoffMs: duration('retryBackoff', '30s', true),
         timeoutMs: duration('timeout', null),
+        ...(Object.hasOwn(input, 'metadata') ? { metadata: normalizeTaskMetadata(input.metadata) } : {}),
     };
 }
 

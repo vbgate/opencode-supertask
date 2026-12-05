@@ -4,6 +4,7 @@ import type { TaskTemplate, NewTaskTemplate, ScheduleType } from '@core/db/schem
 import { getNextCronRun, isValidCronExpr } from '@core/cron-parser';
 import { normalizeTaskBatchId } from '@core/task-batch';
 import { normalizeModelVariant } from '@core/model-variant';
+import { normalizeTaskMetadata } from '@core/metadata';
 import { validateCommonTaskFields, validateIntegerField } from './task.service';
 
 const { taskTemplates } = schema;
@@ -12,7 +13,14 @@ export type TaskTemplateUpdate = Pick<TaskTemplate,
     'name' | 'agent' | 'model' | 'prompt' | 'cwd' | 'category' | 'importance' | 'urgency'
     | 'batchId' | 'scheduleType' | 'cronExpr' | 'intervalMs' | 'runAt' | 'maxInstances'
     | 'maxRetries' | 'retryBackoffMs' | 'timeoutMs'
-> & { variant?: string | null };
+> & { variant?: string | null; metadata?: string | null };
+
+export interface TaskTemplateListOptions {
+    cwd?: string;
+    enabled?: boolean;
+    limit?: number;
+    offset?: number;
+}
 
 export class TaskTemplateService {
     static async create(data: NewTaskTemplate): Promise<TaskTemplate> {
@@ -20,6 +28,7 @@ export class TaskTemplateService {
             ...data,
             batchId: normalizeTaskBatchId(data.batchId),
             variant: normalizeModelVariant(data.variant),
+            metadata: normalizeTaskMetadata(data.metadata) ?? null,
         };
         this.validate(normalizedData);
         const now = Date.now();
@@ -68,6 +77,21 @@ export class TaskTemplateService {
             .offset(offset);
     }
 
+    static async listFiltered(options: TaskTemplateListOptions = {}): Promise<TaskTemplate[]> {
+        const conditions = [];
+        if (options.cwd) conditions.push(eq(taskTemplates.cwd, options.cwd));
+        if (options.enabled !== undefined) conditions.push(eq(taskTemplates.enabled, options.enabled));
+        let query = db
+            .select()
+            .from(taskTemplates)
+            .$dynamic();
+        if (conditions.length > 0) query = query.where(and(...conditions));
+        query = query.orderBy(desc(taskTemplates.enabled), desc(taskTemplates.id));
+        if (options.limit) query = query.limit(options.limit);
+        if (options.offset) query = query.offset(options.offset);
+        return await query;
+    }
+
     static async stats(): Promise<{ total: number; enabled: number; disabled: number }> {
         const result = await db.select({
             total: sql<number>`count(*)`,
@@ -90,6 +114,9 @@ export class TaskTemplateService {
             ...(data.variant === undefined
                 ? {}
                 : { variant: normalizeModelVariant(data.variant) ?? null }),
+            ...(data.metadata === undefined
+                ? {}
+                : { metadata: normalizeTaskMetadata(data.metadata) ?? null }),
         };
         this.validate(normalizedData);
         const now = Date.now();
