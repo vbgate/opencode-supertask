@@ -27,7 +27,7 @@ import {
     TaskService,
     type TaskListOptions,
 } from '@core/services/task.service';
-import { TaskTemplateService } from '@core/services/task-template.service';
+import { TaskTemplateService, type TaskTemplateListOptions } from '@core/services/task-template.service';
 import { getConfigPath, loadConfig, validateConfig, type GatewayConfig } from '@gateway/config';
 import { gatewayEvents, type GatewayEvent, type RunFinishedEvent, type RunLogEvent } from '@gateway/events';
 import { getGatewayHealth } from '@gateway/health';
@@ -1455,17 +1455,42 @@ app.get('/templates', async (c) => {
     const locale = resolveLocale(c);
     const page = parsePositiveInteger(c.req.query('page') || '1');
     if (page === null) return c.text('invalid page', 400);
+    const statusParam = c.req.query('status') || '';
+    const enabledFilter = statusParam === 'enabled' ? true : statusParam === 'disabled' ? false : null;
+    if (statusParam && enabledFilter === null) return c.text('invalid status', 400);
     const cwdFilter = c.req.query('cwd') || '';
+    const search = c.req.query('search')?.trim() || '';
+
     const limit = 50;
     const offset = (page - 1) * limit;
+    const listOptions: TaskTemplateListOptions = {
+        limit,
+        offset,
+        ...(enabledFilter !== null ? { enabled: enabledFilter } : {}),
+        ...(search ? { search } : {}),
+    };
+    const hasFilters = enabledFilter !== null || Boolean(search);
 
-    const [templates, templateStats, sidebar] = await Promise.all([
-        TaskTemplateService.list(limit, offset),
+    const [templates, templateStats, sidebar, filteredTotal] = await Promise.all([
+        TaskTemplateService.list(listOptions),
         TaskTemplateService.stats(),
         loadSidebarContext(cwdFilter),
+        hasFilters
+            ? TaskTemplateService.count({
+                ...(enabledFilter !== null ? { enabled: enabledFilter } : {}),
+                ...(search ? { search } : {}),
+            })
+            : Promise.resolve(null),
     ]);
-    const totalPages = Math.max(1, Math.ceil(templateStats.total / limit));
-    if (page > totalPages) return c.redirect(`/templates?page=${totalPages}`);
+    const effectiveTotal = filteredTotal ?? templateStats.total;
+    const totalPages = Math.max(1, Math.ceil(effectiveTotal / limit));
+    if (page > totalPages) {
+        const params = new URLSearchParams({ page: String(totalPages) });
+        if (statusParam) params.set('status', statusParam);
+        if (cwdFilter) params.set('cwd', cwdFilter);
+        if (search) params.set('search', search);
+        return c.redirect(`/templates?${params.toString()}`);
+    }
 
     const view = renderTemplatesView({
         locale,
@@ -1473,8 +1498,11 @@ app.get('/templates', async (c) => {
         templateStats,
         overview: sidebar.overview,
         cwdFilter: cwdFilter === LEGACY_PROJECT_FILTER ? '' : cwdFilter,
+        statusFilter: statusParam,
+        search,
         page,
         totalPages,
+        filteredTotal: effectiveTotal,
     });
 
     return c.html(renderLayout({
@@ -1494,6 +1522,7 @@ app.get('/runs', async (c) => {
     const statusParam = c.req.query('status') || '';
     const parsedStatus = statusParam ? parseRunStatus(statusParam) : null;
     if (statusParam && !parsedStatus) return c.text('invalid status', 400);
+    const search = c.req.query('search')?.trim() || '';
     const requestedCwd = c.req.query('cwd') || '';
     const legacyProjectFilter = requestedCwd === LEGACY_PROJECT_FILTER;
     const cwdFilter = legacyProjectFilter ? '' : requestedCwd;
@@ -1501,43 +1530,33 @@ app.get('/runs', async (c) => {
 
     const limit = 50;
     const offset = (page - 1) * limit;
-    const { taskRuns, tasks } = schema;
+    const { tasks } = schema;
 
-    const projectCondition = legacyProjectFilter
-        ? or(isNull(tasks.cwd), eq(tasks.cwd, ''))!
+    const scopeOptions = legacyProjectFilter
+        ? { legacyCwd: true }
         : cwdFilter
-            ? eq(tasks.cwd, cwdFilter)
-            : null;
-    const countConditions: SQL[] = [];
-    if (parsedStatus) countConditions.push(eq(taskRuns.status, parsedStatus));
-    if (projectCondition) countConditions.push(projectCondition);
+            ? { cwd: cwdFilter }
+            : {};
+    const metaOptions = {
+        ...scopeOptions,
+        ...(parsedStatus ? { status: parsedStatus } : {}),
+        ...(search ? { search } : {}),
+    };
+    const hasFilters = Boolean(parsedStatus) || Boolean(search);
 
-    const countQuery = projectCondition
-        ? db.select({ count: sql<number>`count(*)` }).from(taskRuns).innerJoin(tasks, eq(taskRuns.taskId, tasks.id)).$dynamic()
-        : db.select({ count: sql<number>`count(*)` }).from(taskRuns).$dynamic();
-    const allCountQuery = projectCondition
-        ? db.select({ count: sql<number>`count(*)` }).from(taskRuns).innerJoin(tasks, eq(taskRuns.taskId, tasks.id)).where(projectCondition)
-        : db.select({ count: sql<number>`count(*)` }).from(taskRuns);
-
-    const [runMetas, totalRow, allTotalRow, sidebar] = await Promise.all([
-        TaskRunService.listMeta({
-            limit,
-            offset,
-            includePreview: false,
-            ...(parsedStatus ? { status: parsedStatus } : {}),
-            ...(legacyProjectFilter ? { legacyCwd: true } : cwdFilter ? { cwd: cwdFilter } : {}),
-        }),
-        countConditions.length > 0 ? countQuery.where(and(...countConditions)).get() : countQuery.get(),
-        parsedStatus ? allCountQuery.get() : Promise.resolve(null),
+    const [runMetas, total, statuslessTotal, sidebar] = await Promise.all([
+        TaskRunService.listMeta({ limit, offset, includePreview: false, ...metaOptions }),
+        TaskRunService.countMeta(metaOptions),
+        hasFilters ? TaskRunService.countMeta(scopeOptions) : Promise.resolve(null),
         loadSidebarContext(projectFilter),
     ]);
 
-    const total = Number(totalRow?.count ?? 0);
-    const allTotal = parsedStatus ? Number(allTotalRow?.count ?? 0) : total;
+    const allTotal = statuslessTotal ?? total;
     const totalPages = Math.max(1, Math.ceil(total / limit));
     if (page > totalPages) {
         const params = new URLSearchParams({ page: String(totalPages) });
         if (statusParam) params.set('status', statusParam);
+        if (search) params.set('search', search);
         if (projectFilter) params.set('cwd', projectFilter);
         return c.redirect(`/runs?${params.toString()}`);
     }
@@ -1565,6 +1584,7 @@ app.get('/runs', async (c) => {
         runs,
         cwdFilter: projectFilter,
         statusFilter: statusParam,
+        search,
         page,
         totalPages,
         total,

@@ -2,6 +2,7 @@ import { db, getSqlite, schema } from '@core/db';
 import { eq, desc, and, inArray, isNull, or, sql, type SQL } from 'drizzle-orm';
 import type { TaskRun, NewTaskRun, TaskRunStatus } from '@core/db/schema';
 import { isProcessAlive } from '@core/process-control';
+import { escapeLikePattern } from './task.service';
 
 const { tasks, taskRuns } = schema;
 
@@ -64,6 +65,7 @@ export interface TaskRunListMetaOptions {
     cwd?: string;
     legacyCwd?: boolean;
     includePreview?: boolean;
+    search?: string;
 }
 
 export interface TaskRunLogOptions {
@@ -290,10 +292,7 @@ export class TaskRunService {
         return result;
     }
 
-    static async listMeta(options: TaskRunListMetaOptions = {}): Promise<TaskRunMeta[]> {
-        const limit = options.limit ?? 50;
-        const offset = options.offset ?? 0;
-        const includePreview = options.includePreview ?? true;
+    private static buildMetaConditions(options: TaskRunListMetaOptions): SQL[] {
         const conditions: SQL[] = [];
 
         if (options.taskId !== undefined) {
@@ -307,6 +306,58 @@ export class TaskRunService {
         } else if (options.cwd !== undefined) {
             conditions.push(eq(tasks.cwd, options.cwd));
         }
+        if (options.search !== undefined) {
+            const trimmed = options.search.trim();
+            if (trimmed.length > 0) {
+                const escaped = `%${escapeLikePattern(trimmed)}%`;
+                const idMatch = /^#?(\d+)$/.exec(trimmed);
+                if (idMatch) {
+                    const numericId = Number(idMatch[1]);
+                    conditions.push(sql`(${taskRuns.id} = ${numericId} OR ${taskRuns.taskId} = ${numericId} OR ${sql.join([
+                        sql`${tasks.name} LIKE ${escaped} ESCAPE '\\'`,
+                        sql`${tasks.agent} LIKE ${escaped} ESCAPE '\\'`,
+                        sql`${taskRuns.model} LIKE ${escaped} ESCAPE '\\'`,
+                        sql`${taskRuns.variant} LIKE ${escaped} ESCAPE '\\'`,
+                        sql`${taskRuns.sessionId} LIKE ${escaped} ESCAPE '\\'`,
+                    ], sql` OR `)})`);
+                } else {
+                    conditions.push(sql`(${sql.join([
+                        sql`${tasks.name} LIKE ${escaped} ESCAPE '\\'`,
+                        sql`${tasks.agent} LIKE ${escaped} ESCAPE '\\'`,
+                        sql`${taskRuns.model} LIKE ${escaped} ESCAPE '\\'`,
+                        sql`${taskRuns.variant} LIKE ${escaped} ESCAPE '\\'`,
+                        sql`${taskRuns.sessionId} LIKE ${escaped} ESCAPE '\\'`,
+                        sql`CAST(${taskRuns.id} AS TEXT) LIKE ${escaped} ESCAPE '\\'`,
+                        sql`CAST(${taskRuns.taskId} AS TEXT) LIKE ${escaped} ESCAPE '\\'`,
+                    ], sql` OR `)})`);
+                }
+            }
+        }
+        return conditions;
+    }
+
+    private static metaNeedsTaskJoin(options: TaskRunListMetaOptions): boolean {
+        return Boolean(options.legacyCwd)
+            || options.cwd !== undefined
+            || Boolean(options.search?.trim());
+    }
+
+    static async countMeta(options: TaskRunListMetaOptions = {}): Promise<number> {
+        const conditions = this.buildMetaConditions(options);
+        const baseQuery = this.metaNeedsTaskJoin(options)
+            ? db.select({ count: sql<number>`count(*)` }).from(taskRuns).innerJoin(tasks, eq(taskRuns.taskId, tasks.id)).$dynamic()
+            : db.select({ count: sql<number>`count(*)` }).from(taskRuns).$dynamic();
+        const result = conditions.length > 0
+            ? await baseQuery.where(and(...conditions))
+            : await baseQuery;
+        return Number(result[0]?.count ?? 0);
+    }
+
+    static async listMeta(options: TaskRunListMetaOptions = {}): Promise<TaskRunMeta[]> {
+        const limit = options.limit ?? 50;
+        const offset = options.offset ?? 0;
+        const includePreview = options.includePreview ?? true;
+        const conditions = this.buildMetaConditions(options);
 
         const selection = {
             id: taskRuns.id,
@@ -330,7 +381,7 @@ export class TaskRunService {
                 : sql<string | null>`NULL`,
         };
 
-        const needsTaskJoin = Boolean(options.legacyCwd) || options.cwd !== undefined;
+        const needsTaskJoin = this.metaNeedsTaskJoin(options);
         const baseQuery = needsTaskJoin
             ? db.select(selection).from(taskRuns).innerJoin(tasks, eq(taskRuns.taskId, tasks.id)).$dynamic()
             : db.select(selection).from(taskRuns).$dynamic();

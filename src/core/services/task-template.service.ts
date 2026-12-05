@@ -1,12 +1,19 @@
 import { db, schema } from '@core/db';
-import { and, eq, desc, sql } from 'drizzle-orm';
+import { and, eq, desc, sql, type SQL } from 'drizzle-orm';
 import type { TaskTemplate, NewTaskTemplate, ScheduleType } from '@core/db/schema';
 import { getNextCronRun, isValidCronExpr } from '@core/cron-parser';
 import { normalizeTaskBatchId } from '@core/task-batch';
 import { normalizeModelVariant } from '@core/model-variant';
-import { validateCommonTaskFields, validateIntegerField } from './task.service';
+import { escapeLikePattern, validateCommonTaskFields, validateIntegerField } from './task.service';
 
 const { taskTemplates } = schema;
+
+export interface TaskTemplateListOptions {
+    limit?: number;
+    offset?: number;
+    enabled?: boolean;
+    search?: string;
+}
 
 export type TaskTemplateUpdate = Pick<TaskTemplate,
     'name' | 'agent' | 'model' | 'prompt' | 'cwd' | 'category' | 'importance' | 'urgency'
@@ -59,13 +66,64 @@ export class TaskTemplateService {
         validateIntegerField('maxInstances', data.maxInstances, 1, 1000);
     }
 
-    static async list(limit = 50, offset = 0): Promise<TaskTemplate[]> {
-        return await db
-            .select()
-            .from(taskTemplates)
+    private static buildListConditions(options: TaskTemplateListOptions): SQL[] {
+        const conditions: SQL[] = [];
+        if (options.enabled !== undefined) {
+            conditions.push(eq(taskTemplates.enabled, options.enabled));
+        }
+        if (options.search !== undefined) {
+            const trimmed = options.search.trim();
+            if (trimmed.length > 0) {
+                const escaped = `%${escapeLikePattern(trimmed)}%`;
+                const likeFields = [
+                    taskTemplates.name,
+                    taskTemplates.prompt,
+                    taskTemplates.agent,
+                    taskTemplates.model,
+                    taskTemplates.variant,
+                    taskTemplates.cwd,
+                    taskTemplates.batchId,
+                    taskTemplates.category,
+                    taskTemplates.cronExpr,
+                ];
+                const idMatch = /^#?(\d+)$/.exec(trimmed);
+                if (idMatch) {
+                    const numericId = Number(idMatch[1]);
+                    conditions.push(sql`(${taskTemplates.id} = ${numericId} OR ${sql.join(
+                        likeFields.map((field) => sql`${field} LIKE ${escaped} ESCAPE '\\'`),
+                        sql` OR `,
+                    )})`);
+                } else {
+                    conditions.push(sql`(${sql.join(
+                        likeFields.map((field) => sql`${field} LIKE ${escaped} ESCAPE '\\'`),
+                        sql` OR `,
+                    )} OR CAST(${taskTemplates.id} AS TEXT) LIKE ${escaped} ESCAPE '\\' )`);
+                }
+            }
+        }
+        return conditions;
+    }
+
+    static async list(options: TaskTemplateListOptions = {}): Promise<TaskTemplate[]> {
+        const limit = options.limit ?? 50;
+        const offset = options.offset ?? 0;
+        const conditions = this.buildListConditions(options);
+        let query = db.select().from(taskTemplates).$dynamic();
+        if (conditions.length > 0) {
+            query = query.where(and(...conditions));
+        }
+        return await query
             .orderBy(desc(taskTemplates.createdAt), desc(taskTemplates.id))
             .limit(limit)
             .offset(offset);
+    }
+
+    static async count(options: TaskTemplateListOptions = {}): Promise<number> {
+        const conditions = this.buildListConditions(options);
+        const result = conditions.length > 0
+            ? await db.select({ count: sql<number>`count(*)` }).from(taskTemplates).where(and(...conditions))
+            : await db.select({ count: sql<number>`count(*)` }).from(taskTemplates);
+        return Number(result[0]?.count ?? 0);
     }
 
     static async stats(): Promise<{ total: number; enabled: number; disabled: number }> {

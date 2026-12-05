@@ -158,7 +158,7 @@ export function validateCommonTaskFields(data: {
     validateIntegerField('timeoutMs', data.timeoutMs, 1000, 604_800_000);
 }
 
-function escapeLikePattern(value: string): string {
+export function escapeLikePattern(value: string): string {
     return value.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_');
 }
 
