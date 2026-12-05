@@ -65,26 +65,20 @@ export function renderRunsView(params: RunsViewParams): { topbar: string; body: 
         const badgeCls = status === 'failed' ? 'rb-failed' : `b-${status}`;
         const resumable = isValidSessionId(run.sessionId);
         const showLogButton = run.hasLog || run.status === 'running';
-        return `<tr class="run-summary-row" data-run-row data-run-id="${run.id}" onclick="openRunInspector(${run.id})">
-          <td class="col-id">#${run.id}</td>
-          <td>
-            <div class="task-name">${esc(run.taskName)} <span class="faint">#${run.taskId}</span></div>
-            ${run.model || run.variant ? `<div class="task-meta">${run.model ? `<span class="tag">${esc(run.model)}</span>` : ''}${run.variant ? `<span class="tag">${esc(run.variant)}</span>` : ''}</div>` : ''}
-          </td>
-          <td><span class="tag">${esc(run.taskAgent)}</span></td>
-          <td class="mono small muted">${esc(maskSessionId(run.sessionId))}</td>
-          <td><span class="badge ${badgeCls}">${runStatusText(locale, status)}</span></td>
-          <td data-num class="small">${formatDuration(run.startedAt, run.finishedAt)}</td>
-          <td class="small muted">${formatRelative(run.heartbeatAt, locale)}</td>
-          <td class="col-actions" onclick="event.stopPropagation()">
-            <div class="row-actions run-actions">
-              <span class="action-slot-log">${showLogButton ? `<button type="button" class="btn btn-xs" aria-expanded="false" onclick="toggleRunLog(${run.id},this)">${t(locale, 'action.logs')}</button>` : ''}</span>
-              <span class="action-slot-icon">${resumable ? `<button type="button" class="icon-btn icon-btn-xs" onclick="copySessionCommand(${run.id})" aria-label="${esc(t(locale, 'action.continueSession'))}" title="${esc(t(locale, 'action.continueSession'))}">${icon('copy')}</button>` : ''}</span>
-              <button type="button" class="btn btn-xs" onclick="openRunInspector(${run.id})">${t(locale, 'action.details')}</button>
-            </div>
-          </td>
-        </tr>
-        ${showLogButton ? `<tr id="log-${run.id}" class="run-log-row" hidden><td class="run-log-cell" colspan="8"><div id="log-body-${run.id}" class="inline-log-panel"></div></td></tr>` : ''}`;
+        return `<tr class="run-summary-row" data-run-row data-run-id="${run.id}" onclick="openRunInspector(${run.id})">`
+            + `<td class="col-id">#${run.id}</td>`
+            + `<td><div class="task-name">${esc(run.taskName)} <span class="faint">#${run.taskId}</span></div>`
+            + `${run.model || run.variant ? `<div class="task-meta">${run.model ? `<span class="tag">${esc(run.model)}</span>` : ''}${run.variant ? `<span class="tag">${esc(run.variant)}</span>` : ''}</div>` : ''}</td>`
+            + `<td><span class="tag">${esc(run.taskAgent)}</span></td>`
+            + `<td class="mono small muted">${esc(maskSessionId(run.sessionId))}</td>`
+            + `<td><span class="badge ${badgeCls}">${runStatusText(locale, status)}</span></td>`
+            + `<td data-num class="small">${formatDuration(run.startedAt, run.finishedAt)}</td>`
+            + `<td class="small muted">${formatRelative(run.heartbeatAt, locale)}</td>`
+            + `<td class="col-actions" onclick="event.stopPropagation()"><div class="row-actions run-actions">`
+            + `<span class="action-slot-log">${showLogButton ? `<button type="button" class="btn btn-xs" aria-expanded="false" onclick="toggleRunLog(${run.id},this)">${t(locale, 'action.logs')}</button>` : ''}</span>`
+            + `<span class="action-slot-icon">${resumable ? `<button type="button" class="icon-btn icon-btn-xs" onclick="copySessionCommand(${run.id})" aria-label="${esc(t(locale, 'action.continueSession'))}" title="${esc(t(locale, 'action.continueSession'))}">${icon('copy')}</button>` : ''}</span>`
+            + `<button type="button" class="btn btn-xs" onclick="openRunInspector(${run.id})">${t(locale, 'action.details')}</button></div></td></tr>`
+            + `${showLogButton ? `<tr id="log-${run.id}" class="run-log-row" hidden><td class="run-log-cell" colspan="8"><div id="log-body-${run.id}" class="inline-log-panel"></div></td></tr>` : ''}`;
     }).join('');
 
     const paginationParts: string[] = [];

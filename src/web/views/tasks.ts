@@ -131,25 +131,34 @@ export function renderTasksView(params: TasksViewParams): { title: string; topba
       </label>
       <button type="button" class="btn btn-primary" onclick="openTaskCreator()">${icon('plus')}${t(locale, 'action.createTask')}</button>`;
 
-    const statusToolbar = `<div class="status-toolbar">
-      <div class="status-strip" role="navigation" aria-label="${t(locale, 'table.status')}">
-        ${kpiPills.map((item) => {
+    const renderFacetOption = (value: string, selected: boolean) => {
+        const escaped = esc(value);
+        const valueAttr = /\s{2,}/.test(value) ? ` value="${escaped}"` : '';
+        return `<option${valueAttr}${selected ? ' selected' : ''}>${escaped}</option>`;
+    };
+
+    const statusToolbar = `<div class="status-toolbar"><div class="status-strip" role="navigation" aria-label="${t(locale, 'table.status')}">`
+        + kpiPills.map((item) => {
             const active = statusFilter === item.status;
             const zero = item.status !== '' && item.count === 0 && !active;
             return `<a href="${esc(baseLink(item.status))}" class="kpi-pill${active ? ' active' : ''}${zero ? ' is-zero' : ''}">${item.dot ? `<span class="kpi-dot ${item.dot}"></span>` : ''}<span>${item.label}</span><span class="kpi-count">${item.count}</span></a>`;
-        }).join('')}
-      </div>
-      ${availableAgents.length > 0 || availableBatches.length > 0 ? `<div class="toolbar-selects">
-        ${availableAgents.length > 0 ? `<select class="compact-select" aria-label="${t(locale, 'table.agent')}" onchange="onAgentFilterChange(this.value)">
-          <option value="">${t(locale, 'filter.allAgents')}</option>
-          ${availableAgents.map((a) => `<option value="${esc(a)}" ${agentFilter === a ? 'selected' : ''}>${esc(a)}</option>`).join('')}
-        </select>` : ''}
-        ${availableBatches.length > 0 ? `<select class="compact-select" aria-label="${t(locale, 'template.batchId')}" onchange="onBatchFilterChange(this.value)">
-          <option value="">${t(locale, 'filter.allBatches')}</option>
-          ${availableBatches.map((b) => `<option value="${esc(b)}" ${batchFilter === b ? 'selected' : ''}>${esc(b)}</option>`).join('')}
-        </select>` : ''}
-      </div>` : ''}
-    </div>`;
+        }).join('')
+        + '</div>'
+        + (availableAgents.length > 0 || availableBatches.length > 0
+            ? '<div class="toolbar-selects">'
+                + (availableAgents.length > 0
+                    ? `<select class="compact-select" aria-label="${t(locale, 'table.agent')}" onchange="onAgentFilterChange(this.value)"><option value="">${t(locale, 'filter.allAgents')}</option>`
+                        + availableAgents.map((a) => renderFacetOption(a, agentFilter === a)).join('')
+                        + '</select>'
+                    : '')
+                + (availableBatches.length > 0
+                    ? `<select class="compact-select" aria-label="${t(locale, 'template.batchId')}" onchange="onBatchFilterChange(this.value)"><option value="">${t(locale, 'filter.allBatches')}</option>`
+                        + availableBatches.map((b) => renderFacetOption(b, batchFilter === b)).join('')
+                        + '</select>'
+                    : '')
+                + '</div>'
+            : '')
+        + '</div>';
 
     const scopeBadges: string[] = [];
     if (templateIdFilter) {
@@ -198,58 +207,34 @@ export function renderTasksView(params: TasksViewParams): { title: string; topba
             primaryButtons.push(`<button type="button" class="btn btn-xs" onclick="openTaskInspector(${task.id},'output')">${t(locale, 'logs.live')}</button>`);
         }
 
-        const menuItems: string[] = [];
-        menuItems.push(`<button type="button" class="menu-item" onclick="openTaskInspector(${task.id},'overview')">${icon('terminal')}${t(locale, 'action.details')}</button>`);
-        if (canEdit && primaryAction !== 'edit') {
-            menuItems.push(`<button type="button" class="menu-item" onclick="openTaskEditor(${task.id})">${icon('edit')}${t(locale, 'action.edit')}</button>`);
-        }
-        menuItems.push(`<button type="button" class="menu-item" onclick="cloneTask(${task.id})">${icon('clone')}${t(locale, 'action.clone')}</button>`);
-        if (resumable && latestRun && primaryAction !== 'resume') {
-            menuItems.push(`<button type="button" class="menu-item" onclick="copySessionCommand(${latestRun.id})">${icon('copy')}${t(locale, 'action.continueSession')}</button>`);
-        }
-        if (canRetry && primaryAction !== 'retry') {
-            menuItems.push(`<button type="button" class="menu-item" onclick="retryTask(${task.id})">${icon('refresh')}${t(locale, 'action.retry')}</button>`);
-        }
-        if (canCancel) {
-            menuItems.push(`<button type="button" class="menu-item" onclick="cancelTask(${task.id})">${icon('close')}${t(locale, 'action.cancel')}</button>`);
-        }
-        if (canDelete) {
-            menuItems.push(`<button type="button" class="menu-item danger" onclick="deleteTask(${task.id})">${icon('trash')}${t(locale, 'action.delete')}</button>`);
-        }
+        const menuActs: string[] = [];
+        if (canEdit && primaryAction !== 'edit') menuActs.push('edit');
+        if (resumable && latestRun && primaryAction !== 'resume') menuActs.push('resume');
+        if (canRetry && primaryAction !== 'retry') menuActs.push('retry');
+        if (canCancel) menuActs.push('cancel');
+        if (canDelete) menuActs.push('delete');
 
-        return `<tr data-task-row data-task-id="${task.id}" onclick="openTaskInspector(${task.id})">
-          <td class="col-check" onclick="event.stopPropagation()"><input type="checkbox" data-task-check value="${task.id}" onchange="toggleTaskSelection(${task.id},this.checked)" aria-label="#${task.id}"></td>
-          <td class="col-id">#${task.id}</td>
-          <td>
-            <div class="task-title-line"><span class="task-name">${esc(task.name)}</span></div>
-            ${errorSummary
-                ? `<div class="task-error-line" title="${esc(errorSummary)}">${esc(errorSummary)}</div>`
-                : `<div class="task-prompt" title="${esc(task.prompt)}">${esc(task.prompt.slice(0, 140))}</div>`}
-            <div class="task-meta">
-              <span class="tag" title="${esc(task.cwd ?? '')}">${esc(task.cwd ? (basename(task.cwd) || task.cwd) : t(locale, 'projects.legacy'))}</span>
-              ${batchId ? `<span class="tag">${esc(batchId)}</span>` : ''}
-              ${waitingDep ? `<span class="tag dep">${icon('link')}${t(locale, 'status.waitingDep', { id: task.dependsOn! })}</span>` : ''}
-              ${batchBusy ? `<span class="tag warn">${t(locale, 'status.batchBusy')}</span>` : ''}
-            </div>
-          </td>
-          <td><span class="tag">${esc(task.agent)}</span></td>
-          <td>
-            <span class="badge b-${status}">${statusText(locale, status)}</span>
-            ${retryCountdown ? `<div class="status-sub">${t(locale, 'status.retryIn', { duration: retryCountdown })}</div>` : ''}
-            ${executionActive && status !== 'running' ? `<div class="status-sub">${t(locale, 'status.executionStillActive')}</div>` : ''}
-          </td>
-          <td data-num class="small ${executionActive || task.status === 'running' ? '' : 'muted'}">${formatDuration(task.startedAt, task.finishedAt)}</td>
-          <td data-num class="small muted">${(task.retryCount ?? 0) > 0 ? `${task.retryCount}/${task.maxRetries ?? 0}` : '—'}</td>
-          <td class="col-actions" onclick="event.stopPropagation()">
-            <div class="row-actions">
-              ${primaryButtons.join('')}
-              <div class="menu-wrap">
-                <button type="button" class="icon-btn" onclick="toggleRowMenu(this,event)" aria-label="${t(locale, 'action.more')}">${icon('more')}</button>
-                <div class="menu-dropdown" hidden>${menuItems.join('')}</div>
-              </div>
-            </div>
-          </td>
-        </tr>`;
+        const promptHtml = errorSummary
+            ? `<div class="task-error-line" title="${esc(errorSummary)}">${esc(errorSummary)}</div>`
+            : `<div class="task-prompt"${task.prompt.length > 140 ? ` title="${esc(task.prompt.slice(0, 240))}"` : ''}>${esc(task.prompt.slice(0, 140))}</div>`;
+        const menuAttrs = `data-menu-task-id="${task.id}"${menuActs.length ? ` data-menu-acts="${menuActs.join(',')}"` : ''}${resumable && latestRun && primaryAction !== 'resume' ? ` data-menu-run-id="${latestRun.id}"` : ''}`;
+
+        return `<tr data-task-row data-task-id="${task.id}">`
+            + `<td class="col-check"><input type="checkbox" data-task-check value="${task.id}" aria-label="#${task.id}"></td>`
+            + `<td class="col-id">#${task.id}</td>`
+            + `<td><div class="task-name">${esc(task.name)}</div>${promptHtml}`
+            + `<div class="task-meta"><span class="tag" title="${esc(task.cwd ?? '')}">${esc(task.cwd ? (basename(task.cwd) || task.cwd) : t(locale, 'projects.legacy'))}</span>`
+            + `${batchId ? `<span class="tag">${esc(batchId)}</span>` : ''}`
+            + `${waitingDep ? `<span class="tag dep">${icon('link')}${t(locale, 'status.waitingDep', { id: task.dependsOn! })}</span>` : ''}`
+            + `${batchBusy ? `<span class="tag warn">${t(locale, 'status.batchBusy')}</span>` : ''}</div></td>`
+            + `<td><span class="tag">${esc(task.agent)}</span></td>`
+            + `<td><span class="badge b-${status}">${statusText(locale, status)}</span>`
+            + `${retryCountdown ? `<div class="status-sub">${t(locale, 'status.retryIn', { duration: retryCountdown })}</div>` : ''}`
+            + `${executionActive && status !== 'running' ? `<div class="status-sub">${t(locale, 'status.executionStillActive')}</div>` : ''}</td>`
+            + `<td data-num class="small${executionActive || task.status === 'running' ? '' : ' muted'}">${formatDuration(task.startedAt, task.finishedAt)}</td>`
+            + `<td data-num class="small muted">${(task.retryCount ?? 0) > 0 ? `${task.retryCount}/${task.maxRetries ?? 0}` : '—'}</td>`
+            + `<td class="col-actions"><div class="row-actions">${primaryButtons.join('')}`
+            + `<button type="button" class="icon-btn" ${menuAttrs} aria-label="${t(locale, 'action.more')}">${icon('more')}</button></div></td></tr>`;
     }).join('');
 
     const paginationParts: string[] = [];
@@ -272,72 +257,47 @@ export function renderTasksView(params: TasksViewParams): { title: string; topba
 
     const tableHtml = tasks.length === 0
         ? emptyState(search ? t(locale, 'filter.noResults') : t(locale, 'empty.tasks'))
-        : `<div class="table-wrap"><table>
-            <thead><tr>
-              <th class="col-check"><input id="select-all-tasks" type="checkbox" onchange="toggleSelectAll(this.checked)" aria-label="${t(locale, 'action.selectAll')}"></th>
-              <th>ID</th>
-              <th>${t(locale, 'table.task')}</th>
-              <th>${t(locale, 'table.agent')}</th>
-              <th>${t(locale, 'table.status')}</th>
-              <th>${t(locale, 'table.duration')}</th>
-              <th>${t(locale, 'table.retries')}</th>
-              <th class="col-actions">${t(locale, 'table.actions')}</th>
-            </tr></thead>
-            <tbody>${rows}</tbody>
-          </table></div>`;
+        : `<div class="table-wrap"><table><thead><tr>`
+            + `<th class="col-check"><input id="select-all-tasks" type="checkbox" onchange="toggleSelectAll(this.checked)" aria-label="${t(locale, 'action.selectAll')}"></th>`
+            + `<th>ID</th><th>${t(locale, 'table.task')}</th><th>${t(locale, 'table.agent')}</th>`
+            + `<th>${t(locale, 'table.status')}</th><th>${t(locale, 'table.duration')}</th>`
+            + `<th>${t(locale, 'table.retries')}</th><th class="col-actions">${t(locale, 'table.actions')}</th>`
+            + `</tr></thead><tbody>${rows}</tbody></table></div>`;
 
-    const body = `
-      ${statusToolbar}
-      ${scopeBadges.length > 0 ? `<div class="scope-bar">${scopeBadges.join('')}</div>` : ''}
-      <section class="panel">${tableHtml}</section>
-      ${pagination(locale, '/', page, totalPages, filteredTotal, suffix)}
-      <div id="batch-bar" class="batch-bar" hidden>
-        <span id="batch-count" class="batch-count"></span>
-        <button type="button" class="btn btn-xs" onclick="batchRetrySelected()">${t(locale, 'batch.retry')}</button>
-        <button type="button" class="btn btn-xs btn-warning" onclick="batchCancelSelected()">${t(locale, 'batch.cancel')}</button>
-        <button type="button" class="btn btn-xs btn-danger" onclick="batchDeleteSelected()">${t(locale, 'batch.delete')}</button>
-        <button type="button" class="btn btn-xs" onclick="clearSelection()">${t(locale, 'action.clearSelection')}</button>
-      </div>
-      <script type="application/json" id="task-project-data">${projectData}</script>
-      <dialog id="task-dialog" class="template-dialog">
-        <form id="task-form" data-default-cwd="${esc(cwdFilter)}" onsubmit="saveTask(event)">
-          <input id="task-id" type="hidden">
-          <div class="dialog-head">
-            <h2 id="task-dialog-title">${t(locale, 'task.createTitle')}</h2>
-            <button type="button" class="icon-btn" onclick="document.getElementById('task-dialog').close()" aria-label="${t(locale, 'action.close')}">${icon('close')}</button>
-          </div>
-          <div class="dialog-body">
-            <div class="form-grid">
-              <label class="form-field"><span>${t(locale, 'template.name')}</span><input id="task-name" required maxlength="200" autocomplete="off"></label>
-              <label class="form-field"><span>${t(locale, 'template.cwd')}</span><div class="field-action"><input id="task-cwd" required autocomplete="off" list="task-cwd-options" placeholder="/path/to/project" oninput="updateTaskProjectStatus();scheduleCatalogLoad('task')"><button id="task-cwd-picker" type="button" class="btn" onclick="openDirectoryPicker('task-cwd')">${icon('folder')}${t(locale, 'action.chooseFolder')}</button></div></label>
-              <datalist id="task-cwd-options">${overview.projects.map((p) => `<option value="${esc(p.cwd)}"></option>`).join('')}</datalist>
-              <label class="form-field"><span>${t(locale, 'template.agent')}</span><select id="task-agent" required><option value="">${t(locale, 'catalog.chooseProject')}</option></select></label>
-              <label class="form-field"><span>${t(locale, 'template.model')}</span><div class="model-selector"><select id="task-model-provider" aria-label="${t(locale, 'template.model')}" onchange="handleProviderChange('task')"><option value="">${t(locale, 'catalog.defaultProvider')}</option></select><select id="task-model" required aria-label="${t(locale, 'template.model')}" onchange="handleModelChange('task')" disabled><option value="default">${t(locale, 'catalog.defaultModel')}</option></select></div></label>
-              <label class="form-field"><span>${t(locale, 'template.variant')}</span><select id="task-variant" onchange="handleVariantChange('task')" disabled><option value="">${t(locale, 'catalog.defaultVariant')}</option></select></label>
-              <label class="form-field"><span>${t(locale, 'template.dependsOn')}</span><select id="task-depends-on"><option value="">${t(locale, 'template.dependsOnNone')}</option></select></label>
-              <label class="form-field form-field-wide"><span>${t(locale, 'template.prompt')}</span><textarea id="task-prompt" rows="5" required></textarea></label>
-            </div>
-            <p id="task-project-status" class="form-note"></p>
-            <p id="task-catalog-status" class="form-note catalog-status" role="status" aria-live="polite"></p>
-            <details class="advanced-fields">
-              <summary>${t(locale, 'template.advanced')}</summary>
-              <div class="form-grid">
-                <label class="form-field"><span>${t(locale, 'template.batchId')}</span><input id="task-batch" autocomplete="off"></label>
-                <label class="form-field"><span>${t(locale, 'template.category')}</span><input id="task-category" autocomplete="off" value="general"></label>
-                <div class="form-field"><span>${t(locale, 'template.importance')}</span>${segmentControl('task-importance', 3)}</div>
-                <div class="form-field"><span>${t(locale, 'template.urgency')}</span>${segmentControl('task-urgency', 3)}</div>
-                <label class="form-field"><span>${t(locale, 'template.maxRetries')}</span><input id="task-max-retries" type="number" min="0" max="1000" step="1" value="3" required></label>
-                <label class="form-field"><span>${t(locale, 'template.retryBackoff')}</span>${durationControl(locale, 'task-retry-backoff', 30_000, 'retry')}</label>
-                <label class="form-field"><span>${t(locale, 'template.timeout')}</span>${durationControl(locale, 'task-timeout', null, 'timeout')}</label>
-              </div>
-            </details>
-          </div>
-          <div class="dialog-actions">
-            <button type="button" class="btn" onclick="document.getElementById('task-dialog').close()">${t(locale, 'action.cancel')}</button>
-            <button id="task-save" type="submit" class="btn btn-primary">${t(locale, 'action.saveTask')}</button>
-          </div>
-        </form>
-      </dialog>`;
+    const body = `${statusToolbar}`
+        + `${scopeBadges.length > 0 ? `<div class="scope-bar">${scopeBadges.join('')}</div>` : ''}`
+        + `<section class="panel">${tableHtml}</section>`
+        + `${pagination(locale, '/', page, totalPages, filteredTotal, suffix)}`
+        + `<div id="batch-bar" class="batch-bar" hidden><span id="batch-count" class="batch-count"></span>`
+        + `<button type="button" class="btn btn-xs" onclick="batchRetrySelected()">${t(locale, 'batch.retry')}</button>`
+        + `<button type="button" class="btn btn-xs btn-warning" onclick="batchCancelSelected()">${t(locale, 'batch.cancel')}</button>`
+        + `<button type="button" class="btn btn-xs btn-danger" onclick="batchDeleteSelected()">${t(locale, 'batch.delete')}</button>`
+        + `<button type="button" class="btn btn-xs" onclick="clearSelection()">${t(locale, 'action.clearSelection')}</button></div>`
+        + `<script type="application/json" id="task-project-data">${projectData}</script>`
+        + `<dialog id="task-dialog" class="template-dialog"><form id="task-form" data-default-cwd="${esc(cwdFilter)}" onsubmit="saveTask(event)">`
+        + `<input id="task-id" type="hidden"><div class="dialog-head"><h2 id="task-dialog-title">${t(locale, 'task.createTitle')}</h2>`
+        + `<button type="button" class="icon-btn" onclick="document.getElementById('task-dialog').close()" aria-label="${t(locale, 'action.close')}">${icon('close')}</button></div>`
+        + `<div class="dialog-body"><div class="form-grid">`
+        + `<label class="form-field"><span>${t(locale, 'template.name')}</span><input id="task-name" required maxlength="200" autocomplete="off"></label>`
+        + `<label class="form-field"><span>${t(locale, 'template.cwd')}</span><div class="field-action"><input id="task-cwd" required autocomplete="off" list="task-cwd-options" placeholder="/path/to/project" oninput="updateTaskProjectStatus();scheduleCatalogLoad('task')"><button id="task-cwd-picker" type="button" class="btn" onclick="openDirectoryPicker('task-cwd')">${icon('folder')}${t(locale, 'action.chooseFolder')}</button></div></label>`
+        + `<datalist id="task-cwd-options">${overview.projects.map((p) => `<option value="${esc(p.cwd)}"></option>`).join('')}</datalist>`
+        + `<label class="form-field"><span>${t(locale, 'template.agent')}</span><select id="task-agent" required><option value="">${t(locale, 'catalog.chooseProject')}</option></select></label>`
+        + `<label class="form-field"><span>${t(locale, 'template.model')}</span><div class="model-selector"><select id="task-model-provider" aria-label="${t(locale, 'template.model')}" onchange="handleProviderChange('task')"><option value="">${t(locale, 'catalog.defaultProvider')}</option></select><select id="task-model" required aria-label="${t(locale, 'template.model')}" onchange="handleModelChange('task')" disabled><option value="default">${t(locale, 'catalog.defaultModel')}</option></select></div></label>`
+        + `<label class="form-field"><span>${t(locale, 'template.variant')}</span><select id="task-variant" onchange="handleVariantChange('task')" disabled><option value="">${t(locale, 'catalog.defaultVariant')}</option></select></label>`
+        + `<label class="form-field"><span>${t(locale, 'template.dependsOn')}</span><select id="task-depends-on"><option value="">${t(locale, 'template.dependsOnNone')}</option></select></label>`
+        + `<label class="form-field form-field-wide"><span>${t(locale, 'template.prompt')}</span><textarea id="task-prompt" rows="5" required></textarea></label></div>`
+        + `<p id="task-project-status" class="form-note"></p><p id="task-catalog-status" class="form-note catalog-status" role="status" aria-live="polite"></p>`
+        + `<details class="advanced-fields"><summary>${t(locale, 'template.advanced')}</summary><div class="form-grid">`
+        + `<label class="form-field"><span>${t(locale, 'template.batchId')}</span><input id="task-batch" autocomplete="off"></label>`
+        + `<label class="form-field"><span>${t(locale, 'template.category')}</span><input id="task-category" autocomplete="off" value="general"></label>`
+        + `<div class="form-field"><span>${t(locale, 'template.importance')}</span>${segmentControl('task-importance', 3)}</div>`
+        + `<div class="form-field"><span>${t(locale, 'template.urgency')}</span>${segmentControl('task-urgency', 3)}</div>`
+        + `<label class="form-field"><span>${t(locale, 'template.maxRetries')}</span><input id="task-max-retries" type="number" min="0" max="1000" step="1" value="3" required></label>`
+        + `<label class="form-field"><span>${t(locale, 'template.retryBackoff')}</span>${durationControl(locale, 'task-retry-backoff', 30_000, 'retry')}</label>`
+        + `<label class="form-field"><span>${t(locale, 'template.timeout')}</span>${durationControl(locale, 'task-timeout', null, 'timeout')}</label>`
+        + `</div></details></div><div class="dialog-actions">`
+        + `<button type="button" class="btn" onclick="document.getElementById('task-dialog').close()">${t(locale, 'action.cancel')}</button>`
+        + `<button id="task-save" type="submit" class="btn btn-primary">${t(locale, 'action.saveTask')}</button></div></form></dialog>`;
 
     return {
         title: viewTitle,

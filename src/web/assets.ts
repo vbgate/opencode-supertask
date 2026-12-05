@@ -2,15 +2,61 @@ import { createHash } from 'crypto';
 import type { Context } from 'hono';
 import { APP_CSS } from './assets/styles';
 import { APP_JS } from './assets/client';
+import { clientMessages, type Locale } from './i18n';
+import { icon } from './icons';
 
 function hashContent(content: string): string {
     return createHash('sha256').update(content).digest('hex').slice(0, 12);
 }
 
+const CLIENT_ICONS = {
+    check: icon('check'),
+    alert: icon('alert'),
+    copy: icon('copy'),
+    folder: icon('folder'),
+    more: icon('more'),
+    trash: icon('trash'),
+    terminal: icon('terminal'),
+    edit: icon('edit'),
+    clone: icon('clone'),
+    refresh: icon('refresh'),
+    close: icon('close'),
+};
+
+interface StaticBundle {
+    body: string;
+    hash: string;
+    url: string;
+}
+
+function buildI18nBundle(locale: Locale): StaticBundle {
+    const payload = JSON.stringify({
+        locale,
+        ui: clientMessages(locale),
+        icons: CLIENT_ICONS,
+    }).replace(/</g, '\\u003c');
+    const body = `window.__SUPERTASK_I18N__=${payload};`;
+    const hash = hashContent(body);
+    return {
+        body,
+        hash,
+        url: `/assets/i18n-${locale}.js?v=${hash}`,
+    };
+}
+
+const I18N_BUNDLES: Record<Locale, StaticBundle> = {
+    'zh-CN': buildI18nBundle('zh-CN'),
+    en: buildI18nBundle('en'),
+};
+
 export const CSS_HASH = hashContent(APP_CSS);
 export const JS_HASH = hashContent(APP_JS);
 export const CSS_URL = `/assets/app.css?v=${CSS_HASH}`;
 export const JS_URL = `/assets/app.js?v=${JS_HASH}`;
+
+export function i18nAssetUrl(locale: Locale): string {
+    return I18N_BUNDLES[locale].url;
+}
 
 function serveStaticAsset(
     c: Context,
@@ -50,4 +96,9 @@ export function serveAppCss(c: Context): Response {
 
 export function serveAppJs(c: Context): Response {
     return serveStaticAsset(c, APP_JS, 'application/javascript; charset=utf-8', JS_HASH);
+}
+
+export function serveI18nJs(c: Context, locale: Locale): Response {
+    const bundle = I18N_BUNDLES[locale];
+    return serveStaticAsset(c, bundle.body, 'application/javascript; charset=utf-8', bundle.hash);
 }

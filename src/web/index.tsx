@@ -11,7 +11,7 @@ import {
 } from 'fs';
 import { homedir } from 'os';
 import { dirname, join, resolve } from 'path';
-import { DB_FILE_PATH, db, schema } from '@core/db';
+import { DB_FILE_PATH, db, schema, sqlite } from '@core/db';
 import type { TaskRunStatus, TaskStatus } from '@core/db/schema';
 import { loadOpenCodeCatalog } from '@core/opencode-catalog';
 import { openCodeExecutable } from '@core/opencode-cli';
@@ -33,7 +33,7 @@ import { gatewayEvents, type GatewayEvent, type RunFinishedEvent, type RunLogEve
 import { getGatewayHealth } from '@gateway/health';
 import { triggerTaskFromTemplate } from '@gateway/scheduler/job-templates';
 import type { GatewayDiagnostic } from '../daemon/pm2';
-import { serveAppCss, serveAppJs } from './assets';
+import { serveAppCss, serveAppJs, serveI18nJs } from './assets';
 import { getDashboardGatewayDiagnostic } from './gateway-diagnostic';
 import { t, type Locale } from './i18n';
 import { LEGACY_PROJECT_FILTER, renderLayout, type SidebarContext } from './layout';
@@ -115,9 +115,42 @@ async function canRestartCurrentGateway(fresh = false): Promise<boolean> {
     }
 }
 
-function safeReadConfigForDisplay(): GatewayConfig {
+interface CachedConfigEntry {
+    path: string;
+    mtimeMs: number | null;
+    checkedAt: number;
+    config: GatewayConfig;
+}
+
+const CONFIG_CACHE_TTL_MS = 2_000;
+let cachedDisplayConfig: CachedConfigEntry | null = null;
+
+function safeReadConfigForDisplay(options: { fresh?: boolean } = {}): GatewayConfig {
+    const configPath = getConfigPath();
+    const now = Date.now();
+    if (!options.fresh
+        && cachedDisplayConfig
+        && cachedDisplayConfig.path === configPath
+        && now - cachedDisplayConfig.checkedAt < CONFIG_CACHE_TTL_MS) {
+        return cachedDisplayConfig.config;
+    }
     try {
-        return loadConfig();
+        let mtimeMs: number | null = null;
+        try {
+            mtimeMs = statSync(configPath).mtimeMs;
+        } catch {
+            mtimeMs = null;
+        }
+        if (!options.fresh
+            && cachedDisplayConfig
+            && cachedDisplayConfig.path === configPath
+            && cachedDisplayConfig.mtimeMs === mtimeMs) {
+            cachedDisplayConfig.checkedAt = now;
+            return cachedDisplayConfig.config;
+        }
+        const config = loadConfig();
+        cachedDisplayConfig = { path: configPath, mtimeMs, checkedAt: now, config };
+        return config;
     } catch {
         return runtimeConfig ?? validateConfig({ configVersion: 2 });
     }
@@ -130,6 +163,7 @@ function writeConfig(cfg: GatewayConfig): void {
     const tempPath = `${configPath}.${process.pid}.tmp`;
     writeFileSync(tempPath, JSON.stringify(cfg, null, 2) + '\n', { mode: 0o600 });
     renameSync(tempPath, configPath);
+    cachedDisplayConfig = null;
 }
 
 function parsePositiveInteger(value: string): number | null {
@@ -334,6 +368,8 @@ app.use('/api/*', async (c, next) => {
 // Static assets with content-hash ETag & immutable Cache-Control
 app.get('/assets/app.css', (c) => serveAppCss(c));
 app.get('/assets/app.js', (c) => serveAppJs(c));
+app.get('/assets/i18n-zh-CN.js', (c) => serveI18nJs(c, 'zh-CN'));
+app.get('/assets/i18n-en.js', (c) => serveI18nJs(c, 'en'));
 
 // Health endpoint
 app.get('/health', (c) => {
@@ -388,7 +424,7 @@ app.get('/api/events', (c) => {
             };
             cleanup = teardown;
             c.req.raw.signal.addEventListener('abort', teardown, { once: true });
-            safeEnqueue(formatSseFrame('connected', { ts: Date.now() }));
+            safeEnqueue(encoder.encode(`retry: 1500\nevent: connected\ndata: ${JSON.stringify({ ts: Date.now() })}\n\n`));
         },
         cancel() {
             cleanup?.();
@@ -1002,7 +1038,7 @@ app.get('/api/runs/:id/session-command', async (c) => {
 });
 
 app.get('/api/gateway/status', async (c) => {
-    const savedConfig = safeReadConfigForDisplay();
+    const savedConfig = safeReadConfigForDisplay({ fresh: true });
     const managed = await canRestartCurrentGateway();
     return c.json({
         pid: process.pid,
@@ -1300,29 +1336,64 @@ app.get('/', async (c) => {
             .map((task) => task.dependsOn)
             .filter((dep): dep is number => typeof dep === 'number' && dep > 0),
     )];
-    const { tasks: tasksTable, taskRuns } = schema;
+    const { tasks: tasksTable } = schema;
 
-    const [latestRuns, depRows, activeBatchRows, filterFacetRows] = await Promise.all([
+    const activeBatchRows = sidebar.overview.global.activeExecution > 0
+        ? sqlite.query(`
+            SELECT batch_id AS batchId FROM tasks
+            WHERE status = 'running' AND batch_id IS NOT NULL
+            UNION
+            SELECT t.batch_id AS batchId FROM task_runs r
+            JOIN tasks t ON t.id = r.task_id
+            WHERE r.status = 'running' AND t.batch_id IS NOT NULL
+            LIMIT 100
+        `).all() as Array<{ batchId: string | null }>
+        : [];
+
+    const agentFacetRows = legacyProjectFilter
+        ? sqlite.query(`
+            SELECT DISTINCT agent FROM tasks
+            WHERE cwd IS NULL OR trim(cwd) = ''
+            ORDER BY agent LIMIT 200
+        `).all() as Array<{ agent: string | null }>
+        : cwdFilter
+            ? sqlite.query(`
+                SELECT DISTINCT agent FROM tasks
+                WHERE cwd = ?
+                ORDER BY agent LIMIT 200
+            `).all(cwdFilter) as Array<{ agent: string | null }>
+            : sqlite.query(`
+                SELECT DISTINCT agent FROM tasks
+                ORDER BY agent LIMIT 200
+            `).all() as Array<{ agent: string | null }>;
+
+    const batchFacetRows = legacyProjectFilter
+        ? sqlite.query(`
+            SELECT DISTINCT batch_id AS batchId FROM tasks
+            WHERE (cwd IS NULL OR trim(cwd) = '')
+              AND batch_id IS NOT NULL AND trim(batch_id, ?) != ''
+            ORDER BY batch_id LIMIT 200
+        `).all(TASK_BATCH_TRIM_CHARACTERS) as Array<{ batchId: string | null }>
+        : cwdFilter
+            ? sqlite.query(`
+                SELECT DISTINCT batch_id AS batchId FROM tasks
+                WHERE cwd = ?
+                  AND batch_id IS NOT NULL AND trim(batch_id, ?) != ''
+                ORDER BY batch_id LIMIT 200
+            `).all(cwdFilter, TASK_BATCH_TRIM_CHARACTERS) as Array<{ batchId: string | null }>
+            : sqlite.query(`
+                SELECT DISTINCT batch_id AS batchId FROM tasks
+                WHERE batch_id IS NOT NULL AND trim(batch_id, ?) != ''
+                ORDER BY batch_id LIMIT 200
+            `).all(TASK_BATCH_TRIM_CHARACTERS) as Array<{ batchId: string | null }>;
+
+    const [latestRuns, depRows] = await Promise.all([
         TaskRunService.getLatestMetaByTaskIds(tasks.map((task) => task.id)),
         depIds.length > 0
             ? db.select({ id: tasksTable.id, status: tasksTable.status })
                 .from(tasksTable)
                 .where(inArray(tasksTable.id, depIds))
             : Promise.resolve([]),
-        db.select({ batchId: tasksTable.batchId })
-            .from(tasksTable)
-            .where(sql`(
-                ${tasksTable.status} = 'running'
-                OR EXISTS (
-                    SELECT 1 FROM ${taskRuns}
-                    WHERE ${taskRuns.taskId} = ${tasksTable.id}
-                      AND ${taskRuns.status} = 'running'
-                )
-            ) AND ${tasksTable.batchId} IS NOT NULL`)
-            .limit(100),
-        db.select({ agent: tasksTable.agent, batchId: tasksTable.batchId })
-            .from(tasksTable)
-            .limit(200),
     ]);
 
     const dependencyStatuses = new Map<number, string | null>(
@@ -1336,9 +1407,13 @@ app.get('/', async (c) => {
 
     const agentSet = new Set<string>();
     const batchSet = new Set<string>();
-    for (const row of filterFacetRows) {
-        if (row.agent?.trim()) agentSet.add(row.agent.trim());
-        if (row.batchId?.trim()) batchSet.add(row.batchId.trim());
+    for (const row of agentFacetRows) {
+        const a = row.agent?.trim();
+        if (a) agentSet.add(a);
+    }
+    for (const row of batchFacetRows) {
+        const b = row.batchId?.trim();
+        if (b) batchSet.add(b);
     }
     if (agentFilter) agentSet.add(agentFilter);
     if (batchFilter) batchSet.add(batchFilter);
@@ -1508,7 +1583,7 @@ app.get('/runs', async (c) => {
 // SSR: System & Health (/system)
 app.get('/system', async (c) => {
     const locale = resolveLocale(c);
-    const config = safeReadConfigForDisplay();
+    const config = safeReadConfigForDisplay({ fresh: true });
     const activeConfig = runtimeConfig ?? config;
     const restartRequired = runtimeConfig !== null && !configsEqual(config, runtimeConfig);
     const managedRestart = await canRestartCurrentGateway();

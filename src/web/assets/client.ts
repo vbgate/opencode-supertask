@@ -6,8 +6,9 @@ export const APP_JS = `
 
   const bootEl = document.getElementById('supertask-boot');
   const BOOT = bootEl ? JSON.parse(bootEl.textContent || '{}') : {};
-  const UI = BOOT.ui || {};
-  const ICONS = BOOT.icons || {};
+  const I18N_BUNDLE = window.__SUPERTASK_I18N__ || {};
+  const UI = I18N_BUNDLE.ui || BOOT.ui || {};
+  const ICONS = I18N_BUNDLE.icons || BOOT.icons || {};
 
   function text(key, values) {
     const template = UI[key] || key;
@@ -75,6 +76,41 @@ export const APP_JS = `
   }
 
   // Toast & Dialogs
+  function findTopModalDialog() {
+    try {
+      const modals = document.querySelectorAll('dialog:modal');
+      return modals.length > 0 ? modals[modals.length - 1] : null;
+    } catch (_) {
+      const openDialogs = document.querySelectorAll('dialog[open]');
+      return openDialogs.length > 0 ? openDialogs[openDialogs.length - 1] : null;
+    }
+  }
+
+  function promoteToastRegion(region) {
+    const targetParent = findTopModalDialog() || document.body;
+    if (region.parentElement !== targetParent) {
+      targetParent.appendChild(region);
+      if (targetParent.tagName === 'DIALOG') {
+        targetParent.addEventListener('close', function () {
+          const nextParent = findTopModalDialog() || document.body;
+          if (region.parentElement !== nextParent) nextParent.appendChild(region);
+          if (region.childElementCount > 0 && typeof region.showPopover === 'function') {
+            try {
+              if (region.matches(':popover-open')) region.hidePopover();
+              region.showPopover();
+            } catch (_) {}
+          }
+        }, { once: true });
+      }
+    }
+    if (typeof region.showPopover === 'function') {
+      try {
+        if (region.matches(':popover-open')) region.hidePopover();
+        region.showPopover();
+      } catch (_) {}
+    }
+  }
+
   function showToast(message, type) {
     const kind = type || 'ok';
     const region = document.getElementById('toast-region');
@@ -84,9 +120,17 @@ export const APP_JS = `
     node.innerHTML = (kind === 'error' ? (ICONS.alert || '') : (ICONS.check || '')) + '<span></span>';
     node.querySelector('span').textContent = message;
     region.appendChild(node);
+    promoteToastRegion(region);
     setTimeout(function () {
       node.classList.add('leaving');
-      setTimeout(function () { node.remove(); }, 200);
+      setTimeout(function () {
+        node.remove();
+        if (region.childElementCount === 0 && typeof region.hidePopover === 'function') {
+          try {
+            if (region.matches(':popover-open')) region.hidePopover();
+          } catch (_) {}
+        }
+      }, 200);
     }, 3400);
   }
 
@@ -313,15 +357,23 @@ export const APP_JS = `
       const selStart = activeId === 'task-search-input' ? document.activeElement.selectionStart : null;
       const selEnd = activeId === 'task-search-input' ? document.activeElement.selectionEnd : null;
 
+      closeAllMenus();
       for (let i = 0; i < swapIds.length; i++) {
         const id = swapIds[i];
         const nextNode = doc.getElementById(id);
         const curNode = document.getElementById(id);
         if (nextNode && curNode) {
-          if (id === 'page-content') closeAllInlineRunStreams();
+          if (id === 'page-content') {
+            closeAllInlineRunStreams();
+            const toastRegion = document.getElementById('toast-region');
+            if (toastRegion && curNode.contains(toastRegion)) {
+              document.body.appendChild(toastRegion);
+            }
+          }
           curNode.innerHTML = nextNode.innerHTML;
         }
       }
+      applySsePulseState();
       const nextTopbar = doc.getElementById('main-topbar');
       const curTopbar = document.getElementById('main-topbar');
       if (nextTopbar && curTopbar) {
@@ -371,12 +423,40 @@ export const APP_JS = `
     softRefresh(location.href);
   });
 
-  // Global SSE subscription
+  // Global SSE subscription with disconnect status & reconnect resync
   let globalSse = null;
+  let sseDisconnected = false;
+  let sseReconnectTimer = null;
+  let pageUnloading = false;
+  window.addEventListener('beforeunload', function () { pageUnloading = true; });
+
+  function applySsePulseState() {
+    const pulse = document.getElementById('gateway-pulse');
+    if (!pulse) return;
+    pulse.classList.toggle('is-reconnecting', sseDisconnected);
+    pulse.dataset.sseState = sseDisconnected ? 'reconnecting' : 'connected';
+    const statusEl = pulse.querySelector('.pulse-status');
+    if (!statusEl) return;
+    if (sseDisconnected) {
+      if (!statusEl.dataset.baseHtml) statusEl.dataset.baseHtml = statusEl.innerHTML;
+      statusEl.innerHTML = '<span class="pulse-dot reconnecting"></span>' + escHtml(text('system.reconnecting'));
+    } else if (statusEl.dataset.baseHtml) {
+      statusEl.innerHTML = statusEl.dataset.baseHtml;
+      delete statusEl.dataset.baseHtml;
+    }
+  }
+
   function connectGlobalEvents() {
     if (!window.EventSource) return;
+    clearTimeout(sseReconnectTimer);
     if (globalSse) globalSse.close();
     globalSse = new EventSource('/api/events');
+    globalSse.addEventListener('connected', function () {
+      const shouldResync = sseDisconnected;
+      sseDisconnected = false;
+      applySsePulseState();
+      if (shouldResync) scheduleSoftRefresh();
+    });
     const events = ['task:changed', 'template:changed', 'run:started', 'run:finished', 'health:changed'];
     events.forEach(function (ev) {
       globalSse.addEventListener(ev, function () {
@@ -384,7 +464,13 @@ export const APP_JS = `
       });
     });
     globalSse.onerror = function () {
-      // Browser auto-reconnects EventSource automatically
+      if (pageUnloading) return;
+      sseDisconnected = true;
+      applySsePulseState();
+      if (globalSse && globalSse.readyState === EventSource.CLOSED) {
+        clearTimeout(sseReconnectTimer);
+        sseReconnectTimer = setTimeout(connectGlobalEvents, 1500);
+      }
     };
   }
   connectGlobalEvents();
@@ -418,15 +504,104 @@ export const APP_JS = `
     updateTaskQuery({ batchId: value });
   }
 
-  // Row overflow menus
+  // Shared floating row overflow menu + local .menu-wrap fallback
+  let activeMenuTrigger = null;
+
   function closeAllMenus() {
     document.querySelectorAll('.menu-dropdown:not([hidden])').forEach(function (el) {
       el.hidden = true;
     });
+    if (activeMenuTrigger) {
+      activeMenuTrigger.setAttribute('aria-expanded', 'false');
+      activeMenuTrigger = null;
+    }
+  }
+
+  function buildMenuItemButton(iconKey, label, onClick, danger) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = danger ? 'menu-item danger' : 'menu-item';
+    btn.setAttribute('role', 'menuitem');
+    btn.innerHTML = (ICONS[iconKey] || '') + '<span></span>';
+    btn.querySelector('span').textContent = label;
+    btn.onclick = function (e) {
+      e.stopPropagation();
+      closeAllMenus();
+      onClick();
+    };
+    return btn;
+  }
+
+  function populateFloatingRowMenu(menu, button) {
+    menu.replaceChildren();
+    if (button.dataset.menuTaskId) {
+      const taskId = Number(button.dataset.menuTaskId);
+      const acts = new Set((button.dataset.menuActs || '').split(',').filter(Boolean));
+      const runId = button.dataset.menuRunId ? Number(button.dataset.menuRunId) : null;
+      menu.appendChild(buildMenuItemButton('terminal', text('action.details'), function () { openTaskInspector(taskId, 'overview'); }));
+      if (acts.has('edit')) {
+        menu.appendChild(buildMenuItemButton('edit', text('action.edit'), function () { openTaskEditor(taskId); }));
+      }
+      menu.appendChild(buildMenuItemButton('clone', text('action.clone'), function () { cloneTask(taskId); }));
+      if (acts.has('resume') && runId) {
+        menu.appendChild(buildMenuItemButton('copy', text('action.continueSession'), function () { copySessionCommand(runId); }));
+      }
+      if (acts.has('retry')) {
+        menu.appendChild(buildMenuItemButton('refresh', text('action.retry'), function () { retryTask(taskId); }));
+      }
+      if (acts.has('cancel')) {
+        menu.appendChild(buildMenuItemButton('close', text('action.cancel'), function () { cancelTask(taskId); }));
+      }
+      if (acts.has('delete')) {
+        menu.appendChild(buildMenuItemButton('trash', text('action.delete'), function () { deleteTask(taskId); }, true));
+      }
+      return true;
+    }
+    if (button.dataset.menuTemplateId) {
+      const templateId = Number(button.dataset.menuTemplateId);
+      const enabled = button.dataset.menuEnabled === '1';
+      menu.appendChild(buildMenuItemButton('edit', text('action.edit'), function () { openTemplateEditor(templateId); }));
+      menu.appendChild(buildMenuItemButton('terminal', text('action.details'), function () { openTemplateInspector(templateId); }));
+      if (enabled) {
+        menu.appendChild(buildMenuItemButton('close', text('action.disable'), function () { disableTmpl(templateId); }));
+      } else {
+        menu.appendChild(buildMenuItemButton('check', text('action.enable'), function () { enableTmpl(templateId); }));
+      }
+      menu.appendChild(buildMenuItemButton('trash', text('action.delete'), function () { deleteTmpl(templateId); }, true));
+      return true;
+    }
+    return false;
+  }
+
+  function positionFloatingMenu(menu, button) {
+    const rect = button.getBoundingClientRect();
+    const menuW = menu.offsetWidth || 144;
+    const menuH = menu.offsetHeight || 160;
+    const margin = 8;
+    const left = Math.max(margin, Math.min(window.innerWidth - menuW - margin, rect.right - menuW));
+    let top = rect.bottom + 4;
+    if (top + menuH > window.innerHeight - margin && rect.top - menuH - 4 >= margin) {
+      top = rect.top - menuH - 4;
+    }
+    menu.style.left = Math.round(left) + 'px';
+    menu.style.top = Math.round(top) + 'px';
   }
 
   function toggleRowMenu(button, event) {
     if (event) event.stopPropagation();
+    if (button.dataset.menuTaskId || button.dataset.menuTemplateId) {
+      const menu = document.getElementById('global-row-menu');
+      if (!menu) return;
+      const wasSameOpen = activeMenuTrigger === button && !menu.hidden;
+      closeAllMenus();
+      if (wasSameOpen) return;
+      if (!populateFloatingRowMenu(menu, button)) return;
+      menu.hidden = false;
+      positionFloatingMenu(menu, button);
+      activeMenuTrigger = button;
+      button.setAttribute('aria-expanded', 'true');
+      return;
+    }
     const wrap = button.closest('.menu-wrap');
     if (!wrap) return;
     const menu = wrap.querySelector('.menu-dropdown');
@@ -434,13 +609,41 @@ export const APP_JS = `
     const wasHidden = menu.hidden;
     closeAllMenus();
     menu.hidden = !wasHidden;
+    if (!menu.hidden) {
+      activeMenuTrigger = button;
+      button.setAttribute('aria-expanded', 'true');
+    }
   }
 
   document.addEventListener('click', function (event) {
-    if (!event.target.closest || !event.target.closest('.menu-wrap')) {
+    const target = event.target;
+    if (!target || !target.closest) { closeAllMenus(); return; }
+    const menuBtn = target.closest('button[data-menu-task-id],button[data-menu-template-id]');
+    if (menuBtn && !menuBtn.getAttribute('onclick')) {
+      toggleRowMenu(menuBtn, event);
+      return;
+    }
+    if (!target.closest('#global-row-menu') && !target.closest('.menu-wrap') && !target.closest('[data-menu-task-id],[data-menu-template-id]')) {
       closeAllMenus();
     }
+    const taskRow = target.closest('tr[data-task-row]');
+    if (taskRow && !target.closest('.col-check,.col-actions,a,button,input,select,textarea,label')) {
+      const taskId = Number(taskRow.dataset.taskId);
+      if (taskId > 0) openTaskInspector(taskId);
+    }
   });
+  document.addEventListener('change', function (event) {
+    const target = event.target;
+    if (target && target.matches && target.matches('input[data-task-check]')) {
+      toggleTaskSelection(Number(target.value), target.checked);
+    }
+  });
+  window.addEventListener('resize', closeAllMenus);
+  window.addEventListener('scroll', function (event) {
+    if (activeMenuTrigger && event.target && event.target.id !== 'global-row-menu') {
+      closeAllMenus();
+    }
+  }, true);
 
   // Task actions
   async function retryTask(id) {
