@@ -4,6 +4,21 @@ All notable user-facing changes are recorded here. This project follows semantic
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-09
+
+### Changed
+
+- **Web Dashboard Spatial Continuity & Keyboard Ergonomics**:
+  - Clicking or navigating (`J`/`K`) any task, schedule, or run row now highlights `.row-active` and slides open the right Inspector drawer immediately with a pre-filled header and lightweight skeleton while details load (clearing stale actions/tabs, ignoring SSE overview refreshes mid-load, closing cleanly on error, and adding `data-template-id` active-row tracking on `/templates`).
+  - Separated `J`/`K` keyboard row focus (`.row-focused`) from checkbox multi-selection (`.row-selected`) and extended keyboard row navigation (`J`/`K`/`Enter`) across `/`, `/templates`, and `/runs` (allowing `J`/`K` directly after ticking a row checkbox).
+  - Updated `Escape` inside `#task-search-input` to clear an active search query first (or blur when empty) without accidentally closing an open Inspector, and added `Cmd/Ctrl+Enter` form submission inside the task and schedule dialogs.
+- **High-Intent Row Actions & Disabled Schedule Clarity**:
+  - Prioritized **Retry** as the primary row action for `failed` / `dead_letter` tasks even when a historical `sessionId` exists (moving **Resume** to the row overflow menu and keeping **Resume** primary for `done` tasks).
+  - Rendered **Next run** as `—` for disabled schedules in both the `/templates` table and the Schedule Inspector so paused or completed one-off schedules never display misleading countdowns or "Due now".
+- **Actionable Empty States & Mobile Readability**:
+  - Extended `emptyState` with contextual actions: filtered empty views on `/` and `/runs` provide a project-scoped **Clear** filter link (preserving `cwd`), while genuinely empty `/` and `/templates` queues offer direct **New task** / **New schedule** CTAs.
+  - Hid desktop `.kbd-hint` badges on mobile viewports (`<=860px`) and displayed a compact `aria-hidden` status pill inline beside each task title so status is visible without horizontal scrolling while keeping desktop layouts unchanged.
+
 ## [0.3.2] - 2026-12-05
 
 ### Added
