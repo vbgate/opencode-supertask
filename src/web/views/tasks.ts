@@ -193,12 +193,12 @@ export function renderTasksView(params: TasksViewParams): { title: string; topba
         // Primary action (1-2 high-frequency buttons) + overflow menu (no duplicate items)
         const primaryButtons: string[] = [];
         let primaryAction: 'resume' | 'retry' | 'edit' | null = null;
-        if (resumable && latestRun) {
-            primaryAction = 'resume';
-            primaryButtons.push(`<button type="button" class="btn btn-xs" onclick="copySessionCommand(${latestRun.id})">${icon('copy')}${t(locale, 'action.continueSession')}</button>`);
-        } else if (canRetry) {
+        if (canRetry) {
             primaryAction = 'retry';
             primaryButtons.push(`<button type="button" class="btn btn-xs btn-warning" onclick="retryTask(${task.id})">${t(locale, 'action.retry')}</button>`);
+        } else if (resumable && latestRun) {
+            primaryAction = 'resume';
+            primaryButtons.push(`<button type="button" class="btn btn-xs" onclick="copySessionCommand(${latestRun.id})">${icon('copy')}${t(locale, 'action.continueSession')}</button>`);
         } else if (canEdit) {
             primaryAction = 'edit';
             primaryButtons.push(`<button type="button" class="btn btn-xs" onclick="openTaskEditor(${task.id})">${t(locale, 'action.edit')}</button>`);
@@ -222,7 +222,8 @@ export function renderTasksView(params: TasksViewParams): { title: string; topba
         return `<tr data-task-row data-task-id="${task.id}">`
             + `<td class="col-check"><input type="checkbox" data-task-check value="${task.id}" aria-label="#${task.id}"></td>`
             + `<td class="col-id">#${task.id}</td>`
-            + `<td><div class="task-name">${esc(task.name)}</div>${promptHtml}`
+            + `<td><div class="task-title-line"><div class="task-name">${esc(task.name)}</div>`
+            + `<span class="badge b-${status} mobile-status-badge" aria-hidden="true">${statusText(locale, status)}</span></div>${promptHtml}`
             + `<div class="task-meta"><span class="tag" title="${esc(task.cwd ?? '')}">${esc(task.cwd ? (basename(task.cwd) || task.cwd) : t(locale, 'projects.legacy'))}</span>`
             + `${batchId ? `<span class="tag">${esc(batchId)}</span>` : ''}`
             + `${waitingDep ? `<span class="tag dep">${icon('link')}${t(locale, 'status.waitingDep', { id: task.dependsOn! })}</span>` : ''}`
@@ -255,8 +256,15 @@ export function renderTasksView(params: TasksViewParams): { title: string; topba
         }])),
     ).replace(/</g, '\\u003c');
 
+    const hasQueryFilter = Boolean(search || agentFilter || batchFilter || templateIdFilter);
+    const hasAnyFilter = hasQueryFilter || Boolean(statusFilter);
+    const emptyTitle = hasQueryFilter ? t(locale, 'filter.noResults') : t(locale, 'empty.tasks');
+    const emptyAction = hasAnyFilter
+        ? `<a class="btn" href="${esc(buildTaskListUrl({ cwd: projectFilter }))}">${t(locale, 'filter.clearFilter')}</a>`
+        : `<button type="button" class="btn btn-primary" data-empty-action="create-task">${icon('plus')}${t(locale, 'action.createTask')}</button>`;
+
     const tableHtml = tasks.length === 0
-        ? emptyState(search ? t(locale, 'filter.noResults') : t(locale, 'empty.tasks'))
+        ? emptyState(emptyTitle, emptyAction)
         : `<div class="table-wrap"><table><thead><tr>`
             + `<th class="col-check"><input id="select-all-tasks" type="checkbox" onchange="toggleSelectAll(this.checked)" aria-label="${t(locale, 'action.selectAll')}"></th>`
             + `<th>ID</th><th>${t(locale, 'table.task')}</th><th>${t(locale, 'table.agent')}</th>`

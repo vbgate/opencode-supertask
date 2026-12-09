@@ -50,7 +50,7 @@ export function renderTemplatesView(params: TemplatesViewParams): { topbar: stri
         if (template.scheduleType === 'delayed') rule = formatDateTime(template.runAt, locale);
 
         const promptTitle = template.prompt.length > 120 ? ` title="${esc(template.prompt.slice(0, 240))}"` : '';
-        return `<tr data-template-row onclick="openTemplateInspector(${template.id})">`
+        return `<tr data-template-row data-template-id="${template.id}" onclick="openTemplateInspector(${template.id})">`
             + `<td class="col-id">#${template.id}</td>`
             + `<td><div class="task-name">${esc(template.name)}</div>`
             + `<div class="task-prompt"${promptTitle}>${esc(template.prompt.slice(0, 120))}</div>`
@@ -61,7 +61,7 @@ export function renderTemplatesView(params: TemplatesViewParams): { topbar: stri
             + `<td class="mono small">${esc(rule)}</td>`
             + `<td><span class="badge ${template.enabled ? 'b-done' : 'b-cancelled'}">${t(locale, template.enabled ? 'schedule.enabled' : 'schedule.disabled')}</span></td>`
             + `<td class="small muted">${formatRelative(template.lastRunAt, locale)}</td>`
-            + `<td class="small">${formatFuture(template.nextRunAt, locale)}</td>`
+            + `<td class="small${template.enabled ? '' : ' muted'}">${template.enabled ? formatFuture(template.nextRunAt, locale) : '—'}</td>`
             + `<td class="col-actions" onclick="event.stopPropagation()"><div class="row-actions">`
             + `<button type="button" class="btn btn-xs btn-primary" onclick="triggerTmpl(${template.id})">${t(locale, 'action.trigger')}</button>`
             + `<a class="btn btn-xs" href="/?templateId=${template.id}">${t(locale, 'action.viewTasks')}</a>`
@@ -79,7 +79,10 @@ export function renderTemplatesView(params: TemplatesViewParams): { topbar: stri
     const body = `
       <section class="panel">
         ${templates.length === 0
-            ? emptyState(t(locale, 'empty.templates'))
+            ? emptyState(
+                t(locale, 'empty.templates'),
+                `<button type="button" class="btn btn-primary" data-empty-action="create-template">${icon('plus')}${t(locale, 'action.createTemplate')}</button>`,
+            )
             : `<div class="table-wrap"><table>
                 <thead><tr>
                   <th>ID</th>

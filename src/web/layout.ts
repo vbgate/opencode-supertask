@@ -206,8 +206,9 @@ export function renderLayout(options: LayoutOptions): string {
         + `<script defer src="${JS_URL}"></script></body></html>`;
 }
 
-export function emptyState(title: string): string {
-    return `<div class="empty-state"><div><div class="empty-icon">${icon('inbox')}</div><h3>${esc(title)}</h3></div></div>`;
+export function emptyState(title: string, actionHtml = ''): string {
+    const actions = actionHtml ? `<div class="empty-actions">${actionHtml}</div>` : '';
+    return `<div class="empty-state"><div><div class="empty-icon">${icon('inbox')}</div><h3>${esc(title)}</h3>${actions}</div></div>`;
 }
 
 export function pagination(

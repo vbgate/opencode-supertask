@@ -1620,4 +1620,69 @@ describe('Dashboard 安全边界', () => {
         expect(APP_JS).toContain('scheduleSseResyncRetry');
         expect(APP_CSS).toContain('max-height: calc(100vh - 16px); overflow-y: auto;');
     });
+
+    test('UI/UX 评审优化：异常任务主按钮为重试、禁用模板不误报下次执行、空态提供可操作出口', async () => {
+        const cwd = process.cwd();
+        const failedTask = await TaskService.add({
+            name: '认证失效的对账任务',
+            agent: 'build',
+            prompt: '校验供应商对账单',
+            cwd,
+            maxRetries: 0,
+        });
+        await TaskService.start(failedTask.id);
+        const failedRun = await TaskRunService.create({ taskId: failedTask.id, status: 'running' });
+        await TaskRunService.updateSessionId(failedRun.id, 'ses_failed_retry1');
+        await TaskRunService.fail(failedRun.id, 'HTTP 401');
+        await TaskService.fail(failedTask.id, 'HTTP 401');
+
+        const tasksHtml = await (await dashboardApp.request(`http://localhost/?cwd=${encodeURIComponent(cwd)}`)).text();
+        // 异常任务即使存在 sessionId，行尾主按钮仍优先展示「重试」，「继续会话」移入溢出菜单
+        expect(tasksHtml).toContain(`onclick="retryTask(${failedTask.id})"`);
+        expect(tasksHtml).not.toContain(`onclick="copySessionCommand(${failedRun.id})"`);
+        expect(tasksHtml).toContain(`data-menu-task-id="${failedTask.id}"`);
+        expect(tasksHtml).toContain(`data-menu-run-id="${failedRun.id}"`);
+        expect(tasksHtml).toContain('mobile-status-badge');
+
+        // 筛选无结果时区分「无匹配任务」并提供保留 cwd 的「清除筛选」
+        const noMatchHtml = await (
+            await dashboardApp.request(`http://localhost/?cwd=${encodeURIComponent(cwd)}&agent=nonexistent-agent`)
+        ).text();
+        expect(noMatchHtml).toContain('无匹配任务');
+        expect(noMatchHtml).toContain(`href="/?cwd=${encodeURIComponent(cwd)}"`);
+
+        // 仅 status 筛选为空时保留「暂无任务」文案并提供保留 cwd 的「清除筛选」
+        const statusEmptyHtml = await (
+            await dashboardApp.request(`http://localhost/?cwd=${encodeURIComponent(cwd)}&status=running`)
+        ).text();
+        expect(statusEmptyHtml).toContain('暂无任务');
+        expect(statusEmptyHtml).toContain(`href="/?cwd=${encodeURIComponent(cwd)}"`);
+
+        // 禁用态定时任务（即使 nextRunAt 已过期）不得误报「即将执行」
+        const tmpl = await TaskTemplateService.create({
+            name: '已暂停的一次性巡检',
+            agent: 'build',
+            prompt: '检查状态',
+            cwd,
+            scheduleType: 'delayed',
+            runAt: Date.now() - 60_000,
+        });
+        await TaskTemplateService.disable(tmpl.id);
+        const tmplHtml = await (await dashboardApp.request('http://localhost/templates')).text();
+        expect(tmplHtml).toContain(`data-template-row data-template-id="${tmpl.id}"`);
+        expect(tmplHtml).not.toContain('即将执行');
+
+        // 执行记录页带状态筛选为空时提供保留 cwd 的「清除筛选」
+        const emptyRunsHtml = await (
+            await dashboardApp.request(`http://localhost/runs?status=done&cwd=${encodeURIComponent(cwd)}`)
+        ).text();
+        expect(emptyRunsHtml).toContain(`href="/runs?cwd=${encodeURIComponent(cwd)}"`);
+    });
+
+    test('真正空列表在任务页与定时页展示直接新建入口', async () => {
+        const tasksHtml = await (await dashboardApp.request('http://localhost/')).text();
+        expect(tasksHtml).toContain('data-empty-action="create-task"');
+        const tmplHtml = await (await dashboardApp.request('http://localhost/templates')).text();
+        expect(tmplHtml).toContain('data-empty-action="create-template"');
+    });
 });

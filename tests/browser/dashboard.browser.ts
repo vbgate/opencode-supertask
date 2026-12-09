@@ -276,3 +276,67 @@ test('SSE /api/events 断线时脉搏条提示重连中，重连收到 connected
         }
     }
 });
+
+test('Inspector 秒开骨架态、J/K 独立焦点不冲掉多选、搜索 Esc 与移动端状态可见', async ({ page }) => {
+    await page.goto('/');
+
+    // 1. 勾选首行复选框后按 J/K 移动焦点，不得冲掉 .row-selected，焦点使用独立 .row-focused
+    const firstRow = page.locator('tr[data-task-row]').first();
+    const firstCheck = firstRow.locator('input[data-task-check]');
+    await firstCheck.check();
+    await expect(firstRow).toHaveClass(/row-selected/);
+
+    await page.keyboard.press('j');
+    await page.keyboard.press('j');
+    await expect(firstRow).toHaveClass(/row-selected/);
+    await expect(page.locator('tr[data-task-row].row-focused')).toHaveCount(1);
+    await firstCheck.uncheck();
+
+    // 2. 拦截单个任务详情请求制造慢响应：点击行后立即展开 Inspector + 骨架占位 + 标题预填
+    let releaseDetail: (() => void) | null = null;
+    const detailGate = new Promise<void>((resolve) => { releaseDetail = resolve; });
+    await page.route('**/api/tasks/*', async (route) => {
+        if (route.request().method() === 'GET' && /\/api\/tasks\/\d+$/.test(route.request().url())) {
+            await detailGate;
+        }
+        await route.continue();
+    });
+
+    try {
+        await firstRow.locator('.task-name').click();
+        await expect(page.locator('#inspector-drawer')).toHaveClass(/open/);
+        await expect(firstRow).toHaveClass(/row-active/);
+        await expect(page.locator('#inspector-body .inspector-skeleton')).toBeVisible();
+        await expect(page.locator('#inspector-title')).not.toHaveText('');
+
+        releaseDetail!();
+        await expect(page.locator('#inspector-body .inspector-skeleton')).toHaveCount(0);
+        await expect(page.locator('#inspector-tabs button').first()).toBeVisible();
+    } finally {
+        await page.unroute('**/api/tasks/*');
+    }
+
+    // 3. 搜索框按 Esc 清空搜索词但不得误关已打开的 Inspector
+    const searchInput = page.locator('#task-search-input');
+    await searchInput.focus();
+    await searchInput.fill('no-such-task-keyword-xyz');
+    await expect(page.locator('.empty-actions a.btn')).toBeVisible({ timeout: 5_000 });
+    await searchInput.focus();
+    await page.keyboard.press('Escape');
+    await expect(searchInput).toHaveValue('');
+    await expect(page.locator('#inspector-drawer')).toHaveClass(/open/);
+    await expect(page.locator('tr[data-task-row]').first()).toBeVisible({ timeout: 5_000 });
+
+    // 再次 Esc 失焦，再按 Esc 关闭 Inspector
+    await searchInput.focus();
+    await page.keyboard.press('Escape');
+    await expect(searchInput).not.toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#inspector-drawer')).not.toHaveClass(/open/);
+
+    // 4. 桌面端不重复展示移动端内联状态徽章，移动端视口隐藏桌面快捷键提示并内联状态徽章
+    await expect(page.locator('.mobile-status-badge').first()).toBeHidden();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.locator('.kbd-hint')).toBeHidden();
+    await expect(page.locator('.mobile-status-badge').first()).toBeVisible();
+});

@@ -608,7 +608,9 @@ tbody tr[data-task-row], tbody tr[data-run-row], tbody tr[data-template-row] {
 tbody tr[data-task-row]:hover, tbody tr[data-run-row]:hover, tbody tr[data-template-row]:hover {
   background: var(--surface-2);
 }
+tbody tr.row-focused { background: var(--surface-2); box-shadow: inset 2px 0 0 var(--text-3); }
 tbody tr.row-selected { background: var(--primary-soft) !important; }
+tbody tr.row-selected.row-focused { box-shadow: inset 2px 0 0 var(--primary); }
 tbody tr.row-active {
   background: color-mix(in srgb, var(--primary-soft) 80%, var(--surface)) !important;
   box-shadow: inset 3px 0 0 var(--primary);
@@ -619,6 +621,7 @@ tbody tr.row-active {
 .col-actions { width: 1%; white-space: nowrap; text-align: right; }
 
 .task-title-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.badge.mobile-status-badge { display: none; }
 .task-name {
   font-weight: 620; color: var(--text);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 420px;
@@ -730,6 +733,7 @@ tbody tr.row-active {
 }
 .empty-icon .icon { width: 20px; height: 20px; }
 .empty-state h3 { margin: 0; font-size: 13.5px; font-weight: 620; color: var(--text-2); }
+.empty-actions { margin-top: 12px; display: flex; align-items: center; justify-content: center; gap: 8px; }
 
 /* Right Inspector Drawer (Linear-style non-modal on desktop) */
 .inspector-backdrop {
@@ -807,6 +811,13 @@ tbody tr.row-active {
 .detail-label { font-size: 10.5px; font-weight: 650; color: var(--text-3); margin-bottom: 3px; text-transform: uppercase; letter-spacing: 0.03em; }
 .detail-value { font-size: 12.5px; color: var(--text); overflow-wrap: anywhere; }
 .detail-value.long { max-height: 220px; margin: 0; overflow: auto; white-space: pre-wrap; }
+.inspector-skeleton { display: flex; flex-direction: column; gap: 10px; }
+.skel-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.skel-block {
+  height: 54px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--surface-2); animation: pulse 1.2s ease-in-out infinite;
+}
+.skel-block.wide { grid-column: 1 / -1; height: 92px; }
 
 /* Dependency strip */
 .dep-strip {
@@ -1140,6 +1151,15 @@ dialog::backdrop { background: rgba(8, 12, 20, 0.56); backdrop-filter: blur(2px)
   .status-toolbar { flex-wrap: wrap; }
   .content-body { padding: 12px 12px 84px; }
   .search-wrap { width: 100%; }
+  .search-wrap input { padding-right: 10px; }
+  .kbd-hint { display: none; }
+  .task-title-line { max-width: calc(100vw - 130px); }
+  .task-name { flex: 0 1 auto; min-width: 0; max-width: 100%; }
+  .badge.mobile-status-badge {
+    display: inline-flex; flex: 0 0 auto;
+    height: 19px; padding: 0 6px; font-size: 10.5px;
+  }
+  .task-prompt, .task-error-line { max-width: calc(100vw - 130px); }
   .batch-bar { left: 50%; }
   .form-grid { grid-template-columns: 1fr; }
   .detail-grid { grid-template-columns: 1fr; }

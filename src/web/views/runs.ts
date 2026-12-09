@@ -89,7 +89,10 @@ export function renderRunsView(params: RunsViewParams): { topbar: string; body: 
     const body = `
       <section class="panel">
         ${runs.length === 0
-            ? emptyState(t(locale, 'empty.runs'))
+            ? emptyState(
+                t(locale, 'empty.runs'),
+                statusFilter ? `<a class="btn" href="${esc(buildRunsUrl('', cwdFilter))}">${t(locale, 'filter.clearFilter')}</a>` : '',
+            )
             : `<div class="table-wrap"><table>
                 <thead><tr>
                   <th>${t(locale, 'table.run')}</th>
