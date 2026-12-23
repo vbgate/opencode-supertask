@@ -438,6 +438,167 @@ describe('SuperTask 0.3.0 平台契约与扩展能力', () => {
         expect(hbResult.quarantinedRuns).toBe(0);
     });
 
+    test('OpenCodeServerRunner 等待异步子代理家族与收件箱唤醒全部收工再标记完成（兼容 2.x data.sessionID）', async () => {
+        const task = await TaskService.add({
+            name: '知识入库三棒异步流',
+            agent: 'turn',
+            prompt: '执行知识入库并沉淀',
+            cwd: wsA,
+            batchId: 'nas-kb:历史报价-零部件业务部',
+        });
+
+        const enc = new TextEncoder();
+        const timeline: string[] = [];
+        const chunks: string[] = [];
+        const interruptedPaths: string[] = [];
+
+        // 1) 三棒异步子代理（root -> write -> inbox -> root -> kb-qa -> inbox -> root 汇总），SSE 保持长连接
+        const makeTimedSseFetch = (
+            schedule: (push: (ev: Record<string, unknown>) => void) => void,
+        ) => (async (input: string | URL, init?: RequestInit) => {
+            const url = new URL(String(input));
+            if (url.pathname === '/api/agent') {
+                return new Response(JSON.stringify({
+                    data: [{ id: 'turn', mode: 'primary', hidden: false, model: { providerID: 'zhipuai-coding-plan', id: 'glm-5.4' } }],
+                }), { status: 200 });
+            }
+            if (url.pathname === '/api/session' && init?.method === 'POST') {
+                return new Response(JSON.stringify({ data: { id: 'ses_root_async' } }), { status: 200 });
+            }
+            if (url.pathname === '/api/session/ses_root_async' && init?.method === 'PATCH') {
+                return new Response(null, { status: 204 });
+            }
+            if (url.pathname === '/api/session/ses_root_async/model' && init?.method === 'POST') {
+                return new Response(null, { status: 204 });
+            }
+            if (url.pathname === '/api/session/ses_root_async/prompt' && init?.method === 'POST') {
+                return new Response(JSON.stringify({ data: { id: 'msg_1' } }), { status: 200 });
+            }
+            if (url.pathname.endsWith('/interrupt') && init?.method === 'POST') {
+                interruptedPaths.push(url.pathname);
+                return new Response(JSON.stringify({ interrupted: true }), { status: 200 });
+            }
+            if (url.pathname === '/api/event') {
+                const stream = new ReadableStream<Uint8Array>({
+                    start(controller) {
+                        const push = (ev: Record<string, unknown>) => {
+                            if (init?.signal?.aborted) return;
+                            try {
+                                controller.enqueue(enc.encode(`data: ${JSON.stringify(ev)}\n\n`));
+                            } catch { /* stream closed */ }
+                        };
+                        init?.signal?.addEventListener('abort', () => {
+                            try { controller.error(new DOMException('Aborted', 'AbortError')); } catch { /* ignore */ }
+                        }, { once: true });
+                        schedule(push);
+                    },
+                });
+                return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+            }
+            return new Response('not found', { status: 404 });
+        }) as typeof fetch;
+
+        const runner = new OpenCodeServerRunner({
+            baseUrl: 'http://127.0.0.1:5001',
+            password: 'test-password',
+            childSettleGraceMs: 80,
+            fetchImpl: makeTimedSseFetch((push) => {
+                setTimeout(() => {
+                    push({ type: 'session.execution.started', data: { sessionID: 'ses_root_async' } });
+                    push({ type: 'session.text.delta', data: { sessionID: 'ses_root_async', delta: '底稿已落盘，派单 write。\n' } });
+                    // OpenCode 2.x 真实格式：新子会话 ID 在 data.sessionID
+                    push({ type: 'session.created', data: { sessionID: 'ses_child_write', parentID: 'ses_root_async' } });
+                    push({ type: 'session.execution.started', data: { sessionID: 'ses_child_write' } });
+                    // 根会话先结束，此时 write 仍在运行，绝对不能提前完成
+                    push({ type: 'session.execution.succeeded', data: { sessionID: 'ses_root_async' } });
+                    timeline.push('root_first_done');
+                }, 10);
+
+                setTimeout(() => {
+                    timeline.push('write_done');
+                    push({ type: 'session.execution.succeeded', data: { sessionID: 'ses_child_write' } });
+                    push({ type: 'session.inbox.enqueued', data: { sessionID: 'ses_root_async', inboxID: 'inb_1' } });
+                }, 40);
+
+                setTimeout(() => {
+                    push({ type: 'session.inbox.delivered', data: { sessionID: 'ses_root_async', inboxID: 'inb_1' } });
+                    push({ type: 'session.execution.started', data: { sessionID: 'ses_root_async' } });
+                    push({ type: 'session.created', data: { sessionID: 'ses_child_qa', parentID: 'ses_root_async' } });
+                    push({ type: 'session.execution.started', data: { sessionID: 'ses_child_qa' } });
+                    push({ type: 'session.execution.succeeded', data: { sessionID: 'ses_root_async' } });
+                    timeline.push('qa_started');
+                }, 70);
+
+                setTimeout(() => {
+                    timeline.push('qa_done');
+                    push({ type: 'session.execution.succeeded', data: { sessionID: 'ses_child_qa' } });
+                    push({ type: 'session.inbox.enqueued', data: { sessionID: 'ses_root_async', inboxID: 'inb_2' } });
+                    push({ type: 'session.inbox.delivered', data: { sessionID: 'ses_root_async', inboxID: 'inb_2' } });
+                    push({ type: 'session.execution.started', data: { sessionID: 'ses_root_async' } });
+                    push({ type: 'session.text.delta', data: { sessionID: 'ses_root_async', delta: '全流程沉淀与质检通过。\n' } });
+                    push({ type: 'session.execution.succeeded', data: { sessionID: 'ses_root_async' } });
+                    timeline.push('root_final_done');
+                }, 110);
+            }),
+        });
+
+        const res = await runner.execute({
+            task,
+            runId: 101,
+            cwd: wsA,
+            agent: 'turn',
+            model: null,
+            variant: null,
+            prompt: '执行知识入库并沉淀',
+            title: '知识入库三棒异步流',
+            metadata: null,
+            signal: new AbortController().signal,
+            onSessionId: () => undefined,
+            onOutputChunk: (chunk) => chunks.push(chunk),
+        });
+        expect(res).toEqual({ ok: true, sessionId: 'ses_root_async' });
+        expect(timeline).toEqual(['root_first_done', 'write_done', 'qa_started', 'qa_done', 'root_final_done']);
+        expect(chunks.join('')).toContain('底稿已落盘');
+        expect(chunks.join('')).toContain('全流程沉淀与质检通过');
+        expect(interruptedPaths).toEqual([]);
+
+        // 2) 子代理仍在运行时收到外部取消信号 → 同时中断根会话与子会话
+        const abortCtrl = new AbortController();
+        const runnerAbort = new OpenCodeServerRunner({
+            baseUrl: 'http://127.0.0.1:5001',
+            password: 'test-password',
+            childSettleGraceMs: 80,
+            fetchImpl: makeTimedSseFetch((push) => {
+                setTimeout(() => {
+                    push({ type: 'session.created', data: { sessionID: 'ses_child_running', parentID: 'ses_root_async' } });
+                    push({ type: 'session.execution.started', data: { sessionID: 'ses_child_running' } });
+                    push({ type: 'session.execution.succeeded', data: { sessionID: 'ses_root_async' } });
+                }, 10);
+                setTimeout(() => {
+                    abortCtrl.abort();
+                }, 40);
+            }),
+        });
+        const resAbort = await runnerAbort.execute({
+            task,
+            runId: 102,
+            cwd: wsA,
+            agent: 'turn',
+            model: null,
+            variant: null,
+            prompt: '取消测试',
+            title: '子代理取消测试',
+            metadata: null,
+            signal: abortCtrl.signal,
+            onSessionId: () => undefined,
+            onOutputChunk: () => undefined,
+        });
+        expect(resAbort.ok).toBe(false);
+        expect(resAbort.errorMessage).toContain('已取消');
+        expect(interruptedPaths).toContain('/api/session/ses_root_async/interrupt');
+        expect(interruptedPaths).toContain('/api/session/ses_child_running/interrupt');
+    });
+
     test('WorkerEngine 接入自定义 AgentRunner：完成态落库与取消信号透传', async () => {
         const testCfg: GatewayConfig = {
             configVersion: 2,

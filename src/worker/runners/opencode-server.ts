@@ -5,8 +5,12 @@ export interface OpenCodeServerRunnerOptions {
     password?: string;
     defaultModel?: string;
     allowInsecureHttp?: boolean;
+    /** 存在异步子代理时，根会话与全部子会话均空闲后的静默收口宽限（毫秒），避免漏掉即将送达的收件箱回调 */
+    childSettleGraceMs?: number;
     fetchImpl?: typeof fetch;
 }
+
+const DEFAULT_CHILD_SETTLE_GRACE_MS = 1_500;
 
 interface AgentCatalogItem {
     id?: string;
@@ -139,6 +143,7 @@ export class OpenCodeServerRunner implements AgentRunner {
     private readonly password: string;
     private readonly defaultModel: string;
     private readonly allowInsecureHttp: boolean;
+    private readonly childSettleGraceMs: number;
     private readonly fetchFn: typeof fetch;
 
     constructor(options: OpenCodeServerRunnerOptions = {}) {
@@ -147,6 +152,9 @@ export class OpenCodeServerRunner implements AgentRunner {
         this.password = resolveOpenCodeServerPassword(options.password);
         this.defaultModel = (options.defaultModel ?? process.env.SUPERTASK_DEFAULT_MODEL ?? process.env.DEFAULT_MODEL ?? '').trim();
         this.allowInsecureHttp = options.allowInsecureHttp ?? (process.env.SUPERTASK_ALLOW_INSECURE_HTTP === '1');
+        this.childSettleGraceMs = typeof options.childSettleGraceMs === 'number' && options.childSettleGraceMs >= 0
+            ? options.childSettleGraceMs
+            : DEFAULT_CHILD_SETTLE_GRACE_MS;
         this.fetchFn = options.fetchImpl ?? fetch;
     }
 
@@ -198,6 +206,7 @@ export class OpenCodeServerRunner implements AgentRunner {
         }
 
         let sessionId: string | null = null;
+        let trackedSessionIds = new Set<string>();
         let interruptedRemote = false;
         let lastInterruptFailed = false;
         const ensureInterrupt = async (targetIds?: Iterable<string>): Promise<boolean> => {
@@ -205,6 +214,8 @@ export class OpenCodeServerRunner implements AgentRunner {
             const ids = new Set<string>();
             if (targetIds) {
                 for (const id of targetIds) if (id) ids.add(id);
+            } else {
+                for (const id of trackedSessionIds) if (id) ids.add(id);
             }
             if (sessionId) ids.add(sessionId);
             if (ids.size === 0) return true;
@@ -215,7 +226,16 @@ export class OpenCodeServerRunner implements AgentRunner {
         };
 
         const sseController = new AbortController();
+        let settleTimer: ReturnType<typeof setTimeout> | null = null;
+        let settledResult: RunnerExecutionResult | null = null;
+        const clearSettleTimer = () => {
+            if (settleTimer) {
+                clearTimeout(settleTimer);
+                settleTimer = null;
+            }
+        };
         const onOuterAbort = () => {
+            clearSettleTimer();
             sseController.abort();
         };
         if (ctx.signal.aborted) {
@@ -348,8 +368,30 @@ export class OpenCodeServerRunner implements AgentRunner {
                 };
             }
 
-            // 7. 消费 SSE 事件直至本会话终态（同步追踪派生子会话以拦截子代理权限/提问请求）
-            const trackedSessionIds = new Set<string>([sessionId]);
+            // 7. 消费 SSE 事件直至本会话家族终态（同步追踪派生子/孙会话与异步收件箱，避免根会话先 idle 导致子代理未完即提前收口）
+            trackedSessionIds = new Set<string>([sessionId]);
+            const activeSessionIds = new Set<string>([sessionId]);
+            const pendingInboxIds = new Set<string>();
+            let hasChildSessions = false;
+            let rootSucceeded = false;
+
+            const scheduleFamilySettleIfIdle = () => {
+                clearSettleTimer();
+                if (!rootSucceeded || activeSessionIds.size > 0 || pendingInboxIds.size > 0) return;
+                if (this.childSettleGraceMs === 0) {
+                    settledResult = { ok: true, sessionId: sessionId! };
+                    sseController.abort();
+                    return;
+                }
+                settleTimer = setTimeout(() => {
+                    settleTimer = null;
+                    if (!ctx.signal.aborted && rootSucceeded && activeSessionIds.size === 0 && pendingInboxIds.size === 0) {
+                        settledResult = { ok: true, sessionId: sessionId! };
+                        sseController.abort();
+                    }
+                }, this.childSettleGraceMs);
+            };
+
             const reader = sseResp.body.getReader();
             const decoder = new TextDecoder();
             let buffer = '';
@@ -367,11 +409,12 @@ export class OpenCodeServerRunner implements AgentRunner {
                         id?: string;
                         parentID?: string;
                         sessionID?: string;
+                        inboxID?: string;
                         delta?: string;
                         text?: string;
                         error?: { name?: string; message?: string; data?: { message?: string } };
                         form?: { sessionID?: string };
-                        session?: { id?: string; parentID?: string };
+                        session?: { id?: string; sessionID?: string; parentID?: string };
                     };
                 };
                 try {
@@ -381,12 +424,27 @@ export class OpenCodeServerRunner implements AgentRunner {
                 }
                 const evtType = evt.type || '';
 
-                // 追踪由根会话或子会话派生的新子会话
+                // 追踪由根会话或子会话派生的新子会话（兼容 OpenCode 2.x 的 data.sessionID 及旧式 data.id / data.session.id）
+                // 注意：不把刚创建但尚未收到 execution.started 的子会话永久标为 active（防空闲 fork 永不收口）；
+                // 通过 hasChildSessions + childSettleGraceMs 静默宽限窗口平滑接住紧随其后的 child execution.started。
                 if (evtType === 'session.created') {
-                    const childId = evt.data?.id ?? evt.data?.session?.id ?? '';
+                    const childId = evt.data?.sessionID ?? evt.data?.id ?? evt.data?.session?.sessionID ?? evt.data?.session?.id ?? '';
                     const parentId = evt.data?.parentID ?? evt.data?.session?.parentID ?? '';
                     if (childId && parentId && trackedSessionIds.has(parentId)) {
                         trackedSessionIds.add(childId);
+                        hasChildSessions = true;
+                        clearSettleTimer();
+                        if (rootSucceeded) scheduleFamilySettleIfIdle();
+                    }
+                    return null;
+                }
+
+                if (evtType === 'session.deleted') {
+                    const delId = evt.data?.sessionID ?? evt.data?.id ?? '';
+                    if (delId && delId !== sessionId && trackedSessionIds.has(delId)) {
+                        trackedSessionIds.delete(delId);
+                        activeSessionIds.delete(delId);
+                        scheduleFamilySettleIfIdle();
                     }
                     return null;
                 }
@@ -396,6 +454,7 @@ export class OpenCodeServerRunner implements AgentRunner {
 
                 // 非交互权限/提问请求：无论是根会话还是子代理触发，一律立即中止全部追踪会话
                 if (evtType === 'permission.asked' || evtType === 'form.created') {
+                    clearSettleTimer();
                     flushText();
                     const message = evtType === 'permission.asked'
                         ? '任务需要人工批准，后台执行已停止。请在交互对话中处理，或明确调整该Agent的操作权限后重试。'
@@ -409,8 +468,43 @@ export class OpenCodeServerRunner implements AgentRunner {
                     return { ok: false, sessionId, errorMessage: message };
                 }
 
-                // 文本与终态只认根会话
-                if (evtSessionId !== sessionId) return null;
+                // 追踪会话家族内的异步收件箱消息（如子代理完成回投 <background-result> 唤醒根会话）
+                if (evtType === 'session.inbox.enqueued') {
+                    if (evt.data?.inboxID) {
+                        pendingInboxIds.add(evt.data.inboxID);
+                    }
+                    clearSettleTimer();
+                    if (!evt.data?.inboxID && rootSucceeded) scheduleFamilySettleIfIdle();
+                    return null;
+                }
+
+                if (evtType === 'session.inbox.delivered' || evtType === 'session.inbox.cancelled') {
+                    if (evt.data?.inboxID) pendingInboxIds.delete(evt.data.inboxID);
+                    scheduleFamilySettleIfIdle();
+                    return null;
+                }
+
+                if (evtType === 'session.execution.started') {
+                    activeSessionIds.add(evtSessionId);
+                    clearSettleTimer();
+                    if (evtSessionId === sessionId) {
+                        rootSucceeded = false;
+                    }
+                    return null;
+                }
+
+                // 子会话终态：移出活跃集合；若整棵家族均已空闲则开启静默收口窗口（等待可能的收件箱唤醒根会话）
+                if (evtSessionId !== sessionId) {
+                    if (
+                        evtType === 'session.execution.succeeded'
+                        || evtType === 'session.execution.failed'
+                        || evtType === 'session.execution.interrupted'
+                    ) {
+                        activeSessionIds.delete(evtSessionId);
+                        scheduleFamilySettleIfIdle();
+                    }
+                    return null;
+                }
 
                 if (evtType === 'session.text.delta') {
                     const delta = typeof evt.data?.delta === 'string'
@@ -432,11 +526,22 @@ export class OpenCodeServerRunner implements AgentRunner {
 
                 if (evtType === 'session.execution.succeeded') {
                     flushText();
-                    return { ok: true, sessionId };
+                    activeSessionIds.delete(sessionId!);
+                    rootSucceeded = true;
+                    // 未派生子代理且无待投递收件箱时立即返回（0 额外延迟）
+                    if (!hasChildSessions && activeSessionIds.size === 0 && pendingInboxIds.size === 0) {
+                        clearSettleTimer();
+                        return { ok: true, sessionId };
+                    }
+                    // 存在子代理或待投递收件箱时继续监听，待整棵会话家族空闲并渡过静默窗口再收口
+                    scheduleFamilySettleIfIdle();
+                    return null;
                 }
 
                 if (evtType === 'session.execution.failed') {
+                    clearSettleTimer();
                     flushText();
+                    activeSessionIds.delete(sessionId!);
                     const rawErr = evt.data?.error?.data?.message || evt.data?.error?.message || '任务执行失败';
                     const errMsg = sanitizeErrorDetail(rawErr, 400) || '任务执行失败';
                     ctx.onOutputChunk(`${JSON.stringify({
@@ -444,11 +549,19 @@ export class OpenCodeServerRunner implements AgentRunner {
                         sessionID: sessionId,
                         error: { name: evt.data?.error?.name || 'ExecutionError', data: { message: errMsg } },
                     })}\n`);
+                    if (activeSessionIds.size > 0) {
+                        await ensureInterrupt(trackedSessionIds);
+                    }
                     return { ok: false, sessionId, errorMessage: errMsg };
                 }
 
                 if (evtType === 'session.execution.interrupted') {
+                    clearSettleTimer();
                     flushText();
+                    activeSessionIds.delete(sessionId!);
+                    if (activeSessionIds.size > 0) {
+                        await ensureInterrupt(trackedSessionIds);
+                    }
                     return { ok: false, sessionId, errorMessage: '任务执行已中断' };
                 }
 
@@ -505,10 +618,17 @@ export class OpenCodeServerRunner implements AgentRunner {
                     if (terminal) return terminal;
                 }
             } finally {
+                clearSettleTimer();
                 reader.releaseLock();
             }
 
             flushText();
+            if (settledResult) {
+                return settledResult;
+            }
+            if (rootSucceeded && activeSessionIds.size === 0 && pendingInboxIds.size === 0 && !ctx.signal.aborted) {
+                return { ok: true, sessionId };
+            }
             if (ctx.signal.aborted) {
                 const confirmed = await ensureInterrupt(trackedSessionIds);
                 return {
@@ -527,8 +647,12 @@ export class OpenCodeServerRunner implements AgentRunner {
                 ...(!confirmed ? { remoteInterruptFailed: true } : {}),
             };
         } catch (error) {
+            clearSettleTimer();
+            if (settledResult) {
+                return settledResult;
+            }
             if (ctx.signal.aborted) {
-                const confirmed = await ensureInterrupt();
+                const confirmed = await ensureInterrupt(trackedSessionIds);
                 return {
                     ok: false,
                     sessionId,
@@ -536,7 +660,7 @@ export class OpenCodeServerRunner implements AgentRunner {
                     ...(!confirmed ? { remoteInterruptFailed: true } : {}),
                 };
             }
-            const confirmed = sessionId ? await ensureInterrupt() : true;
+            const confirmed = sessionId ? await ensureInterrupt(trackedSessionIds) : true;
             const msg = sanitizeErrorDetail(error instanceof Error ? error.message : String(error), 300) || 'Runner 执行异常';
             return {
                 ok: false,
@@ -545,6 +669,7 @@ export class OpenCodeServerRunner implements AgentRunner {
                 ...(!confirmed ? { remoteInterruptFailed: true } : {}),
             };
         } finally {
+            clearSettleTimer();
             sseController.abort();
             ctx.signal.removeEventListener('abort', onOuterAbort);
         }

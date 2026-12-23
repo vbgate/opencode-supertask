@@ -4,6 +4,14 @@ All notable user-facing changes are recorded here. This project follows semantic
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-23
+
+### Fixed
+
+- **OpenCode 2.x Async Subagent Family Tracking (`OpenCodeServerRunner`)**:
+  - Fixed `session.created` child-session discovery to read OpenCode 2.x's `data.sessionID` (in addition to legacy `data.id` / `data.session.id`), ensuring spawned subagents and grandchildren are reliably tracked and interrupted on cancel/timeout/interaction blocks.
+  - Waited for the entire spawned session family (all active child/grandchild sessions and pending `session.inbox.enqueued` wakeups) to finish before marking the task `done` and releasing its `batch_id` lock, preventing multi-stage async workflows (e.g., `turn → write → kb-qa`) from settling prematurely on the root session's first idle while keeping single-session tasks at zero added latency.
+
 ## [0.3.3] - 2026-12-09
 
 ### Changed
